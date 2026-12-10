@@ -1,5 +1,8 @@
 import type { ZCodeRuntimeEnv } from "./runtimeEnv.js";
 
+/** ZCodium 应用业务数据根；不能回落到官方 ZCode 的目录。 */
+export const ZCODE_USER_DATA_DIR_NAME = ".zcodium-exp";
+
 export type ZCodeEnv = "test" | "production";
 /** 安装包身份：决定应用名、app id、Electron 数据目录与更新策略；与后端环境 `ZCodeEnv` 是两个轴。 */
 export type ZCodeProductFlavor = "production" | "preview";

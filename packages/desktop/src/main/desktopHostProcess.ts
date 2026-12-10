@@ -37,6 +37,7 @@ import {
   RUNTIME_ZCODE_DEBUG,
   serializeLaunchMarks,
   ZCODE_DESKTOP_CONTEXT_PROMPT_ENABLED_ENV,
+  ZCODE_USER_DATA_DIR_NAME,
 } from "@zcode/shared";
 import type {
   PluginSandboxHandle,
@@ -370,7 +371,7 @@ export function spawnHostProcess(
       // 目标布局推导，密钥不离开 Main，也不开放对目标目录的加解密。
       const share = isAbsolute(targetBaseDir)
         ? credentialCipher.shareKeyWithCopiedCredentials(
-            join(targetBaseDir, ".zcode", "v2", "credentials.json"),
+            join(targetBaseDir, ZCODE_USER_DATA_DIR_NAME, "v2", "credentials.json"),
           )
         : Promise.reject(new Error("Data root must be absolute"));
       void share

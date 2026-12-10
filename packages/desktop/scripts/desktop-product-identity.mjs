@@ -7,10 +7,10 @@ export const ZCODE_PREVIEW_IDENTITY_ENV = "ZCODE_PREVIEW_IDENTITY";
 
 const PRODUCTION_IDENTITY = Object.freeze({
   flavor: "production",
-  appId: "dev.zcode.app",
-  productName: "ZCode",
-  linuxExecutableName: "zcode",
-  linuxPackageName: "zcode",
+  appId: "dev.zcodium.app.exp",
+  productName: "ZCodium Exp",
+  linuxExecutableName: "zcodium-exp",
+  linuxPackageName: "zcodium-exp",
   cuaHelperInstallVariant: null,
 });
 

@@ -86,6 +86,7 @@ export {
 } from "./shortcutCommands.js";
 export {
   ZCODE_ENV,
+  ZCODE_USER_DATA_DIR_NAME,
   ZCODE_PRODUCT_FLAVOR,
   ZCODE_APP_VERSION_ENV,
   ZCODE_BUILD_COMMIT_ID_ENV,

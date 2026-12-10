@@ -18,6 +18,7 @@ import {
   toPersistedSettingsLocaleFields,
   USER_INSTRUCTIONS_MAX_BYTES,
   USER_INSTRUCTIONS_TOO_LARGE_ERROR_CODE,
+  ZCODE_USER_DATA_DIR_NAME,
 } from "@zcode/shared";
 import { atomicWritePrivateTextFile } from "@zcode/shared/node";
 import type { ISettingService, WorkspaceSettingsProjection } from "./setting.js";
@@ -71,7 +72,7 @@ function resolveUserHomeDir() {
 }
 
 function bootstrapSettingsFile(): string {
-  return join(resolveUserHomeDir(), ".zcode", "v2", "setting.json");
+  return join(resolveUserHomeDir(), ZCODE_USER_DATA_DIR_NAME, "v2", "setting.json");
 }
 
 export function verifyConfiguredDataDirectoryMigrationOnStartup(
