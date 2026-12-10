@@ -9,6 +9,7 @@ import {
   ProviderRegistry,
 } from "@zcode/provider";
 import { decodeProviderConfigFile } from "@zcode/provider-node";
+import { ZCODE_USER_DATA_DIR_NAME } from "@zcode/shared";
 
 describe("custom OpenAI Provider E2E seed", () => {
   afterEach(() => {
@@ -36,7 +37,10 @@ describe("custom OpenAI Provider E2E seed", () => {
     });
 
     const personalConfig = JSON.parse(
-      await readFile(join(homeDir, ".zcode", "v2", "provider_config.json"), "utf-8"),
+      await readFile(
+        join(homeDir, ZCODE_USER_DATA_DIR_NAME, "v2", "provider_config.json"),
+        "utf-8",
+      ),
     ) as { config: { modelConfigRules: unknown } };
     const personal = decodeProviderConfigFile(personalConfig);
     const resolved = new ProviderConfigResolver().resolve({
@@ -91,9 +95,9 @@ describe("custom OpenAI Provider E2E seed", () => {
       }),
     );
 
-    await expect(stat(join(homeDir, ".zcode", "v2", "model-providers.json"))).rejects.toMatchObject(
-      { code: "ENOENT" },
-    );
+    await expect(
+      stat(join(homeDir, ZCODE_USER_DATA_DIR_NAME, "v2", "model-providers.json")),
+    ).rejects.toMatchObject({ code: "ENOENT" });
     expect(JSON.parse(await readFile(cliConfigFile, "utf-8"))).toEqual({
       mcp: { example: { command: "example" } },
     });
@@ -121,7 +125,7 @@ describe("custom OpenAI Provider E2E seed", () => {
     const homeDir = await mkdtemp(join(tmpdir(), "zcode-provider-key-read-"));
     vi.stubEnv("ZCODE_E2E_HOME_DIR", homeDir);
     await writeFileWithParents(
-      join(homeDir, ".zcode", "v2", "provider_config.json"),
+      join(homeDir, ZCODE_USER_DATA_DIR_NAME, "v2", "provider_config.json"),
       JSON.stringify({
         schemaVersion: 1,
         config: {
@@ -153,7 +157,7 @@ describe("custom OpenAI Provider E2E seed", () => {
   it("E2E 诊断不再读取旧 Provider Store", async () => {
     const homeDir = await mkdtemp(join(tmpdir(), "zcode-provider-read-"));
     await writeFileWithParents(
-      join(homeDir, ".zcode", "v2", "model-providers.json"),
+      join(homeDir, ZCODE_USER_DATA_DIR_NAME, "v2", "model-providers.json"),
       JSON.stringify([
         {
           id: "legacy-provider",

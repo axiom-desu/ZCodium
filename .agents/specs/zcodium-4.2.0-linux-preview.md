@@ -20,6 +20,7 @@ Main 装配桌面 Host → 现有 Agent 环境字段 → 桌面 Agent 会话库�
 1. 干净依赖下执行类型检查、Lint、架构检查及相关工程门禁；架构变更相对于本次上游基线判断，同时记录默认分叉基线结果。
 2. 构建产物确认版本为 `4.2.0`、目标为 Linux x64，deb 包名为 `zcodium-exp`，两个制品均包含 TypeScript Agent，不含 Rust CLI。
 3. 在隔离用户目录验证打包 App 启动。仅上传 AppImage、deb 与 SHA256 校验和，不上传 `latest*.yml` 或设置 GitHub latest。
+4. ASAR 或 extraResources 的 sourcemap 清理只遍历包内真实文件；不跟随软链。验证自引用软链不会中止打包，外部目标不会被改写。
 
 在提交源码后从仓库根目录执行（Node / pnpm 版本见 `mise.toml`）：
 

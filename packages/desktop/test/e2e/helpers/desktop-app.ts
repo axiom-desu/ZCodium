@@ -14,7 +14,7 @@ import {
   NodePersonalProviderConfigRepository,
   PERSONAL_PROVIDER_CONFIG_FILE_NAME,
 } from "@zcode/provider-node";
-import { ZAI_PROVIDER_ID } from "@zcode/shared";
+import { ZAI_PROVIDER_ID, ZCODE_USER_DATA_DIR_NAME } from "@zcode/shared";
 import {
   TID_COMPOSER_WORKSPACE_TRIGGER,
   TID_SETTINGS_BACK_BUTTON,
@@ -47,9 +47,14 @@ const E2E_HOME_DIR =
 // Bug 根因：storage profile 回滚删除了该共享根字段，但多个 E2E 仍需定位 CLI 数据。
 // 隔离由测试 HOME 保证，目录名保持生产历史语义 .zcode。
 const E2E_STORAGE_ROOT = join(E2E_HOME_DIR, ".zcode");
-const E2E_APP_DATA_DIR = join(E2E_STORAGE_ROOT, "v2");
+const E2E_APP_DATA_DIR = join(E2E_HOME_DIR, ZCODE_USER_DATA_DIR_NAME, "v2");
 export const DEFAULT_WORKSPACE = join(E2E_HOME_DIR, "ZCodeProject");
-export const DEFAULT_CONVERSATION_WORKSPACE = join(E2E_STORAGE_ROOT, "workspace", "default");
+export const DEFAULT_CONVERSATION_WORKSPACE = join(
+  E2E_HOME_DIR,
+  ZCODE_USER_DATA_DIR_NAME,
+  "workspace",
+  "default",
+);
 const SETTINGS_FILE = join(E2E_APP_DATA_DIR, "setting.json");
 const CREDENTIALS_FILE = join(E2E_APP_DATA_DIR, "credentials.json");
 const CONFIG_FILE = join(E2E_APP_DATA_DIR, PERSONAL_PROVIDER_CONFIG_FILE_NAME);
@@ -992,6 +997,7 @@ export interface WorkspaceAppProbeParams {
   workspaceItemTestId: string;
   sessionPanePrefix: string;
   composerWorkspaceTriggerTestId: string;
+  isDefaultConversationWorkspace: boolean;
   expectedPath: string;
 }
 
@@ -1025,7 +1031,7 @@ export function probeWorkspaceAppState(
       }
     ).__zcodeTabStoreE2E?.getState().activeWorkspacePath === params.expectedPath;
   const conversationWorkspaceReady =
-    params.expectedPath.replace(/\\/g, "/").endsWith("/.zcode/workspace/default") &&
+    params.isDefaultConversationWorkspace &&
     Boolean(document.querySelector(`[data-testid="${params.composerWorkspaceTriggerTestId}"]`));
   // v4 硬切后聊天区是 v4 session pane（testid 带 paneId 后缀，用前缀匹配）。
   return (workspaceItem || conversationWorkspaceReady) &&
@@ -1045,6 +1051,7 @@ export async function waitForWorkspaceApp(workspacePath: string, timeout = 10000
     workspaceItemTestId: "virtual-project-row",
     sessionPanePrefix: TID_V4_SESSION_PANE,
     composerWorkspaceTriggerTestId: TID_COMPOSER_WORKSPACE_TRIGGER,
+    isDefaultConversationWorkspace: workspacePath === DEFAULT_CONVERSATION_WORKSPACE,
     expectedPath: workspacePath,
   };
 

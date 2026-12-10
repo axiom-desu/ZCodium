@@ -7,7 +7,10 @@ import {
   TID_WORKSPACE_PATH,
   testId,
 } from "@zcode/shared/test-ids";
-import { probeWorkspaceAppState } from "./e2e/helpers/desktop-app.js";
+import {
+  DEFAULT_CONVERSATION_WORKSPACE,
+  probeWorkspaceAppState,
+} from "./e2e/helpers/desktop-app.js";
 
 const PROJECT_PATH = "/Users/dev/Code/z-code/.e2e-home/ZCodeProject";
 
@@ -17,6 +20,7 @@ function probe(expectedPath = PROJECT_PATH) {
     workspaceItemTestId: testId(TID_WORKSPACE_ITEM, expectedPath),
     sessionPanePrefix: TID_V4_SESSION_PANE,
     composerWorkspaceTriggerTestId: TID_COMPOSER_WORKSPACE_TRIGGER,
+    isDefaultConversationWorkspace: expectedPath === DEFAULT_CONVERSATION_WORKSPACE,
     expectedPath,
   });
 }
@@ -77,7 +81,8 @@ describe("desktop e2e workspace readiness probe", () => {
     appendTestId(TID_COMPOSER_WORKSPACE_TRIGGER);
     appendTestId(`${TID_V4_SESSION_PANE}-pane-1`);
 
-    expect(probe("/Users/dev/.zcode/workspace/default")).toBe("ready");
+    expect(probe(DEFAULT_CONVERSATION_WORKSPACE)).toBe("ready");
+    expect(probe()).toBe("pending");
   });
 
   it("keeps waiting while neither the workspace nor onboarding is rendered", () => {

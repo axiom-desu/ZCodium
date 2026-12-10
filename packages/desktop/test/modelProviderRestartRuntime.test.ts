@@ -2,6 +2,7 @@ import { mkdtemp, readFile, stat } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { ZCODE_USER_DATA_DIR_NAME } from "@zcode/shared";
 
 describe("model provider restart runtime", () => {
   afterEach(() => {
@@ -130,7 +131,12 @@ describe("model provider restart runtime", () => {
     await seedTurboAgentStartupModel("provider-a", "model-a");
 
     expect(
-      JSON.parse(await readFile(join(homeDir, ".zcode", "v2", "provider_config.json"), "utf-8")),
+      JSON.parse(
+        await readFile(
+          join(homeDir, ZCODE_USER_DATA_DIR_NAME, "v2", "provider_config.json"),
+          "utf-8",
+        ),
+      ),
     ).toEqual({
       schemaVersion: 1,
       config: {

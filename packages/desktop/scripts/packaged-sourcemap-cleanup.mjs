@@ -5,7 +5,6 @@ import {
   readdirSync,
   readFileSync,
   rmSync,
-  statSync,
   unlinkSync,
   writeFileSync,
 } from "node:fs";
@@ -29,14 +28,14 @@ function walkFiles(rootDir, visitor) {
     return;
   }
 
-  for (const entry of readdirSync(rootDir)) {
-    const entryPath = resolve(rootDir, entry);
-    const stat = statSync(entryPath);
-    if (stat.isDirectory()) {
+  // ASAR 解包可能带依赖自引用等符号链接。只处理真实条目，避免循环，也不改写包外目标。
+  for (const entry of readdirSync(rootDir, { withFileTypes: true })) {
+    const entryPath = resolve(rootDir, entry.name);
+    if (entry.isDirectory()) {
       walkFiles(entryPath, visitor);
       continue;
     }
-    if (stat.isFile()) {
+    if (entry.isFile()) {
       visitor(entryPath);
     }
   }

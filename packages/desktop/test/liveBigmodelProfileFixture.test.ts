@@ -3,6 +3,7 @@ import { platform, tmpdir, userInfo } from "node:os";
 import { join } from "node:path";
 import { expect, it, vi } from "vitest";
 import { getDataBaseDir, setDataBaseDir } from "@zcode/services/node";
+import { ZCODE_USER_DATA_DIR_NAME } from "@zcode/shared";
 import { createLegacyCredentialCipher } from "@zcode/shared/credential-security";
 
 const fixture = vi.hoisted(() => ({ homeDir: "", credentialsFile: "" }));
@@ -14,7 +15,12 @@ it("imports OAuth without reading an unrelated cached Team key, and re-encrypts 
   const root = await mkdtemp(join(tmpdir(), "live-profile-fixture-"));
   const sourceHome = join(root, "source");
   fixture.homeDir = join(root, "target");
-  fixture.credentialsFile = join(fixture.homeDir, ".zcode/v2/credentials.json");
+  fixture.credentialsFile = join(
+    fixture.homeDir,
+    ZCODE_USER_DATA_DIR_NAME,
+    "v2",
+    "credentials.json",
+  );
   const sourceDirectory = join(sourceHome, ".zcode/v2");
   const previousHome = process.env.R3_LIVE_SOURCE_HOME;
   const previousSecret = process.env.ZCODE_CREDENTIAL_SECRET;

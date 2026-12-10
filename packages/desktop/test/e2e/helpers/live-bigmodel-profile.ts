@@ -64,7 +64,7 @@ export async function importLiveBigModelCredentials(caseMarker: string): Promise
     );
   }
   const paths = getE2EAppDataPaths();
-  // services 的数据根是 HOME 级目录（其下 .zcode/v2），与 desktop-app helper 的 credentialsFile 同一文件。
+  // services 与 desktop-app helper 用相同的 fork 目录解析隔离 profile 的凭据文件。
   setDataBaseDir(paths.homeDir);
   const targetCipher = createCredentialCipherProvider({
     env: {
