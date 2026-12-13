@@ -1,5 +1,9 @@
 # Desktop Coding Plan Upgrade Availability E2E
 
+> 官方账号 E2E 退役（2026-12-13）：套餐购买 / 升级面板依赖官方账号登录，ZCodium 已移除；
+> `packages/desktop/test/e2e/coding-plan` 下的 spec 与用例清单已删除。本文仅作历史记录，现行规则见
+> `.agents/specs/zcodium-local-account-boundary.md`。
+
 日期：2026-07-03
 
 ## 覆盖目标

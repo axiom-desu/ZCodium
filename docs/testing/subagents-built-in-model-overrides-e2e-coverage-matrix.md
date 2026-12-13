@@ -1,5 +1,8 @@
 # Subagent 模型与 Reasoning Effort E2E 覆盖矩阵
 
+> 官方账号 E2E 退役（2026-12-13）：`subagent-coding-plan-login-catalog-stale.test.ts` 已随官方账号登录删除，
+> 引用它的行仅为历史记录，不构成现行覆盖。
+
 > `retired:` 逐处标记已退役 App 单测，仅供追溯；原通过记录不代表现行覆盖。独立断言缺口需由后续验收补齐。
 
 > 2026-10-26：App 业务单测已按[测试规格](unit-test-quality.md)退役。本文中的相关单测路径和历史通过记录不再代表现行覆盖；CLI/CUA、工程测试、E2E 与浏览器验收证据仍按各自状态解释。未补验收的场景不得自动视为已覆盖。

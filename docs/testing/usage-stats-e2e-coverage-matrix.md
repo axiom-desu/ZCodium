@@ -1,5 +1,8 @@
 # Usage Stats E2E Coverage Matrix
 
+> 官方账号 E2E 退役（2026-12-13）：`coding-plan-team-usage.test.ts` 等账号套餐用例已随官方账号登录删除，
+> 引用它们的行仅为历史记录，不构成现行覆盖。
+
 本矩阵追踪 [Usage Stats E2E Case Catalog](../usage-stats-e2e-case-catalog.md) 中的行为合同。
 `existing-partial` 只表示现有 spec 命中部分断言，不等于 case 已覆盖。
 

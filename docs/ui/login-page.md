@@ -1,5 +1,8 @@
 # Login Page
 
+> ZCodium 边界（2026-12-13）：本文描述的官方账号能力已随账号登录一起移除，仅作上游历史设计保留；
+> 现行规则见 `.agents/specs/zcodium-local-account-boundary.md`。
+
 ## 凭据容器损坏后的确认恢复
 
 Host 确认 `credentials.json` 整体 JSON、UTF-8 或顶层 string record 无效时，启动页提供“恢复凭据存储”入口。正常库、缺失文件、单条密文解密错误、权限和普通 IO 错误不进入此流程。提示明确说明 OAuth、手填 API Key、Bot、MCP、远控等凭据需要重新配置。打开入口不修改原文件；确认框取消仍保留原始字节。

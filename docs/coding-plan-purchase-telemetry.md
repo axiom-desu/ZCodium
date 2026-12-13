@@ -1,5 +1,8 @@
 # Coding Plan 购买埋点
 
+> ZCodium 边界（2026-12-13）：本文描述的官方账号能力已随账号登录一起移除，仅作上游历史设计保留；
+> 现行规则见 `.agents/specs/zcodium-local-account-boundary.md`。
+
 日期：2026-06-25
 
 ## 目标

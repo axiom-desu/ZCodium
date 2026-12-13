@@ -5,9 +5,6 @@
     "./test/e2e/automations/schedule/automations-create-manage.test.ts": 116363,
     "./test/e2e/automations/schedule/automations-custom-yearly-schedule.test.ts": 101460,
     "./test/e2e/ui-shell/composer/chat-input-mention-navigation.test.ts": 100406,
-    "./test/e2e/coding-plan/account/coding-plan-team-usage.test.ts": 440076,
-    "./test/e2e/coding-plan/upgrade/coding-plan-upgrade-personal-sold-out.test.ts": 137736,
-    "./test/e2e/coding-plan/upgrade/coding-plan-upgrade-personal-system-busy.test.ts": 127380,
     "./test/e2e/infrastructure/smoke/container-boot.test.ts": 106204,
     "./test/e2e/conversation-session/automations/conversation-session-automation-cron-create.test.ts": 240536,
     "./test/e2e/conversation-session/automations/conversation-session-automation-run-title-stable.test.ts": 164117,
@@ -51,7 +48,6 @@
     "./test/e2e/infrastructure/smoke/e2ecase-regression.test.ts": 58972,
     "./test/e2e/git/commit/git-commit-dialog-ui-flow.test.ts": 64924,
     "./test/e2e/infrastructure/lifecycle/session-lifecycle.test.ts": 54977,
-    "./test/e2e/auth-config/credentials/oauth-credential-recovery.test.ts": 111675,
     "./test/e2e/infrastructure/smoke/smoke.test.ts": 44627,
     "./test/e2e/ui-shell/navigation/task-list-archive-confirmation.test.ts": 187377,
     "./test/e2e/workspace/files/workspace-file-tree-refresh.test.ts": 116316
