@@ -7,7 +7,8 @@ import test from "node:test";
 import { collectArtifacts, installerSuffixes } from "./desktop-release.mjs";
 
 const sha256 = (content) => createHash("sha256").update(content).digest("hex");
-const APPIMAGE = "ZCodium.Exp-4.2.0-linux-x64.AppImage";
+// electron-builder 的产物名模板是 ${productName}-${version}-${platform}-${arch}，产品名原样进入文件名。
+const APPIMAGE = "ZCodium Exp-4.2.0-linux-x86_64.AppImage";
 const DEB = "ZCodium.Exp-4.2.0-linux-amd64.deb";
 
 async function fixture(t) {
@@ -26,7 +27,7 @@ test("collects the Linux x64 AppImage and deb with matching checksums", async (t
   await write(distDir, DEB, "deb-bytes");
   // blockmap、其他版本和解包目录都不算发行产物。
   await write(distDir, `${APPIMAGE}.blockmap`);
-  await write(distDir, "ZCodium.Exp-4.1.9-linux-x64.AppImage");
+  await write(distDir, "ZCodium Exp-4.1.9-linux-x86_64.AppImage");
   await mkdir(join(distDir, "linux-unpacked"));
 
   assert.deepEqual(
@@ -78,11 +79,11 @@ test("never writes into a non-empty destination", async (t) => {
 
 test("rejects unsupported versions and targets", () => {
   assert.deepEqual(installerSuffixes("4.2.0", "linux", "x64"), [
-    "-4.2.0-linux-x64.AppImage",
+    "-4.2.0-linux-x86_64.AppImage",
     "-4.2.0-linux-amd64.deb",
   ]);
   assert.deepEqual(installerSuffixes("4.2.0-20261213.443", "linux", "x64"), [
-    "-4.2.0-20261213.443-linux-x64.AppImage",
+    "-4.2.0-20261213.443-linux-x86_64.AppImage",
     "-4.2.0-20261213.443-linux-amd64.deb",
   ]);
   for (const version of ["4.2", "v4.2.0", "4.2.0+build.1"]) {

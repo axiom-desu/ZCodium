@@ -18,10 +18,10 @@ const VERSION_PATTERN = new RegExp(
   `^${number}\\.${number}\\.${number}(?:-${identifier}(?:\\.${identifier})*)?$`,
 );
 
-// electron-builder 按格式改写架构名：AppImage 用 x64，deb 用 amd64。
+// electron-builder 按格式改写架构名：AppImage 用 x86_64，deb 用 amd64，与历次发行的产物名一致。
 const TARGETS = {
   "linux x64": [
-    { extension: "AppImage", arch: "x64" },
+    { extension: "AppImage", arch: "x86_64" },
     { extension: "deb", arch: "amd64" },
   ],
 };

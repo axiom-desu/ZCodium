@@ -54,6 +54,9 @@ jobs:
           pnpm audit:conversation-session-coverage
       - name: CI tools
         run: pnpm test:ci-tools
+      - name: Build Agent test dependencies
+        # 工程测试有用例直接解析 workspace 包的 dist 入口（如 @zcode/contracts），全新检出必须先构建。
+        run: pnpm -r --filter './apps/zcode-cli/packages/*' build
       - name: Engineering tests
         run: pnpm test:engineering
 
