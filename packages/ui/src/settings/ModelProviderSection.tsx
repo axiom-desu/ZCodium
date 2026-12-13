@@ -677,6 +677,7 @@ export function ModelProviderSection({
 
   const { navigationGroups, navigationItems, selectedNavItem, navigationUnavailable } =
     useModelProviderNavigation({
+      includeOfficialAccountPlans: false,
       presetProviders,
       modelProviders,
       entitledAccountProviderIds,

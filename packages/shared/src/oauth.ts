@@ -15,6 +15,17 @@ export const ZAI_PROVIDER_ID = "zai" as const;
 export const ZAI_CN_PROVIDER_ID = "zai_cn" as const;
 export const OAUTH_LINKED_BIGMODEL_KEY = "oauth:linked_bigmodel" as const;
 
+/** 旧官方账号的保留键；不包括自定义模型 Key、MCP OAuth 或自托管鉴权。 */
+export function isRemovedProductAccountCredential(key: string): boolean {
+  return (
+    key === "zcodejwttoken" ||
+    /^oauth:(?:(?:zai|zai_cn|bigmodel):|(?:active_provider|linked_bigmodel|session_revision|login_attribution)$)/.test(
+      key,
+    ) ||
+    key.startsWith("account-provider:")
+  );
+}
+
 export function isZaiOAuthProvider(provider: string | null | undefined): boolean {
   return provider === ZAI_PROVIDER_ID || provider === ZAI_CN_PROVIDER_ID;
 }

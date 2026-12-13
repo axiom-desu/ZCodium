@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import { OAUTH_SESSION_REVISION_KEY, OAUTH_LINKED_BIGMODEL_KEY } from "@zcode/shared";
+import { OAUTH_SESSION_REVISION_KEY, OAUTH_LINKED_BIGMODEL_KEY, isRemovedProductAccountCredential } from "@zcode/shared";
 import { readFile } from "node:fs/promises";
 import { homedir } from "node:os";
 import { join, resolve } from "node:path";
@@ -131,11 +131,16 @@ export function createSharedZCodeCredentialStore(
     if (await commit(mutation)) await notifyCredentialChange(filePath);
   };
 
+  // Coding Plan 手填 Key 有独立的本地身份；只屏蔽旧 OAuth 材料。
+  const isArchivedLogin = (key: string) =>
+    !key.startsWith("account-provider:") && isRemovedProductAccountCredential(key);
   const loadMany = async (keys: readonly string[]): Promise<Record<string, string | null>> => {
+    if (keys.every(isArchivedLogin)) return Object.fromEntries(keys.map((key) => [key, null]));
     const raw = await readCurrent();
     return Object.fromEntries(
       await Promise.all(
         keys.map(async (key) => {
+          if (isArchivedLogin(key)) return [key, null];
           const value = raw[validateCredentialKey(key)];
           return [key, value === undefined ? null : await cipher.decrypt(value)];
         }),
@@ -184,31 +189,8 @@ export function createSharedZCodeCredentialStore(
     return committed;
   };
 
-  const loadOAuthSessionSnapshot = async (): Promise<Record<string, string | null>> => {
-    const raw = await readCurrent();
-    const activeRaw = raw[SHARED_ZCODE_CREDENTIAL_KEYS.activeProvider];
-    const provider = activeRaw === undefined ? null : await cipher.decrypt(activeRaw);
-    const keys = [
-      SHARED_ZCODE_CREDENTIAL_KEYS.activeProvider,
-      SHARED_ZCODE_CREDENTIAL_KEYS.zcodeJwtToken,
-      OAUTH_SESSION_REVISION_KEY,
-      ...(provider
-        ? [
-            `oauth:${provider}:access_token`,
-            `oauth:${provider}:refresh_token`,
-            `oauth:${provider}:user_info`,
-          ]
-        : []),
-    ];
-    return Object.fromEntries(
-      await Promise.all(
-        keys.map(async (key) => [
-          key,
-          raw[key] === undefined ? null : await cipher.decrypt(raw[key]),
-        ]),
-      ),
-    );
-  };
+  const loadOAuthSessionSnapshot = async (): Promise<Record<string, string | null>> =>
+    Object.fromEntries(Object.values(SHARED_ZCODE_CREDENTIAL_KEYS).map((key) => [key, null]));
 
   return {
     filePath,
@@ -320,6 +302,7 @@ export function createSharedZCodeCredentialStore(
     },
 
     async load(key: string): Promise<string | null> {
+      if (isArchivedLogin(key)) return null;
       const rawCredentials = await readCurrent();
       const rawValue = rawCredentials[validateCredentialKey(key)];
       if (rawValue === undefined) {

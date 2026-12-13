@@ -160,10 +160,10 @@ controller lease 是用户级文件锁。谁参与了它，谁才互斥：
 macOS：
 
 1. `xattr -d com.apple.quarantine ./zcode && chmod +x ./zcode`（SEA 只有 ad-hoc 签名）；
-2. `./zcode login`；
+2. 按[配置](../../usage/03-config.md)建立个人 provider 并填入自己的 API Key；
 3. 系统设置给运行 zcode 的终端 App 打开「辅助功能」「屏幕录制」，重启终端。
 
-Windows：`.\zcode.exe login` 后直接使用；SmartScreen 拦截时选「仍要运行」。
+Windows：`.\zcode.exe` 按[配置](../../usage/03-config.md)建好个人 provider 后直接使用；SmartScreen 拦截时选「仍要运行」。
 
 ## 待办
 

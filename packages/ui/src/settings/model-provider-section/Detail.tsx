@@ -397,7 +397,16 @@ export function ModelProviderSectionDetail({
   }, [selectedItemKey]);
 
   if (!selectedNavItem) {
-    return <ModelProviderLoadingCard loadingLabel={loadingLabel} />;
+    // 不提供官方账号预设后，全新安装可能没有任何可选供应商；此时给出空状态，而不是一直 Loading。
+    // 仍在上游加载或已有可选节点（选择尚未解析）时保留 loading。
+    if (presetLoading || navigationItems.length > 0) {
+      return <ModelProviderLoadingCard loadingLabel={loadingLabel} />;
+    }
+    return (
+      <div className="rounded-xl border border-border bg-surface p-3 text-ui-base text-foreground-subtle">
+        {intl.formatMessage({ id: "settings.modelProvider.empty" })}
+      </div>
+    );
   }
 
   if (selectedNavItem.type === "preset") {

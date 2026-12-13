@@ -8,7 +8,7 @@
 个人 provider、模型选择 → ~/.zcode/v2/provider_config.json
 运行、权限、MCP、Hook、插件 → ~/.zcode/cli/config.json
 项目运行设置 → <project>/zcode.json、<project>/.zcode/config.json
-账号登录凭据 → 凭据存储，不作为普通模型配置公开
+API Key → 凭据存储，不作为普通模型配置公开（ZCodium 不使用官方账号登录）
 ```
 
 `ZCODE_DATA_BASE_DIR` 改变 provider/凭据等数据基目录。个人模型文件可显式用 `ZCODE_PERSONAL_PROVIDER_CONFIG_FILE` 指定。不同构建的路径和兼容入口可能不同，先核对本次 CLI 的行为。

@@ -1,5 +1,16 @@
 import type { MigrationResult } from "@zcode/shared/sqlite-migrations";
 
+export interface LegacyDesktopSessionImportInput {
+  legacyRoot: string;
+  desktopRoot: string;
+}
+
+export interface PendingLegacyDesktopSessionImport {
+  sessionCount: number;
+  dismiss(): Promise<void>;
+  importSessions(): Promise<void>;
+}
+
 export interface AgentStorageMigrationInput {
   /** 复用已有 Agent executable resolver 的结果；协议命令前的 runtime 参数原样保留。 */
   command: {

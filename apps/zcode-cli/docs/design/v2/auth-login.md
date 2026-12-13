@@ -1,5 +1,7 @@
 # Auth Login
 
+> ZCodium 边界：官方账号 OAuth 登录已移除，`loginZCodeCli` / `loginBigmodelCodingPlan` 直接抛出 `auth_failed`。仅保留手填 Coding Plan API Key；归档的 OAuth 凭据键读取为空，不删除、不向官方验证。下文为上游历史设计。
+
 ## Project Access Token migration
 
 OAuth account availability and request authentication must not read or decrypt legacy

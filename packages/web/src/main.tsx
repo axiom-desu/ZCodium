@@ -40,10 +40,7 @@ import {
   createAcknowledgedWebRemoteControlRelayProtocol,
 } from "@zcode/client";
 
-import { WebCallbackPage } from "./auth/WebCallbackPage.js";
-import { WebLoginPage } from "./auth/WebLoginPage.js";
 import { createWebAuthService } from "./auth/webAuthService.js";
-import { WEB_ZAI_OAUTH_CONFIG, resolveWebAuthDevReturnTo } from "./auth/webZaiOAuthConfig.js";
 import {
   ConversationShareLandingLoader,
   ConversationShareLandingStatus,
@@ -292,23 +289,6 @@ function isWebOAuthCallback(params: URLSearchParams): boolean {
   );
 }
 
-function renderWebAuthCallbackPage(): void {
-  document.title = "ZCode - Web Remote Control Sign In";
-  // 区域登录的 state 来自服务端，回跳地址只记在 pending 里；必须在 handleCallback 取出前读取。
-  const safeRetryTarget = webAuthService.resolveCallbackReturnTo(window.location.href);
-  root.render(
-    <WebCallbackPage
-      authService={webAuthService}
-      onSuccess={({ appReturnTo }) => {
-        window.location.replace(appReturnTo ?? "/remote/v4");
-      }}
-      onRetry={() => {
-        window.location.replace(safeRetryTarget ?? "/remote/v4");
-      }}
-    />,
-  );
-}
-
 async function renderConversationSharePage(): Promise<void> {
   // 页面语言跟随路径前缀：/cn/share 中文，裸 /share 英文。
   const routeLocale = resolveConversationShareRouteLocale(window.location.pathname);
@@ -362,20 +342,14 @@ async function renderConversationSharePage(): Promise<void> {
       shareCode={shareCode}
       client={client}
       getAccessToken={() => getMockToken() ?? webAuthService.getZCodeJwtToken()}
-      onLogin={(provider, signal) => {
-        if (mockMode) {
-          window.sessionStorage.setItem("zcode:share:mock-auth", "owner");
-          window.location.reload();
-          return;
-        }
-        return webAuthService.startLogin({
-          signal,
-          provider,
-          appReturnTo: window.location.href,
-          redirectUri: WEB_ZAI_OAUTH_CONFIG.shareRedirectUri,
-          devReturnTo: resolveWebAuthDevReturnTo(WEB_ZAI_OAUTH_CONFIG, "share"),
-        });
-      }}
+      onLogin={
+        mockMode
+          ? () => {
+              window.sessionStorage.setItem("zcode:share:mock-auth", "owner");
+              window.location.reload();
+            }
+          : undefined
+      }
       onLogout={onLogout}
       locale={routeLocale}
       theme={resolveWebThemePreference("zai-light")}
@@ -384,9 +358,11 @@ async function renderConversationSharePage(): Promise<void> {
 }
 
 function renderWebLoginPage(): void {
-  document.title = "ZCode - Web Remote Control Sign In";
-  root.render(
-    <WebLoginPage onLogin={(provider, signal) => remoteEntry.startLogin(provider, signal)} />,
+  renderWebRemoteControlFailure(
+    toWebRemoteControlFailure(
+      "unexpected-error",
+      "Official account login is not supported by ZCodium.",
+    ),
   );
 }
 
@@ -410,14 +386,12 @@ const remoteEntry = new WebRemoteControlEntry({
     document.addEventListener("visibilitychange", onVisibilityChange);
     return () => document.removeEventListener("visibilitychange", onVisibilityChange);
   },
-  loginOptions: { devReturnTo: resolveWebAuthDevReturnTo(WEB_ZAI_OAUTH_CONFIG) },
   token: createWebRemoteControlV2TokenClient(window.location.origin),
   connect: (connection) => {
     void bootstrapExternalRelayWebRemoteControl(connection);
   },
   onView: (view) => {
-    if (view.kind === "callback") renderWebAuthCallbackPage();
-    else if (view.kind === "login") renderWebLoginPage();
+    if (view.kind === "callback" || view.kind === "login") renderWebLoginPage();
     else if (view.kind === "devices") {
       document.title = "ZCode - Web Remote Control";
       root.render(
@@ -1835,7 +1809,7 @@ async function bootstrapWebApp() {
     document.documentElement.lang = resolveWebRemoteControlScreenLocale(navigator.language);
   }
   if (isWebOAuthCallback(params)) {
-    renderWebAuthCallbackPage();
+    renderWebLoginPage();
     return;
   }
 

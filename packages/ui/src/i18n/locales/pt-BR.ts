@@ -8129,8 +8129,7 @@ const ptBR: Record<string, string> = {
   "chat.error.collapseDetails": "Ocultar detalhes",
   "chat.error.feedback": "Relatar problema",
   "chat.error.feedbackOpened": "Feedback aberto com o contexto do erro anexado",
-  "chat.error.noAvailableModel":
-    "Nenhum modelo disponível. Faça upgrade ou configure um modelo personalizado.",
+  "chat.error.noAvailableModel": "Nenhum modelo disponível. Configure um modelo personalizado.",
   "chat.error.remoteNoAvailableModel":
     "Este dispositivo remoto ainda não tem um modelo disponível. Configure os modelos neste computador primeiro; eles serão sincronizados automaticamente com o dispositivo remoto depois que você salvar.",
   "chat.error.sendFailed": "Falha ao enviar. Tente novamente mais tarde.",

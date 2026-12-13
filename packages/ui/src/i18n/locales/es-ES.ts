@@ -8189,7 +8189,7 @@ const esES: Record<string, string> = {
   "chat.error.feedbackOpened":
     "Se abrió el formulario de comentarios con el contexto del error adjunto",
   "chat.error.noAvailableModel":
-    "No hay ningún modelo disponible. Mejora tu plan o configura un modelo personalizado.",
+    "No hay ningún modelo disponible. Configura un modelo personalizado.",
   "chat.error.remoteNoAvailableModel":
     "Este dispositivo remoto aún no tiene modelos disponibles. Configura primero los modelos en este equipo; se sincronizarán automáticamente con el dispositivo remoto al guardar.",
   "chat.error.sendFailed": "No se pudo enviar. Inténtalo más tarde.",

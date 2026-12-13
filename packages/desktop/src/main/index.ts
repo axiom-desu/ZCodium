@@ -81,6 +81,7 @@ import {
   getDataBaseDir,
   getExportLogDir,
   getZCodeDataRootDir,
+  prepareLegacyDesktopSessionImport,
   normalizeRuntimeProcessEnv,
   setDataBaseDir,
   migrateApplicationStorage,
@@ -994,11 +995,11 @@ const UPDATE_STATUS_WINDOW_PROGRESS_HEIGHT = 224;
 const UPDATE_STATUS_WINDOW_READY_HEIGHT = UPDATE_STATUS_WINDOW_PROGRESS_HEIGHT - 54;
 const UPDATE_STATUS_WINDOW_TRAFFIC_LIGHT_POSITION = { x: 10, y: 10 } as const;
 const mainSettingService = createSettingService();
-const webRemoteControlCredentialService = createCredentialService();
+const webRemoteControlCredentialService = createCredentialService({ disableProductAccount: true });
 const appLaunchGate = createAppLaunchGate();
 const appLaunchCoordinator = createAppLaunchCoordinator(appLaunchGate);
-const appTelemetryCredentialService = createCredentialService();
-const autoUpdateCredentialService = createCredentialService();
+const appTelemetryCredentialService = createCredentialService({ disableProductAccount: true });
+const autoUpdateCredentialService = createCredentialService({ disableProductAccount: true });
 async function resolveCurrentZCodeEndpointOrigin() {
   return resolveZCodeEndpointOrigin({
     env: ZCODE_ENV,
@@ -2717,6 +2718,44 @@ app.whenReady().then(async () => {
     currentApplicationLocale = resolveSystemApplicationLocale();
   }
   applicationLocaleResolved = true;
+
+  if (
+    gotTheLock &&
+    app.isPackaged &&
+    !process.env.ZCODE_SESSION_DB_PATH?.trim() &&
+    !process.env.ZCODE_SESSION_DB?.trim() &&
+    !process.env.ZCODE_STORAGE_DIR?.trim() &&
+    !process.env.ZCODE_AGENT_SERVER_COMMAND?.trim()
+  ) {
+    // 旧包把会话写入 .zcodium，而 4.2 的任务索引仍指向这些会话；先确认，再启动任何本地 Host。
+    try {
+      const pending = await prepareLegacyDesktopSessionImport({
+        legacyRoot: join(runtimeHomePath ?? homedir(), ".zcodium"),
+        desktopRoot: getZCodeDataRootDir(),
+      });
+      if (pending) {
+        const chinese = currentApplicationLocale === "zh-CN";
+        const { response, checkboxChecked } = await dialog.showMessageBox({
+          type: "question",
+          title: chinese ? "导入 ZCodium 旧会话" : "Import previous ZCodium sessions",
+          message: chinese
+            ? `找到 ${pending.sessionCount} 个与本机任务匹配的旧会话。是否导入？`
+            : `Import ${pending.sessionCount} previous sessions matching local tasks?`,
+          detail: chinese
+            ? "只复制匹配的会话与受管附件，不修改旧库，不导入账号或凭据。"
+            : "Copies matched history and managed attachments. The old database and credentials are untouched.",
+          buttons: chinese ? ["导入", "暂不导入"] : ["Import", "Not now"],
+          defaultId: 1,
+          cancelId: 1,
+          checkboxLabel: chinese ? "不再询问" : "Do not ask again",
+        });
+        if (response === 0) await pending.importSessions();
+        else if (checkboxChecked) await pending.dismiss();
+      }
+    } catch {
+      logger.warn("[startup] 旧会话导入未完成，未覆盖现有会话库");
+    }
+  }
 
   // 清单只属于预装进程；异步读取不能成为 Host 或聊天的启动屏障。
   const preinstalledToolsConfiguration = loadPreinstalledToolsCatalog(logger).then((tools) => ({

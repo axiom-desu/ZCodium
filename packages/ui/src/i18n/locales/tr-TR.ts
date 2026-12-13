@@ -8094,8 +8094,7 @@ const trTR: Record<string, string> = {
   "chat.error.collapseDetails": "Ayrıntıları gizle",
   "chat.error.feedback": "Sorun bildir",
   "chat.error.feedbackOpened": "Geri bildirim formu hata bağlamı eklenerek açıldı",
-  "chat.error.noAvailableModel":
-    "Kullanılabilir model yok. Planınızı yükseltin veya özel bir model ayarlayın.",
+  "chat.error.noAvailableModel": "Kullanılabilir model yok. Özel bir model ayarlayın.",
   "chat.error.remoteNoAvailableModel":
     "Bu uzak cihazda henüz kullanılabilir model yok. Önce modelleri bu bilgisayarda yapılandırın. Kaydettiğinizde modeller uzak cihazla otomatik olarak eşitlenir.",
   "chat.error.sendFailed": "Gönderilemedi. Daha sonra yeniden deneyin.",

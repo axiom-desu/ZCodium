@@ -20,6 +20,7 @@ import {
   credentialRecordSchema,
   credentialValueSchema,
   isCredentialDecryptError,
+  isRemovedProductAccountCredential,
 } from "@zcode/shared";
 import type { ICredentialService } from "./credential.js";
 import { type CredentialCipherProvider } from "./providers/credentialCipherProvider.js";
@@ -103,6 +104,7 @@ async function writeAll(credentialsFile: string, data: Record<string, string>): 
 
 interface CredentialServiceDependencies {
   cipherProvider?: CredentialCipherProvider;
+  disableProductAccount?: boolean;
   /** Host 私有的持久化成功通知；不进入 Renderer/RPC 凭据接口。 */
   onDidMutate?: (event: {
     operation: "save" | "delete" | "batch" | "recover";
@@ -141,6 +143,12 @@ export interface LocalCredentialService extends ICredentialService {
 export function createCredentialService(
   dependencies: CredentialServiceDependencies = {},
 ): LocalCredentialService {
+  const blocked = (key: string) =>
+    dependencies.disableProductAccount === true && isRemovedProductAccountCredential(key);
+  const allowed = (key: string) => !blocked(key);
+  function requireWritable(key: string) {
+    if (blocked(key)) throw new Error("Official account credentials are not writable");
+  }
   const ciphers = new Map<string, CredentialCipherProvider>();
   function cipherForFile(file: string): CredentialCipherProvider {
     if (dependencies.cipherProvider) return dependencies.cipherProvider;
@@ -154,16 +162,25 @@ export function createCredentialService(
   /** 调用方必须已在 withCredentialFileMutation 内；迁移写入与恢复共用同一代次屏障。 */
   async function readCurrentLocked(file: string) {
     const current = await readAll(file, true);
-    const migrated = await migrateCredentialRecord(current, cipherForFile(file));
-    if (migrated) await writeAll(file, migrated);
-    return migrated ?? current;
+    const local = Object.fromEntries(Object.entries(current).filter(([key]) => allowed(key)));
+    const migrated = await migrateCredentialRecord(local, cipherForFile(file));
+    if (!migrated) return current;
+    // 保留废弃账号的密文原样，不因 BYOK 的凭据格式迁移改写它们。
+    const merged = { ...current, ...migrated };
+    await writeAll(file, merged);
+    return merged;
   }
   async function readCurrent(file: string) {
     // 普通读取不取得写锁（慢写入曾让登录读取等锁超时），由读取前后的恢复代次校验拒绝旧结果。
     // 只有仍含旧格式值时才进入变更锁迁移一次。
     const current = await readAll(file);
     const cipher = cipherForFile(file);
-    if (!Object.values(current).some((value) => cipher.needsMigration?.(value))) return current;
+    if (
+      !Object.entries(current).some(
+        ([key, value]) => allowed(key) && cipher.needsMigration?.(value),
+      )
+    )
+      return current;
     return withCredentialFileMutation(file, () => readCurrentLocked(file));
   }
 
@@ -225,6 +242,15 @@ export function createCredentialService(
       return result;
     },
     async deleteUnreadable(keys, options) {
+      if (
+        [
+          ...keys,
+          ...(options?.removeKeys ?? []),
+          ...Object.keys(options?.replacements ?? {}),
+          ...Object.keys(options?.expected ?? {}),
+        ].some(blocked)
+      )
+        return false;
       const credentialsFile = getCredentialsFile();
       // Bug 原因：Host 经凭据桥由 Main 加密后才进入文件变更流程领取代次。加密在自动重置前、
       // 写盘在重置后时，屏障领取到的已是新代次，旧密钥密文覆盖新登录且返回成功，冷启动无法解密。
@@ -284,6 +310,7 @@ export function createCredentialService(
       return mutatedKeys !== null;
     },
     async loadMany(keys) {
+      if (keys.every(blocked)) return Object.fromEntries(keys.map((key) => [key, null]));
       const credentialsFile = getCredentialsFile();
       const cipherProvider = cipherForFile(credentialsFile);
       const validatedKeys = keys.map((key) => credentialKeySchema.parse(key));
@@ -292,13 +319,17 @@ export function createCredentialService(
         await Promise.all(
           validatedKeys.map(async (key) => [
             key,
-            creds[key] === undefined ? null : await cipherProvider.decrypt(creds[key]),
+            blocked(key) || creds[key] === undefined
+              ? null
+              : await cipherProvider.decrypt(creds[key]),
           ]),
         ),
       );
     },
 
     async updateMany(changes, options) {
+      if ([...Object.keys(changes), ...Object.keys(options?.expected ?? {})].some(blocked))
+        return false;
       const credentialsFile = getCredentialsFile();
       // 加密前领取代次，通知在作用域外，原因见 deleteUnreadable。
       const mutatedKeys = await withCredentialGeneration(credentialsFile, async () => {
@@ -345,6 +376,7 @@ export function createCredentialService(
     },
 
     async recoverUnreadable(key, assertCurrent) {
+      if (blocked(key)) return null;
       const credentialsFile = getCredentialsFile();
       const cipherProvider = cipherForFile(credentialsFile);
       const validatedKey = credentialKeySchema.parse(key);
@@ -373,6 +405,7 @@ export function createCredentialService(
     },
 
     async load(key: string): Promise<string | null> {
+      if (blocked(key)) return null;
       const credentialsFile = getCredentialsFile();
       const cipherProvider = cipherForFile(credentialsFile);
       const validatedKey = credentialKeySchema.parse(key);
@@ -386,6 +419,7 @@ export function createCredentialService(
     },
 
     async save(key: string, value: string, assertCurrent?: () => void): Promise<void> {
+      requireWritable(key);
       const credentialsFile = getCredentialsFile();
       const validatedKey = credentialKeySchema.parse(key);
       // 加密前领取代次，通知在作用域外，原因见 deleteUnreadable。
@@ -407,6 +441,7 @@ export function createCredentialService(
     },
 
     async delete(key: string, assertCurrent?: () => void): Promise<void> {
+      if (blocked(key)) return;
       const credentialsFile = getCredentialsFile();
       const validatedKey = credentialKeySchema.parse(key);
       await withCredentialFileMutation(credentialsFile, async () => {
@@ -419,6 +454,7 @@ export function createCredentialService(
     },
 
     async saveIfAbsent(key: string, value: string): Promise<string> {
+      requireWritable(key);
       const validatedKey = credentialKeySchema.parse(key);
       const validatedValue = credentialValueSchema.parse(value);
       const credentialsFile = getCredentialsFile();
@@ -442,6 +478,7 @@ export function createCredentialService(
     },
 
     async deleteIfEquals(key: string, expected: string): Promise<void> {
+      if (blocked(key)) return;
       const validatedKey = credentialKeySchema.parse(key);
       const credentialsFile = getCredentialsFile();
       const cipherProvider = cipherForFile(credentialsFile);

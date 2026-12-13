@@ -91,3 +91,35 @@ export interface IOAuthService {
 }
 
 export const IOAuthService = createServiceDescriptor<IOAuthService>(ServiceChannels.OAuth);
+
+/** 旧客户端仍可发现频道，但不再实例化账号供应商、恢复凭据或进行 OAuth。 */
+export function createLocalOnlyOAuthService(): IOAuthService {
+  const signedOut = (): OAuthAccountAvailability => ({
+    loginProvider: null,
+    userId: null,
+    sessionRevision: null,
+    families: [],
+  });
+  const unavailable = async (): Promise<never> => {
+    throw new Error("Official account login is not supported by ZCodium");
+  };
+  return {
+    onDidChangeSession: () => ({ dispose() {} }),
+    getProviders: async () => [],
+    getActiveProvider: async () => null,
+    getAccountAvailability: async () => signedOut(),
+    getWebsiteSession: async () => null,
+    refreshAccountProfile: async () => signedOut(),
+    restoreCachedSession: async () => null,
+    restoreCachedSessionState: async () => ({ status: "signed-out" }),
+    restoreSession: async () => null,
+    startOAuth: unavailable,
+    startOAuthWithPolling: unavailable,
+    pollPendingOAuth: async () => null,
+    handleCallback: async () => null,
+    refreshToken: unavailable,
+    logout: async () => {},
+    logoutAll: async () => {},
+    cancelPending: async () => {},
+  };
+}

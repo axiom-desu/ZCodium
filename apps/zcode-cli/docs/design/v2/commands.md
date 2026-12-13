@@ -1,5 +1,7 @@
 # Command Center
 
+> ZCodium 边界：官方账号登录已移除。`/login` 只保留手填 Coding Plan API Key 的选项；`zcode login`、`zcode logout` 只输出提示并以退出码 1 结束，`/logout` 只回复提示。三者都不发起 OAuth，也不读写或清理账号凭据。下文涉及 OAuth device flow 的描述为上游历史设计。
+
 ## CLI Process Identity
 
 CLI 命令名继续保持 `zcode`，用于兼容现有 npm `bin`、脚本、help 和文档示例。普通 CLI 与 Agent 的进程名保持 `zcode-cli`；通过 `__zcode-plugin-host` 启动的 MCP 插件进程使用 `zcode-mcp-<plugin-name>`，避免在进程查看工具中把插件宿主误认为 Agent。

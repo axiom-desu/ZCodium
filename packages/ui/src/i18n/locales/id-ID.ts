@@ -8064,8 +8064,7 @@ const idID: Record<string, string> = {
   "chat.error.feedback": "Laporkan masalah",
   "chat.error.feedbackOpened":
     "Formulir umpan balik telah dibuka dengan konteks kesalahan terlampir",
-  "chat.error.noAvailableModel":
-    "Tidak ada model yang tersedia. Tingkatkan paket atau atur model kustom.",
+  "chat.error.noAvailableModel": "Tidak ada model yang tersedia. Atur model kustom.",
   "chat.error.remoteNoAvailableModel":
     "Belum ada model yang tersedia di perangkat jarak jauh ini. Atur model di komputer ini terlebih dahulu. Setelah disimpan, model akan otomatis disinkronkan ke perangkat jarak jauh.",
   "chat.error.sendFailed": "Gagal mengirim. Coba lagi nanti.",

@@ -7808,7 +7808,7 @@ const hiIN: Record<string, string> = {
   "chat.error.collapseDetails": "विवरण छिपाएँ",
   "chat.error.feedback": "समस्या की रिपोर्ट करें",
   "chat.error.feedbackOpened": "फ़ीडबैक फ़ॉर्म खुल गया है। त्रुटि से जुड़ी जानकारी अटैच है।",
-  "chat.error.noAvailableModel": "कोई मॉडल उपलब्ध नहीं है। अपग्रेड करें या कस्टम मॉडल सेट करें।",
+  "chat.error.noAvailableModel": "कोई मॉडल उपलब्ध नहीं है। कस्टम मॉडल सेट करें।",
   "chat.error.remoteNoAvailableModel":
     "इस रिमोट डिवाइस पर अभी कोई मॉडल उपलब्ध नहीं है। पहले इस कंप्यूटर पर मॉडल सेट करें। सहेजने के बाद वे अपने आप रिमोट डिवाइस पर सिंक हो जाएँगे।",
   "chat.error.sendFailed": "भेजा नहीं जा सका। बाद में फिर कोशिश करें।",
