@@ -1,4 +1,3 @@
-import { readFileSync } from "node:fs";
 import { resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { defineConfig, loadEnv } from "vite";
@@ -6,6 +5,7 @@ import react from "@vitejs/plugin-react";
 import tailwindcss from "@tailwindcss/vite";
 import { pdfJsCMapsPlugin } from "../ui/vite/pdfJsCMapsPlugin.js";
 import { thirdPartyNoticesVitePlugin } from "../../scripts/third-party-notices.mjs";
+import { collectRollingAppVersion } from "../../scripts/rolling-app-version.mjs";
 import { resolveRemoteFrontendVersion } from "./vite/remoteFrontendVersion.mjs";
 // Bugfix: Vite 配置在 Node 加载期执行，不能导入 @zcode/shared 根入口。
 // 根入口包含 NodeNext 风格的源码 re-export，Node 会按真实文件查找 .js 并在 bootstrap 阶段失败。
@@ -18,10 +18,11 @@ import {
 
 const HERE = fileURLToPath(new URL(".", import.meta.url));
 const REPO_ROOT = resolve(HERE, "../..");
-const { version, zcodeCompatibility } = JSON.parse(
-  readFileSync(resolve(REPO_ROOT, "package.json"), "utf-8"),
-) as { version: string; zcodeCompatibility?: { minCompatibleVersion?: string } };
-const minCompatibleVersion = zcodeCompatibility?.minCompatibleVersion ?? version;
+// 版本串唯一来源：与桌面 app、server、Server CLI 同源（scripts/rolling-app-version.mjs）。
+// 最低兼容版本取同一个滚动串：裸基线 4.2.0 在 SemVer 里高于 4.2.0-<日期>.<提交数>，
+// 拿基线做下限会把同一构建的 Source Server 判成不兼容。
+const rollingVersion = collectRollingAppVersion().appVersion;
+const minCompatibleVersion = rollingVersion;
 
 function resolveZCodeEnv(value: string | undefined): "test" | "production" {
   return value?.trim().toLowerCase() === "production" ? "production" : "test";
@@ -111,7 +112,7 @@ export default defineConfig(({ mode }) => {
     },
     define: {
       __ZCODE_VERSION__: JSON.stringify(
-        resolveRemoteFrontendVersion(version, process.env.WEB_REMOTE_FRONTEND_VERSION),
+        resolveRemoteFrontendVersion(rollingVersion, process.env.WEB_REMOTE_FRONTEND_VERSION),
       ),
       __ZCODE_MIN_COMPATIBLE_VERSION__: JSON.stringify(minCompatibleVersion),
       __ZCODE_COMMIT__: JSON.stringify(env.ZCODE_COMMIT || "unknown"),

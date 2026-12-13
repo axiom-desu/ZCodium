@@ -6,12 +6,14 @@ import {
 } from "./buildRemoteValidation.js";
 import { loadBuiltinProviderConfig } from "../../scripts/builtin-provider-config.mjs";
 import { stageThirdPartyNotices } from "../../scripts/third-party-notices.mjs";
+import { collectRollingAppVersion } from "../../scripts/rolling-app-version.mjs";
 
-const { version, zcodeCompatibility } = JSON.parse(readFileSync("../../package.json", "utf-8")) as {
-  version: string;
-  zcodeCompatibility?: { minCompatibleVersion?: string };
-};
-const minCompatibleVersion = zcodeCompatibility?.minCompatibleVersion ?? version;
+// 版本串唯一来源：与桌面 app、web、Server CLI 同源，否则远端部署会因
+// “remote server version mismatch” 在每次连接时重新部署。
+const { appVersion: version } = collectRollingAppVersion();
+// 最低兼容版本取同一个滚动串：裸基线 4.2.0 在 SemVer 里高于 4.2.0-<日期>.<提交数>，
+// 拿基线做下限会把同一构建的 Source Server 判成不兼容。
+const minCompatibleVersion = version;
 const { content: zcodeBuiltinProviderConfigJson } = await loadBuiltinProviderConfig();
 
 /**

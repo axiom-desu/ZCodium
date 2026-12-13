@@ -183,5 +183,6 @@
   "packages/desktop/test/credential-keyring-assets.test.ts",
   "packages/desktop/test/stdioTapCredentialRedaction.test.ts",
   "scripts/preinstalled-tools/catalog.test.ts",
+  "scripts/rolling-app-version.test.ts",
   "scripts/test/audit-conversation-session-json-out.test.mjs"
 ]

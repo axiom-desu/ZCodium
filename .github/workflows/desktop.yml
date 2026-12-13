@@ -1,7 +1,8 @@
 name: Desktop CI
 
 # ZCodium Exp 的 CI：检查 + Linux x64 打包（AppImage / deb，上传为 workflow artifact）。
-# 与打包独立，检查失败不阻止打包。tag 校验与 Draft release 等版本规范确定后再接。
+# 检查与打包相互独立。推送 v<tag> 时，检查与打包都通过才把产物挂到 Draft release；
+# 草稿是否公开由维护者在 GitHub 上决定。版本规则见 .agents/specs/rolling-update.md。
 
 on:
   pull_request:
@@ -38,7 +39,12 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           persist-credentials: false
+          # 滚动版本串的提交数取 git rev-list --count HEAD，浅克隆会派生出错号。
+          fetch-depth: 0
       - uses: ./.github/actions/setup-workspace
+      - name: Release version
+        # tag 推送时同时校验 tag 与被打标 commit 的滚动版本串一致。
+        run: node scripts/ci/desktop-release.mjs check-version
       - name: Typecheck
         run: pnpm typecheck
       - name: Lint
@@ -64,10 +70,14 @@ jobs:
     name: Package (linux x64)
     runs-on: ubuntu-24.04
     timeout-minutes: 60
+    env:
+      # 发布序号只进 About 展示（“构建 #N”），不进版本串。
+      ZCODE_RELEASE_BUILD_NUMBER: ${{ github.run_number }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           persist-credentials: false
+          fetch-depth: 0
       - uses: ./.github/actions/setup-workspace
       - name: Prepare runtime assets
         run: pnpm --filter @zcode/desktop prepare:runtime-assets
@@ -84,4 +94,31 @@ jobs:
           if-no-files-found: error
           compression-level: 0
           retention-days: 14
+
+  release:
+    name: Draft release
+    # 只有 tag 推送才产出 release；PR 与 main 分支构建只上传 workflow artifact。
+    if: github.event_name == 'push' && github.ref_type == 'tag'
+    needs: [checks, package]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - uses: ./.github/actions/setup-workspace
+        with:
+          install-dependencies: "false"
+      - uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7
+        with:
+          name: desktop-linux-x64
+          path: dist/release-assets
+      - name: Publish draft release
+        # 校验 tag、产物名与 SHA256SUMS 后创建 Draft（prerelease）并上传。
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: node scripts/ci/desktop-release.mjs publish
 

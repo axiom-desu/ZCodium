@@ -1,4 +1,3 @@
-import { readFileSync } from "node:fs";
 import { resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 import { defineConfig } from "tsup";
@@ -10,13 +9,14 @@ const { stageThirdPartyNotices } = await import(
   pathToFileURL(resolve(import.meta.dirname, "../../scripts/third-party-notices.mjs")).href
 );
 
-// tsup config 可能从不同 cwd 加载，基于配置文件自身目录解析仓库根 package.json。
-const rootPackageJsonPath = resolve(import.meta.dirname, "../../package.json");
-const { version, zcodeCompatibility } = JSON.parse(readFileSync(rootPackageJsonPath, "utf-8")) as {
-  version: string;
-  zcodeCompatibility?: { minCompatibleVersion?: string };
-};
-const minCompatibleVersion = zcodeCompatibility?.minCompatibleVersion ?? version;
+// 版本串唯一来源：与桌面 app、remote bundle、web、Server CLI 同源（scripts/rolling-app-version.mjs）。
+// 最低兼容版本取同一个滚动串，理由见 build-remote.ts。
+const { appVersion: version } = (
+  await import(
+    pathToFileURL(resolve(import.meta.dirname, "../../scripts/rolling-app-version.mjs")).href
+  )
+).collectRollingAppVersion();
+const minCompatibleVersion = version;
 
 const { environment: zcodeEnv, content: zcodeBuiltinProviderConfigJson } =
   await loadBuiltinProviderConfig();

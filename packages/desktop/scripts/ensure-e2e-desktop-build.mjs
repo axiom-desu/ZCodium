@@ -51,6 +51,7 @@ export const DEFAULT_E2E_DESKTOP_BUILD_INPUTS = [
   "pnpm-workspace.yaml",
   "tsconfig.base.json",
   "packages/desktop/scripts/build-metadata.mjs",
+  "scripts/rolling-app-version.mjs",
   "scripts/builtin-provider-config.mjs",
   "config/provider/zcode-builtin.json",
   "config/provider/zcode-builtin.test.json",
@@ -99,6 +100,8 @@ export const E2E_DESKTOP_BUILD_ENV_NAMES = [
   "ZCODE_PACKAGED_AGENT_OTEL_HEADERS",
   "ZCODE_PACKAGED_AGENT_OTEL_SERVICE_NAME",
   "ZCODE_PRODUCTION_BASE_URL",
+  // 发布序号经 build-metadata 写进 About 的展示字段，变化时必须使 E2E 构建缓存失效。
+  "ZCODE_RELEASE_BUILD_NUMBER",
   "ZCODE_TEST_BASE_URL",
 ];
 

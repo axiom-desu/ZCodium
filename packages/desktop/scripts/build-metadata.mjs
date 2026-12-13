@@ -3,6 +3,7 @@ import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { createRequire } from "node:module";
 import { resolve } from "node:path";
 import { fileURLToPath } from "node:url";
+import { collectRollingAppVersion } from "../../../scripts/rolling-app-version.mjs";
 
 const require = createRequire(import.meta.url);
 const moduleDir = import.meta.dirname;
@@ -79,17 +80,35 @@ function resolveCommitId() {
   }
 }
 
+/**
+ * 发布序号只用于 About 展示（官方发布构建显示“构建 #N”），由 CI 在发版时注入。
+ * 禁止让它进入版本串：它和 commitCount 不是同一套序列，混入会让自建构建永远判新于官方构建。
+ */
+function resolveReleaseBuildNumber() {
+  const rawValue = process.env.ZCODE_RELEASE_BUILD_NUMBER;
+  if (rawValue === undefined || `${rawValue}`.trim() === "") {
+    return null;
+  }
+
+  const parsed = Number(rawValue);
+  return Number.isInteger(parsed) && parsed > 0 ? parsed : null;
+}
+
 export function collectBuildMetadata() {
-  const rootPackageJson = readJson(resolve(workspaceDir, "package.json"));
   const desktopPackageJson = readJson(resolve(desktopDir, "package.json"));
+  // 版本串唯一来源：与 server、web、Server CLI 同源（scripts/rolling-app-version.mjs），
+  // 各端比对的都是同一个 commit 派生出的串。
+  const { appVersion, upstreamBaseline } = collectRollingAppVersion();
 
   return {
-    appVersion: normalizeVersion(rootPackageJson.version),
-    minCompatibleVersion: normalizeVersion(
-      rootPackageJson.zcodeCompatibility?.minCompatibleVersion ?? rootPackageJson.version,
-    ),
+    appVersion,
+    // Source Server 的最低兼容版本取同一个滚动串：裸基线 4.2.0 在 SemVer 里高于
+    // 4.2.0-<日期>.<提交数>，拿基线做下限会把同一构建的远端服务端判成不兼容。
+    minCompatibleVersion: appVersion,
+    upstreamBaseline,
     buildCommitId: resolveCommitId(),
     buildTime: new Date().toISOString(),
+    releaseBuildNumber: resolveReleaseBuildNumber(),
     electronBuilderVersion: resolveInstalledPackageVersion(
       "electron-builder",
       desktopPackageJson.devDependencies?.["electron-builder"],
@@ -139,8 +158,7 @@ const currentFilePath = fileURLToPath(import.meta.url);
 
 if (entryFilePath === currentFilePath) {
   const metadata = writeBuildMetadata();
-  process.stdout.write(`[build-meta] wrote ${metadataPath}\n`);
   process.stdout.write(
-    `[build-meta] commit=${metadata.buildCommitId} time=${metadata.buildTime}\n`,
+    `[build-meta] wrote ${metadataPath}\n[build-meta] version=${metadata.appVersion} commit=${metadata.buildCommitId} time=${metadata.buildTime}\n`,
   );
 }

@@ -1,15 +1,18 @@
-import { readFileSync } from "node:fs";
 import { defineConfig } from "tsup";
 import { resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 
-const rootPackageJson = JSON.parse(
-  readFileSync(resolve(import.meta.dirname, "../../package.json"), "utf8"),
-) as { version: string; zcodeCompatibility?: { minCompatibleVersion?: string } };
-const minCompatibleVersion =
-  rootPackageJson.zcodeCompatibility?.minCompatibleVersion ?? rootPackageJson.version;
-
 // tsup 配置自身会被打包，构建工具需保留原始文件位置，不能被内联后重定位。
+// 版本串唯一来源：与桌面 app、server、web 同源（scripts/rolling-app-version.mjs）。
+// 最低兼容版本取同一个滚动串：裸基线 4.2.0 在 SemVer 里高于 4.2.0-<日期>.<提交数>，
+// 拿基线做下限会把同一构建的 Source Server 判成不兼容。
+const { appVersion: version } = (
+  await import(
+    pathToFileURL(resolve(import.meta.dirname, "../../scripts/rolling-app-version.mjs")).href
+  )
+).collectRollingAppVersion();
+const minCompatibleVersion = version;
+
 const { loadBuiltinProviderConfig } = await import(
   pathToFileURL(resolve(import.meta.dirname, "../../scripts/builtin-provider-config.mjs")).href
 );
@@ -17,7 +20,7 @@ const { loadBuiltinProviderConfig } = await import(
 const { content: zcodeBuiltinProviderConfigJson } = await loadBuiltinProviderConfig();
 
 export const SERVER_CLI_DEFINES = {
-  __ZCODE_VERSION__: JSON.stringify(rootPackageJson.version),
+  __ZCODE_VERSION__: JSON.stringify(version),
   __ZCODE_MIN_COMPATIBLE_VERSION__: JSON.stringify(minCompatibleVersion),
   __ZCODE_BUILTIN_PROVIDER_CONFIG_JSON__: JSON.stringify(zcodeBuiltinProviderConfigJson),
 };

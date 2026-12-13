@@ -1,5 +1,4 @@
 import { execFile } from "node:child_process";
-import { readFileSync } from "node:fs";
 import { mkdtemp, readFile, rm, symlink, writeFile } from "node:fs/promises";
 import { createRequire } from "node:module";
 import { tmpdir } from "node:os";
@@ -9,6 +8,7 @@ import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { collectBareModuleSpecifiers } from "../src/packaging/stageDependencies.js";
 import { SERVER_CLI_DEFINES } from "../tsup.config.js";
 import { loadBuiltinProviderConfig } from "../../../scripts/builtin-provider-config.mjs";
+import { collectRollingAppVersion } from "../../../scripts/rolling-app-version.mjs";
 
 describe("server cli tsup config", () => {
   it("embeds the selected environment's Built-in config used by Server Core", async () => {
@@ -18,17 +18,14 @@ describe("server cli tsup config", () => {
     );
   });
 
-  it("embeds the product version and the Source Server compatibility floor", () => {
-    const rootPackageJson = JSON.parse(
-      readFileSync(resolve(import.meta.dirname, "../../../package.json"), "utf8"),
-    ) as { version: string; zcodeCompatibility?: { minCompatibleVersion?: string } };
+  it("embeds the rolling product version and the Source Server compatibility floor", () => {
+    const { appVersion } = collectRollingAppVersion();
 
-    expect(JSON.parse(SERVER_CLI_DEFINES.__ZCODE_VERSION__)).toBe(rootPackageJson.version);
-    // 缺少这个 define 时 shared 的 ZCODE_MIN_COMPATIBLE_VERSION 会回退为产品版本，
-    // Desktop 与远端 Server 的兼容性判定就失去了独立的下限。
-    expect(JSON.parse(SERVER_CLI_DEFINES.__ZCODE_MIN_COMPATIBLE_VERSION__)).toBe(
-      rootPackageJson.zcodeCompatibility?.minCompatibleVersion ?? rootPackageJson.version,
-    );
+    // 版本串必须与桌面 app、server、web 同源，各端的版本比对才成立。
+    expect(JSON.parse(SERVER_CLI_DEFINES.__ZCODE_VERSION__)).toBe(appVersion);
+    // 最低兼容版本取同一个滚动串：裸基线在 SemVer 里高于带 prerelease 的滚动串，
+    // 用基线做下限会把同一构建的 Source Server 判成不兼容。
+    expect(JSON.parse(SERVER_CLI_DEFINES.__ZCODE_MIN_COMPATIBLE_VERSION__)).toBe(appVersion);
   });
 });
 
