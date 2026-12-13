@@ -3,14 +3,10 @@ import { READ_DEFAULT_MAX_LINES, READ_MAX_FILE_SIZE_BYTES } from "@zcode/contrac
 import type {
   FilePartSource,
   FileSystemPort,
-  ImageProcessorPort,
-  SessionId,
-  ToolArtifactStorePort,
   TraceContext,
   TurnAttachment,
   TurnAttachmentMeta,
   TurnState,
-  TurnId,
 } from "../deps.js";
 import { readTextFileForModel } from "../../tool/handlers/read-text.js";
 import type { ResolvedTurnAttachment } from "../types.js";
@@ -19,6 +15,7 @@ import { parseDataUrlHeader } from "./attachment-data-url.js";
 import {
   resolveInlineMediaAttachment,
   resolveLocalMediaAttachment,
+  type InlineMediaResolverOptions,
 } from "./attachment-media-resolver.js";
 import { resolvedPlaceholderAttachment } from "./attachment-placeholder.js";
 import { inferImageMimeFromPath } from "./attachment-image.js";
@@ -30,14 +27,8 @@ import {
   resolvedPathReferenceAttachment,
 } from "./attachment-path-reference.js";
 
-type ResolveAttachmentOptions = {
-  abortSignal?: AbortSignal;
-  artifactStore?: ToolArtifactStorePort;
+type ResolveAttachmentOptions = Omit<InlineMediaResolverOptions, "existingArtifactUri"> & {
   fileSystemPort?: FileSystemPort;
-  imageProcessorPort?: ImageProcessorPort;
-  sessionId?: SessionId;
-  traceContext: TraceContext;
-  turnId?: TurnId;
   workingDirectory: string;
 };
 
@@ -113,6 +104,45 @@ async function resolveTurnAttachment(
     };
   }
 
+  if (
+    attachment.content &&
+    (attachment.sourceKind === "topic-history" || attachment.sourceKind === "clipboard-text")
+  ) {
+    // 上传后的文本材料在所属 runtime 落盘，禁止解码后当正文注入，也不使用 Host 本机路径。
+    const inline = await readInlineAttachmentContent(attachment, options);
+    const write = options.artifactStore?.writeToolResultBinaryArtifact?.bind(options.artifactStore);
+    if (!inline || !write || !options.sessionId)
+      throw new Error("Text attachment materialization unavailable");
+    const encoded = /^data:text\/plain(?:;charset=utf-8)?;base64,([A-Za-z0-9+/]*={0,2})$/.exec(
+      inline.dataUrl,
+    );
+    if (!encoded) throw new Error("Invalid text attachment encoding");
+    const data = Buffer.from(encoded[1]!, "base64");
+    const file = await write(
+      {
+        sessionId: options.sessionId,
+        turnId: options.turnId,
+        trace: options.traceContext,
+        toolCallId: `text-attachment-${index}`,
+        toolName: "prompt-attachment:text",
+        content: data,
+        contentType: "text/plain",
+        extension: "txt",
+        retention: "session",
+      },
+      { signal: options.abortSignal },
+    );
+    if (!file.path) throw new Error("Text attachment path unavailable");
+    return resolvedPathReferenceAttachment({ ...attachment, path: file.path }, file.path, {
+      filename: attachment.filename,
+      mime: "text/plain",
+      sizeBytes: data.length,
+      reason:
+        attachment.sourceKind === "topic-history"
+          ? "deferred_topic_history"
+          : "deferred_clipboard_text",
+    });
+  }
   if (attachment.content) {
     if (attachment.type === "pdf" && !isDataOrArtifactUrl(attachment.content)) {
       // PDF 曾沿用普通 file 的 inline 文本分支，损坏或伪造的正文会被 UTF-8
@@ -164,15 +194,7 @@ async function resolveTurnAttachment(
 async function resolvedInlineAttachment(
   attachment: TurnAttachment,
   index: number,
-  options: {
-    abortSignal?: AbortSignal;
-    artifactStore?: ToolArtifactStorePort;
-    existingArtifactUri?: string;
-    imageProcessorPort?: ImageProcessorPort;
-    sessionId?: SessionId;
-    traceContext: TraceContext;
-    turnId?: TurnId;
-  },
+  options: InlineMediaResolverOptions,
 ): Promise<ResolvedTurnAttachment> {
   const parsed = attachment.content?.startsWith("data:")
     ? parseDataUrlHeader(attachment.content)
@@ -242,7 +264,7 @@ async function resolveLocalFileAttachment(
       });
     }
 
-    if (attachment.sourceKind === "clipboard-text") {
+    if (attachment.sourceKind === "clipboard-text" || attachment.sourceKind === "topic-history") {
       // 长粘贴文本已经落成临时文件，预读会重新把正文塞进 prompt_attachment 系统提示。
       // 这里只交付真实本地附件引用，等模型明确需要时再通过文件读取工具进入上下文。
       return resolvedPathReferenceAttachment(attachment, attachment.path!, {
@@ -250,7 +272,10 @@ async function resolveLocalFileAttachment(
         mime,
         sizeBytes: stat.sizeBytes,
         source,
-        reason: "deferred_clipboard_text",
+        reason:
+          attachment.sourceKind === "topic-history"
+            ? "deferred_topic_history"
+            : "deferred_clipboard_text",
       });
     }
 

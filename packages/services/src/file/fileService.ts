@@ -1,6 +1,6 @@
 /* eslint-disable max-lines */
 import type { Dirent } from "node:fs";
-import { mkdir, open, readFile, readdir, realpath, stat } from "node:fs/promises";
+import { mkdir, open, readFile, readdir, realpath, stat, writeFile } from "node:fs/promises";
 import { homedir } from "node:os";
 import { extname, join, relative, sep } from "node:path";
 import type {
@@ -10,7 +10,7 @@ import type {
   FileTextSlice,
   WorkspaceFileEntry,
 } from "@zcode/shared";
-import { getMediaPreviewFormat } from "@zcode/shared";
+import { getMediaPreviewFormat, REMOTE_WORKSPACE_PREPARATION_TIMEOUT_MS } from "@zcode/shared";
 import { packWorkspaceFileEntries } from "@zcode/shared/workspaceFileEntriesCodec";
 import type { IFileService, WorkspaceFileSearchParams } from "./file.js";
 import { WORKSPACE_FILE_SEARCH_DISPLAY_CAP } from "@zcode/shared/workspaceFileSearch";
@@ -30,7 +30,9 @@ import {
 import { createServiceLogger } from "../logger/serviceLogger.js";
 import { getConversationWorkspaceDir } from "../paths.js";
 const DEFAULT_TEXT_READ_BYTES = 128 * 1024;
-const MAX_TEXT_READ_BYTES = 256 * 1024;
+// 文本读取的硬上限，本地与远程 Source Server 共用。必须与 UI 的 FILE_VIEWER_MAX_TEXT_BYTES
+// （packages/ui/src/lib/codeViewer.ts）一致，否则预览拿不到 UI 期望的长度。
+const MAX_TEXT_READ_BYTES = 512 * 1024;
 const DEFAULT_MEDIA_PREVIEW_BYTES = 4 * 1024 * 1024;
 const MAX_MEDIA_PREVIEW_BYTES = 8 * 1024 * 1024;
 const DEFAULT_BINARY_READ_BYTES = 256 * 1024;
@@ -115,7 +117,7 @@ function validateScratchWorkspaceName(name: string): string {
 function normalizeRelativePath(rootPath: string, targetPath: string): string {
   return relative(rootPath, targetPath).split(sep).join("/");
 }
-function isSkippableWorkspaceFileListError(error: unknown): boolean {
+export function isSkippableWorkspaceFileListError(error: unknown): boolean {
   const code = (error as { code?: unknown } | null)?.code;
   return code === "EACCES" || code === "EPERM" || code === "ENOENT";
 }
@@ -125,7 +127,7 @@ interface FileExistenceCacheEntry {
   expiresAt: number;
 }
 
-class FileExistenceCache {
+export class FileExistenceCache {
   private readonly entries = new Map<string, FileExistenceCacheEntry>();
 
   get size(): number {
@@ -222,6 +224,79 @@ async function statWorkspaceFileSearchIgnoreFingerprint(rootPath: string): Promi
     return `${fileStat.mtimeMs}:${fileStat.size}`;
   } catch {
     return "none";
+  }
+}
+
+// Bug 原因（ZCT-2113660144497782784）：目录的 readdir 可能永久不返回（例如 macOS 等待文件夹访问授权、
+// 网络盘无响应），且无法取消，每次调用都占住一个 libuv 线程。Desktop 重启、重连或手机端再次打开同一项目时
+// 会再读一次，线程池（默认 4 个）占满后，本进程所有文件操作都不再返回。
+// 修复：同一路径已有读取超过无响应阈值仍未返回时，复用它，不再占新线程；返回后立即删除，不缓存结果。
+// 阈值沿用 R8 的目录无响应判定；健康目录的读取到不了阈值，行为与过去相同。
+const inFlightDirectoryReads = new Map<string, { startedAt: number; entries: Promise<Dirent[]> }>();
+
+function readDirectoryEntries(path: string): Promise<Dirent[]> {
+  const pending = inFlightDirectoryReads.get(path);
+  if (pending && Date.now() - pending.startedAt >= REMOTE_WORKSPACE_PREPARATION_TIMEOUT_MS)
+    return pending.entries;
+  const read = { startedAt: Date.now(), entries: readdir(path, { withFileTypes: true }) };
+  if (!pending) {
+    const clear = () => {
+      if (inFlightDirectoryReads.get(path) === read) inFlightDirectoryReads.delete(path);
+    };
+    read.entries.then(clear, clear);
+    inFlightDirectoryReads.set(path, read);
+  }
+  return read.entries;
+}
+
+const DESIGN_SOURCE_EXTENSIONS = new Set([".html", ".htm"]);
+const DESIGN_SOURCE_MAX_BYTES = 4 * 1024 * 1024;
+
+/**
+ * 设计工具写回按文件串行（同一 Host 进程内所有 tab 共用），先按路径、再按文件身份各取一把锁（顺序固定，不会互等）：
+ * - 文件身份（设备号 + inode）：硬链接等不同路径指向同一文件时也串行（!3450 CR-01）；
+ * - 路径（realpath，不分大小写、统一分隔符）：外部「写临时文件再改名」保存后 inode 变了，同一路径的写回仍串行。
+ * 拿不到 inode（个别文件系统报 0）时只用路径锁；文件不存在等按原路径，之后的读取会照常报错。
+ */
+const designSourceLocks = new Map<string, Promise<unknown>>();
+
+function withDesignSourceKeyLock<T>(key: string, task: () => Promise<T>): Promise<T> {
+  const previous = designSourceLocks.get(key) ?? Promise.resolve();
+  const next = previous.then(task, task);
+  const settled = next.catch(() => undefined);
+  designSourceLocks.set(key, settled);
+  void settled.then(() => {
+    if (designSourceLocks.get(key) === settled) designSourceLocks.delete(key);
+  });
+  return next;
+}
+
+async function withDesignSourceLock<T>(path: string, task: () => Promise<T>): Promise<T> {
+  const resolved = await realpath(path).catch(() => path);
+  const pathKey = `path:${resolved.replace(/\\/g, "/").toLowerCase()}`;
+  return withDesignSourceKeyLock(pathKey, async () => {
+    const identity = await stat(path, { bigint: true }).catch(() => null);
+    if (!identity || identity.ino <= 0n) return task();
+    return withDesignSourceKeyLock(`inode:${identity.dev}:${identity.ino}`, task);
+  });
+}
+
+async function readDesignSource(path: string): Promise<string> {
+  if (!DESIGN_SOURCE_EXTENSIONS.has(extname(path).toLowerCase())) {
+    throw new Error(`Design source must be an HTML file: ${path}`);
+  }
+  const fileStat = await stat(path);
+  if (!fileStat.isFile() || fileStat.size > DESIGN_SOURCE_MAX_BYTES) {
+    throw new Error(`Design source is not a readable HTML file: ${path}`);
+  }
+  // Bugfix（!3450 CR-01）：以前按 "utf-8" 直接解码，GBK 等非 UTF-8 文件的非法字节变成 U+FFFD，
+  // 改一个数值写回就把全文非 ASCII 字符永久替换（撤销栈里的写前内容也已损坏）。
+  // 改成严格解码：不能无损往返的文件直接报错，前端按读不了处理、不写回。
+  const bytes = await readFile(path);
+  try {
+    return new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(bytes);
+  } catch {
+    throw new Error(`Design source is not valid UTF-8: ${path}`);
   }
 }
 
@@ -369,7 +444,7 @@ export function createFileService(options: CreateFileServiceOptions = {}): IFile
 
   return {
     async readdir(params: { path: string; includeHidden?: boolean }): Promise<FileEntry[]> {
-      const entries = await readdir(params.path, { withFileTypes: true });
+      const entries = await readDirectoryEntries(params.path);
       const visibleEntries = await Promise.all(
         entries
           .filter((e) => {
@@ -504,7 +579,7 @@ export function createFileService(options: CreateFileServiceOptions = {}): IFile
         const { bytesRead } = await handle.read(buffer, 0, readLength, offset);
         const chunk = buffer.subarray(0, bytesRead);
         const isBinary = isProbablyBinary(chunk);
-        // 性能说明：文本读取始终受 256KB 硬上限约束，调用方可据 truncated 决定是否展示，
+        // 性能说明：文本读取始终受 MAX_TEXT_READ_BYTES（512KB）硬上限约束，调用方可据 truncated 决定如何展示，
         // 避免大文件或远程文件一次性 readFile 把 utility process 和 renderer 一起拖慢。
         return {
           path: params.path,
@@ -631,6 +706,25 @@ export function createFileService(options: CreateFileServiceOptions = {}): IFile
       transform: "sync-gitignore" | "reset-defaults";
     }): Promise<{ content: string }> {
       return transformWorkspaceFileSearchIgnore(params.rootPath, params.transform);
+    },
+    async readDesignSourceFile(params: { path: string }): Promise<{ content: string }> {
+      return { content: await readDesignSource(params.path) };
+    },
+    async writeDesignSourceFile(params: {
+      path: string;
+      expectedContent: string;
+      content: string;
+    }): Promise<{ written: boolean }> {
+      // Bugfix（!3450 CR-02）：以前「读、比较、写」是分开的两步，两个 tab 同时提交时都能通过比较，后写的覆盖先写的。
+      // 现在按文件串行：后进来的在前一个写完后才比较，内容已变就返回 changed。设计工具之外的写入者（Agent、编辑器）
+      // 不经过这里，仍只靠内容比较兜底，窗口限于这一次读写之间。
+      return withDesignSourceLock(params.path, async () => {
+        if ((await readDesignSource(params.path)) !== params.expectedContent) {
+          return { written: false };
+        }
+        await writeFile(params.path, params.content, "utf-8");
+        return { written: true };
+      });
     },
     async writeWorkspaceFileSearchIgnore(params: {
       rootPath: string;

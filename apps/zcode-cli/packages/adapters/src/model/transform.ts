@@ -5,6 +5,7 @@
 import { type ModelMessage as AiSdkModelMessage, type ToolResultPart } from "ai";
 import {
   ModelErrorCode,
+  isBlockIndex,
   modelMessageContentToText,
   type ModelCacheControl,
   type ModelInputMessage,
@@ -25,9 +26,10 @@ import { dataUrlToDataContent, unsupportedInputMediaText } from "./media-transfo
 import { normalizeOpenAiCompatibleSystemMessages } from "./system-message-compat.js";
 
 export interface AiSdkMessageTransformOptions {
+  toolSearchEnabled?: boolean;
   apiFormat?: string;
   providerOptions?: Record<string, unknown>;
-  providerKind?: "openai" | "anthropic" | "openai-compatible" | "gateway" | "custom";
+  providerKind?: "openai" | "anthropic" | "openai-compatible" | "google" | "gateway" | "custom";
   stripMedia?: boolean;
   inputFormat?: ModelInputFormat;
 }
@@ -39,9 +41,6 @@ type AiSdkToolResultOutput = ToolResultPart["output"];
 type AiSdkProviderOptions = NonNullable<
   Extract<AiSdkModelMessage, { role: "system" }>["providerOptions"]
 >;
-type AiSdkAssistantTransformOptions = AiSdkMessageTransformOptions & {
-  stripOpenAiResponsesStoredReasoning?: boolean;
-};
 
 export function toAiSdkMessages(
   messages: ModelInputMessage[],
@@ -51,8 +50,7 @@ export function toAiSdkMessages(
     options.providerKind === "openai-compatible"
       ? normalizeOpenAiCompatibleSystemMessages(messages)
       : messages;
-  const shouldStripOpenAiResponsesStoredReasoning =
-    shouldStripStoredReasoningForOpenAiResponsesStatelessReplay(options);
+  const isOpenAiResponsesStatelessReplay = isOpenAiResponsesStatelessReplayBoundary(options);
 
   const transformedMessages: AiSdkModelMessage[] = [];
   let pendingToolMediaParts: Extract<AiSdkUserContent, unknown[]> = [];
@@ -86,12 +84,12 @@ export function toAiSdkMessages(
         break;
 
       case "assistant": {
+        const content = toAiSdkAssistantContent(message.content, message.toolCalls, options);
         transformedMessages.push({
           role: "assistant",
-          content: toAiSdkAssistantContent(message.content, message.toolCalls, {
-            ...options,
-            stripOpenAiResponsesStoredReasoning: shouldStripOpenAiResponsesStoredReasoning,
-          }),
+          content: isOpenAiResponsesStatelessReplay
+            ? toOpenAiResponsesReplayContent(content, options)
+            : content,
           ...providerOptionsForCacheControl(message.cacheControl),
         });
         break;
@@ -132,6 +130,9 @@ export function toAiSdkMessages(
               type: "tool-result",
               toolCallId: message.toolCallId,
               toolName,
+              // SDK 合并连续 tool message 时只保留首条的 providerOptions；
+              // 缓存标记必须跟随具体结果块，避免批次末尾标记丢失或被移到其他结果。
+              ...providerOptionsForCacheControl(message.cacheControl),
               output: frameReferenceFailure
                 ? { type: "error-text", value: frameReferenceFailure }
                 : toAiSdkToolResultOutput(
@@ -142,7 +143,6 @@ export function toAiSdkMessages(
                   ),
             },
           ],
-          ...providerOptionsForCacheControl(message.cacheControl),
         });
         pendingToolMediaParts.push(...toolMediaParts);
         break;
@@ -168,15 +168,25 @@ function toAiSdkToolResultOutput(
 
   if (typeof content === "string") return { type: "text", value: content };
 
-  if (textifyStructuredContent) {
+  const hasToolReferences = content.some((block) => block.type === "tool_reference");
+  if (textifyStructuredContent && !hasToolReferences) {
     return { type: "text", value: toStructuredToolResultText(content, options) };
   }
 
-  if (options.stripMedia) {
+  if (options.stripMedia && !hasToolReferences) {
     return { type: "text", value: modelMessageContentToText(content) };
   }
 
-  const value = content.flatMap((block) => contentBlockToAiSdkToolResultParts(block, options));
+  // 工具引用不是媒体：媒体降级不能把引用变成名字文本，否则服务端无法展开定义。
+  const value = content.flatMap((block) => {
+    if (block.type !== "tool_reference" && (textifyStructuredContent || options.stripMedia)) {
+      const text = textifyStructuredContent
+        ? toStructuredToolResultText([block], options)
+        : modelMessageContentToText([block]);
+      return text ? [{ type: "text" as const, text }] : [];
+    }
+    return contentBlockToAiSdkToolResultParts(block, options);
+  });
   return value.length > 0
     ? { type: "content", value }
     : { type: "text", value: modelMessageContentToText(content) };
@@ -189,6 +199,20 @@ function contentBlockToAiSdkToolResultParts(
   switch (block.type) {
     case "text":
       return block.text.length > 0 ? [{ type: "text", text: block.text }] : [];
+
+    case "tool_reference":
+      if (options.providerKind !== "anthropic" || !options.toolSearchEnabled) {
+        throw new AiSdkModelAdapterError(
+          ModelErrorCode.InvalidModelRequest,
+          "Tool references require active Anthropic ToolSearch",
+        );
+      }
+      return [
+        {
+          type: "custom",
+          providerOptions: { anthropic: { type: "tool-reference", toolName: block.toolName } },
+        },
+      ];
 
     case "reasoning":
       return [];
@@ -263,22 +287,32 @@ function contentBlockToAiSdkToolResultParts(
 function toAiSdkAssistantContent(
   content: ModelMessageContent,
   toolCalls: ModelInputMessage["toolCalls"],
-  options: AiSdkAssistantTransformOptions,
+  options: AiSdkMessageTransformOptions,
 ): AiSdkAssistantContent {
-  const toolCallParts =
-    toolCalls?.map(
-      (toolCall): AiSdkAssistantContentPart => ({
-        type: "tool-call",
-        toolCallId: toolCall.id,
-        toolName: projectToolNameForProvider(toolCall.name, options),
-        input: toolCall.input,
-      }),
-    ) ?? [];
-
-  if (typeof content === "string" && toolCallParts.length === 0) {
+  if (typeof content === "string" && !toolCalls?.length) {
     return content;
   }
+  const toToolCallPart = (toolCall: ModelInputToolCall): AiSdkAssistantContentPart => ({
+    type: "tool-call",
+    toolCallId: toolCall.id,
+    toolName: projectToolNameForProvider(toolCall.name, options),
+    input: toolCall.input,
+    ...googleReplayProviderOptions(toolCall.providerReplay, options),
+  });
 
+  const ordered =
+    typeof content === "string" ? undefined : orderedAssistantItems(content, toolCalls);
+  if (ordered) {
+    // 有序条目（docs/design/v2/model/assistant-block-order.md）：按 orderedAssistantItems 的顺序
+    // 输出内容块与工具调用。只改变顺序，不合并块；blockIndex 不进入请求。
+    return ordered.flatMap((item) =>
+      item.kind === "content"
+        ? contentBlockToAiSdkAssistantParts(item.block, options)
+        : [toToolCallPart(item.call)],
+    );
+  }
+
+  const toolCallParts = toolCalls?.map(toToolCallPart) ?? [];
   const contentParts =
     typeof content === "string"
       ? content.length > 0
@@ -289,23 +323,53 @@ function toAiSdkAssistantContent(
   return [...contentParts, ...toolCallParts];
 }
 
+type ModelInputToolCall = NonNullable<ModelInputMessage["toolCalls"]>[number];
+
+/** 有序条目里的一个块：内容块或工具调用，带它的 blockIndex。 */
+export type OrderedAssistantItem =
+  | { kind: "content"; block: ModelMessageContentBlock; blockIndex: number }
+  | { kind: "tool"; call: ModelInputToolCall; blockIndex: number };
+
+/**
+ * 有序条目（docs/design/v2/model/assistant-block-order.md）：内容块与工具调用的 blockIndex 都合法时，
+ * 返回按 blockIndex 稳定排序的块，序号相同时内容块在前；否则返回 undefined。
+ * 请求排列和 Anthropic 规则（reasoning-history-normalization.ts）都用它，两边的判定和顺序因此一致。
+ */
+export function orderedAssistantItems(
+  content: readonly ModelMessageContentBlock[],
+  toolCalls: ModelInputMessage["toolCalls"],
+): OrderedAssistantItem[] | undefined {
+  const items: OrderedAssistantItem[] = [];
+  for (const block of content) {
+    const blockIndex = "blockIndex" in block ? block.blockIndex : undefined;
+    if (!isBlockIndex(blockIndex)) return undefined;
+    items.push({ kind: "content", block, blockIndex });
+  }
+  for (const call of toolCalls ?? []) {
+    if (!isBlockIndex(call.blockIndex)) return undefined;
+    items.push({ kind: "tool", call, blockIndex: call.blockIndex });
+  }
+  return items.sort((left, right) => left.blockIndex - right.blockIndex);
+}
+
 function contentBlockToAiSdkAssistantParts(
   block: ModelMessageContentBlock,
-  options: AiSdkAssistantTransformOptions,
+  options: AiSdkMessageTransformOptions,
 ): AiSdkAssistantContentPart[] {
   switch (block.type) {
-    case "text":
-      return block.text.length > 0 ? [{ type: "text", text: block.text }] : [];
+    case "tool_reference":
+      throw new AiSdkModelAdapterError(
+        ModelErrorCode.InvalidModelRequest,
+        "Tool references must appear inside tool results",
+      );
+    case "text": {
+      const replay = googleReplayProviderOptions(block.providerReplay, options);
+      // 空文字 part 也可能带签名（Gemini 在工具调用后的空 text 上挂签名）；有签名时保留。
+      if (block.text.length === 0 && !replay.providerOptions) return [];
+      return [{ type: "text", text: block.text, ...replay }];
+    }
 
     case "reasoning": {
-      if (
-        options.stripOpenAiResponsesStoredReasoning === true &&
-        hasOpenAiStoredReasoningItemId(block.providerOptions)
-      ) {
-        // 部分 Responses 兼容端点不支持无 previousResponseId 时回放 store=true 的
-        // reasoning item_reference；只在 Responses 无状态回放边界丢弃该引用，避免工具结果续轮变成 5xx。
-        return [];
-      }
       // 没有正文和 provider 元数据的流式 reasoning 空壳会在历史回放时被
       // Anthropic metadata 补全误认为有效 thinking；只在请求投影边界移除精确空壳。
       if (block.text.length === 0 && Object.keys(block.providerOptions ?? {}).length === 0) {
@@ -332,16 +396,72 @@ function contentBlockToAiSdkAssistantParts(
   }
 }
 
-function shouldStripStoredReasoningForOpenAiResponsesStatelessReplay(
+/**
+ * Gemini 签名只回放给 Google 协议；其他协议即使历史里有 providerReplay 也不写入请求，
+ * 保证已有三种协议的请求体不变。跨模型兼容由 runner 的历史投影先行清理。
+ */
+function googleReplayProviderOptions(
+  providerReplay: Record<string, unknown> | undefined,
   options: AiSdkMessageTransformOptions,
-): boolean {
+): { providerOptions?: AiSdkProviderOptions } {
+  if (options.providerKind !== "google" || !providerReplay) return {};
+  return { providerOptions: providerReplay as AiSdkProviderOptions };
+}
+
+function isOpenAiResponsesStatelessReplayBoundary(options: AiSdkMessageTransformOptions): boolean {
   if (options.providerKind !== "openai") return false;
   if (resolveApiFormat(options) !== "openai-responses") return false;
   const openaiOptions = objectRecord(options.providerOptions?.openai);
   if (typeof openaiOptions.previousResponseId === "string") return false;
   if (typeof openaiOptions.conversation === "string") return false;
-  if (openaiOptions.store === false) return false;
   return true;
+}
+
+/**
+ * Responses 无状态回放的 reasoning 规则，在已排好请求顺序的 parts 上一次做完。
+ * 1. 按 itemId 保留：同一个 reasoning item 可拆成多段摘要，流式时只有最后一段带密文；本条 assistant
+ *    里任一段有非空密文，这个 item 的所有段都保留，SDK 会把它们合并成一个 reasoning。没有密文的
+ *    item 删掉：SDK 也会删 null 密文，但每个请求都产生一条 warn 级 SDK warning（旧历史、不返回密文的
+ *    端点会让它和消息流同量）；空串密文 SDK 不删，会原样发出。
+ *    store 与 SDK 读同一个 providerOptions.openai.store：不是 false 时 SDK 会把带 itemId 的 reasoning
+ *    发成 item_reference，部分兼容端点无 previousResponseId 时会 5xx，所以全部删掉。
+ * 2. 修复原因：只有 reasoning 的 partial（输出 token 在推理阶段用完后续写保留的回复）或推理完成后
+ *    停止的回复，会让 reasoning 后面没有输出项；Responses 会以 "provided without its required
+ *    following item" 返回 400，且不是密文被拒，修复重试不处理，会话之后每个请求都失败。这些推理
+ *    没有依赖它的输出，删掉末尾的 reasoning；规则确定，前缀稳定。
+ */
+function toOpenAiResponsesReplayContent(
+  content: AiSdkAssistantContent,
+  options: AiSdkMessageTransformOptions,
+): AiSdkAssistantContent {
+  if (typeof content === "string") return content;
+  const replayableItemIds = new Set<string>();
+  if (objectRecord(options.providerOptions?.openai).store === false) {
+    for (const part of content) {
+      if (part.type !== "reasoning" || !hasOpenAiEncryptedReasoning(part)) continue;
+      const itemId = openAiReasoningItemId(part.providerOptions);
+      if (itemId !== undefined) replayableItemIds.add(itemId);
+    }
+  }
+  const kept = content.filter((part) => {
+    if (part.type !== "reasoning") return true;
+    const itemId = openAiReasoningItemId(part.providerOptions);
+    return itemId === undefined || replayableItemIds.has(itemId);
+  });
+  let end = kept.length;
+  while (end > 0 && kept[end - 1]?.type === "reasoning") end -= 1;
+  return kept.slice(0, end);
+}
+
+/**
+ * 这一块带有可回放的 OpenAI 加密推理。空串不算：SDK 只删 null 密文，空串会原样发出并被上游拒绝。
+ * 回放过滤、跨模型删除和密文被拒的修复共用这一个判断；历史块和请求 part 都用它。
+ */
+export function hasOpenAiEncryptedReasoning(block: { providerOptions?: unknown }): boolean {
+  const encrypted = objectRecord(
+    objectRecord(block.providerOptions).openai,
+  ).reasoningEncryptedContent;
+  return typeof encrypted === "string" && encrypted.length > 0;
 }
 
 function resolveApiFormat(options: AiSdkMessageTransformOptions): string | undefined {
@@ -372,9 +492,11 @@ function projectToolNameForProvider(
   return options.providerKind === "anthropic" ? toolName : "empty_tool_name";
 }
 
-function hasOpenAiStoredReasoningItemId(providerOptions: unknown): boolean {
+function openAiReasoningItemId(providerOptions: unknown): string | undefined {
   const openaiOptions = objectRecord(objectRecord(providerOptions).openai);
-  return typeof openaiOptions.itemId === "string" && openaiOptions.itemId.length > 0;
+  return typeof openaiOptions.itemId === "string" && openaiOptions.itemId.length > 0
+    ? openaiOptions.itemId
+    : undefined;
 }
 
 function objectRecord(value: unknown): Record<string, unknown> {
@@ -403,6 +525,11 @@ function contentBlockToAiSdkUserParts(
   options: AiSdkMessageTransformOptions,
 ): Extract<AiSdkUserContent, unknown[]> {
   switch (block.type) {
+    case "tool_reference":
+      throw new AiSdkModelAdapterError(
+        ModelErrorCode.InvalidModelRequest,
+        "Tool references must appear inside tool results",
+      );
     case "text":
       return block.text.length > 0 ? [{ type: "text", text: block.text }] : [];
 

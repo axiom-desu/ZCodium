@@ -1,3 +1,4 @@
+import type { CodeViewerSource } from "@/lib/codeViewer.js";
 import type {
   ZCodeProvider,
   ZCodeTaskMeta,
@@ -8,7 +9,7 @@ import type {
   UserInfo,
 } from "@zcode/shared";
 import { useState } from "react";
-import { TID_WORKSPACE_HEADER } from "@zcode/shared";
+import { TID_WORKSPACE_HEADER } from "@zcode/shared/test-ids";
 import type { ConversationDropTargetController } from "@/v4/composer/conversationDropTarget.js";
 import { cn } from "@/components/lib/utils.js";
 import {
@@ -17,6 +18,29 @@ import {
   WorkspaceHeaderTitleSection,
 } from "@/WorkspaceHeaderSections.js";
 import type { WorkspaceHeaderVariant } from "@/WorkspaceHeaderSections/shared.js";
+
+/**
+ * 侧栏收起时左上角浮层（侧栏开关、前进后退、新建、更新）盖在内容区顶栏上，顶栏需要让出的左侧留白。
+ * WorkspaceHeader 与 Side Pane 完整视图的 tab 栏共用这一规则。
+ */
+export function resolveTopOverlayLeadingPaddingClass({
+  isSidebarVisible,
+  isMacDesktop,
+  isMacFullscreen,
+  hasUpdateReady,
+}: {
+  isSidebarVisible: boolean;
+  isMacDesktop?: boolean;
+  isMacFullscreen?: boolean;
+  hasUpdateReady?: boolean;
+}): string | false {
+  if (isSidebarVisible) return false;
+  if (isMacDesktop) {
+    if (hasUpdateReady) return isMacFullscreen ? "pl-48" : "pl-66";
+    return isMacFullscreen ? "pl-38" : "pl-58";
+  }
+  return hasUpdateReady ? "pl-44" : "pl-38";
+}
 
 export function WorkspaceHeader({
   variant = "task",
@@ -43,12 +67,16 @@ export function WorkspaceHeader({
   nativeSessionLogPath,
   nativeSessionLogExists,
   nativeSessionLogLoading,
+  providerWorkspaceConfigPath,
+  providerWorkspaceConfigExists,
+  providerWorkspaceConfigLoading,
   workspaceHeaderState,
   gitSummary,
   gitDirtyFileCount,
   isMacDesktop,
   isMacFullscreen,
   isWindowsDesktop,
+  isWebRemoteControl = false,
 
   isDesktop,
   simplifyForNarrowRemote = false,
@@ -56,6 +84,7 @@ export function WorkspaceHeader({
   isTerminalOpen,
   isSidePaneOpen,
   onRefreshGit,
+  onOpenCodeViewer,
   onToggleTerminal,
   onToggleSidePane,
   toggleSidePaneShortcutLabel,
@@ -86,6 +115,9 @@ export function WorkspaceHeader({
   nativeSessionLogPath: string | null;
   nativeSessionLogExists: boolean;
   nativeSessionLogLoading: boolean;
+  providerWorkspaceConfigPath: string | null;
+  providerWorkspaceConfigExists: boolean;
+  providerWorkspaceConfigLoading: boolean;
   workspaceHeaderState: WorkspaceHeaderState;
   gitSummary: GitRepositorySummary;
   gitDirtyFileCount: number;
@@ -93,6 +125,7 @@ export function WorkspaceHeader({
   isMacFullscreen?: boolean;
   isWindowsDesktop?: boolean;
   reserveWindowControls?: boolean;
+  isWebRemoteControl?: boolean;
   windowsWindowControlsRightPaddingPx?: number;
   isDesktop?: boolean;
   simplifyForNarrowRemote?: boolean;
@@ -100,6 +133,7 @@ export function WorkspaceHeader({
   isTerminalOpen: boolean;
   isSidePaneOpen: boolean;
   onRefreshGit: () => void;
+  onOpenCodeViewer?: (source: CodeViewerSource) => void;
   onToggleTerminal: () => void;
   onToggleBrowser: () => void;
   onToggleSidePane: () => void;
@@ -115,22 +149,14 @@ export function WorkspaceHeader({
   allowOpenWorkspace?: boolean;
 }) {
   const [selectedEditor, setSelectedEditor] = useState<EditorInfo | null>(null);
-  const shouldOffsetHeaderForWindowControls = !isSidebarVisible;
   // Linux 与 Windows 共用内联窗控，不再预留旧悬浮窗控的标题栏区域。
   const usesInlineWindowControls = Boolean(isWindowsDesktop || (isDesktop && !isMacDesktop));
-
-  let headerWindowControlsPaddingClass: string | false = false;
-  if (shouldOffsetHeaderForWindowControls) {
-    if (isMacDesktop) {
-      if (hasUpdateReady) {
-        headerWindowControlsPaddingClass = isMacFullscreen ? "pl-48" : "pl-66";
-      } else {
-        headerWindowControlsPaddingClass = isMacFullscreen ? "pl-38" : "pl-58";
-      }
-    } else {
-      headerWindowControlsPaddingClass = hasUpdateReady ? "pl-44" : "pl-38";
-    }
-  }
+  const headerWindowControlsPaddingClass = resolveTopOverlayLeadingPaddingClass({
+    isSidebarVisible,
+    isMacDesktop,
+    isMacFullscreen,
+    hasUpdateReady,
+  });
 
   return (
     <header
@@ -152,14 +178,13 @@ export function WorkspaceHeader({
       ) : null}
       <div
         className={cn(
-          // 大会话 resize trace 显示 titlebar padding 动画层会触发 scrollbar-color 非合成动画；
-          // 明确限定 transition-property 为 padding，避免 duration-300 退回默认 all。
-          "flex h-12 flex-1 min-w-0 items-center justify-between gap-2 overflow-hidden p-2 [app-region:drag] transition-[padding] duration-300",
+          // 运行时记录确认侧栏切换后的 padding 动画仍逐帧触发布局；预留空间与侧栏同时到位。
+          "flex h-12 flex-1 min-w-0 items-center justify-between gap-2 overflow-hidden p-2 [app-region:drag]",
           // 旧 caption 菜单移除后不能继续清零右边距，否则终端按钮会贴住面板边框。
           headerWindowControlsPaddingClass,
         )}
       >
-        {variant === "task" ? (
+        {variant === "task" || remoteTarget || workspaceIdentity || remoteSessionId ? (
           <WorkspaceHeaderTitleSection
             variant={variant}
             readOnlyReason={readOnlyReason}
@@ -183,16 +208,21 @@ export function WorkspaceHeader({
             nativeSessionLogPath={nativeSessionLogPath}
             nativeSessionLogExists={nativeSessionLogExists}
             nativeSessionLogLoading={nativeSessionLogLoading}
+            providerWorkspaceConfigPath={providerWorkspaceConfigPath}
+            providerWorkspaceConfigExists={providerWorkspaceConfigExists}
+            providerWorkspaceConfigLoading={providerWorkspaceConfigLoading}
             workspaceHeaderState={workspaceHeaderState}
             isMacDesktop={isMacDesktop}
             isMacFullscreen={isMacFullscreen}
             isWindowsDesktop={isWindowsDesktop}
+            isWebRemoteControl={isWebRemoteControl}
             simplifyForNarrowRemote={simplifyForNarrowRemote}
             selectedEditor={selectedEditor}
             onReloadSession={onReloadSession}
             reloadSessionDisabled={reloadSessionDisabled}
             reloadSessionPending={reloadSessionPending}
             onRefreshGit={onRefreshGit}
+            onOpenCodeViewer={onOpenCodeViewer}
           />
         ) : (
           <div className="min-w-0 flex-1" aria-hidden="true" />
@@ -206,6 +236,7 @@ export function WorkspaceHeader({
           workspaceIdentity={workspaceIdentity}
           remoteSessionId={remoteSessionId}
           remoteTarget={remoteTarget}
+          isWebRemoteControl={isWebRemoteControl}
           isDesktop={isDesktop}
           isTerminalOpen={isTerminalOpen}
           isSidePaneOpen={isSidePaneOpen}

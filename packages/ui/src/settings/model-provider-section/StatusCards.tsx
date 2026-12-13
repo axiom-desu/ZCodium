@@ -3,29 +3,40 @@ import { CodingPlanEntryButton } from "@/settings/CodingPlanEntryButton.js";
 import {
   BIGMODEL_PROVIDER_ID,
   isStartPlanModelProviderId,
+  isIndividualCodingPlanModelProviderId,
   resolveModelProviderFamilySpecByProviderId,
   type UsageEntitlementSubscriptionDetail,
   type UsageQuotaLimit,
   type ZCodeAccountAccess,
   type ZCodeProviderAccountAccess,
 } from "@zcode/shared";
-import { InfoIcon, Loader2Icon } from "lucide-react";
-import { useState, type ReactNode } from "react";
+import { InfoIcon, LoaderCircle, RefreshCwIcon } from "lucide-react";
+import { useCallback, useState, type ReactNode } from "react";
+import { useZCodeStoreWithDefault } from "@/store/StoreProvider.js";
+import { CodingPlanEmbeddedWebviewDialog } from "@/settings/CodingPlanEmbeddedWebviewDialog.js";
 import { Button } from "@/components/ui/button.js";
 import { ControlHintTooltip } from "@/ControlHintTooltip.js";
 import { logger } from "@/logger.js";
 import { LocalizedCodingPlanQuotaResetAction } from "@/components/coding-plan-quota-reset/CodingPlanQuotaResetAction.js";
 import { CodingPlanQuotaResetOpportunity } from "@/components/coding-plan-quota-reset/CodingPlanQuotaResetOpportunity.js";
 import { buildCodingPlanQuotaResetDialogConfig } from "@/components/coding-plan-quota-reset/buildCodingPlanQuotaResetDialogConfig.js";
+import {
+  CodingPlanBillingDiscountBadge,
+  useCodingPlanBillingDiscount,
+} from "@/CodingPlanBillingDiscount.js";
 import { useZCodeIntl } from "@/i18n/IntlProvider.js";
 import { useCodingPlanQuotaResetUi } from "@/hooks/useCodingPlanQuotaResetUi.js";
+import { useCodingPlanCredits } from "@/hooks/useUsageEntitlement.js";
 import {
-  formatQuotaResetTime,
-  isCodingPlanQuotaLimitFull,
-  isSameLimitCategory,
-} from "@/lib/codingPlanQuotaPresentation.js";
+  Tooltip,
+  TooltipContent,
+  TooltipProvider,
+  TooltipTrigger,
+} from "@/components/ui/tooltip.js";
+import { formatQuotaResetTime, isSameLimitCategory } from "@/lib/codingPlanQuotaPresentation.js";
 import {
   mergeCodingPlanQuotaResetOpportunityBadges,
+  resolveCodingPlanQuotaResetActionCompletedAt,
   resolveCodingPlanQuotaResetLimit,
 } from "@/lib/codingPlanQuotaResetUi.js";
 import {
@@ -107,7 +118,7 @@ export function ModelProviderLoadingCard({ loadingLabel }: { loadingLabel: strin
   return (
     <div className="flex flex-col gap-2 rounded-xl border border-border bg-surface p-3">
       <div className="flex items-center gap-2 text-ui-base text-foreground-subtle">
-        <Loader2Icon className="size-4 animate-spin" />
+        <LoaderCircle className="size-4 animate-spin" />
         <span>{loadingLabel}</span>
       </div>
     </div>
@@ -217,6 +228,7 @@ export function CodingPlanStatusPanel({
   onQuotaResetEntitlementRefresh?: () => void | Promise<void>;
 }) {
   const { intl } = useZCodeIntl();
+  const billingDiscount = useCodingPlanBillingDiscount();
   const [internalUpgradePlansVisible, setInternalUpgradePlansVisible] = useState(false);
   const [startPlanEntitlementRefreshing, setStartPlanEntitlementRefreshing] = useState(false);
   const upgradePlansVisible = controlledUpgradePlansVisible ?? internalUpgradePlansVisible;
@@ -373,6 +385,8 @@ export function CodingPlanStatusPanel({
           ? "settings.modelProvider.codingPlan.renew"
           : "settings.modelProvider.codingPlan.upgrade"
       }
+      billingDiscountActive={isStartPlanProvider && billingDiscount.active}
+      billingDiscountConfig={billingDiscount.config}
       onUpgradePlansVisibleChange={(visible) => {
         if (visible) {
           openUpgradePlans(
@@ -411,7 +425,9 @@ export function CodingPlanStatusPanel({
         }}
       >
         {/* 单卡同步可能晚于全局套餐查询；仅禁用会丢失等待反馈，和 Upgrade 保持一致。 */}
-        {effectiveViewState.loginLoading ? <Loader2Icon className="size-3.5 animate-spin" /> : null}
+        {effectiveViewState.loginLoading ? (
+          <LoaderCircle className="size-3.5 animate-spin" />
+        ) : null}
         {intl.formatMessage({
           id: "settings.modelProvider.codingPlan.subscribe",
         })}
@@ -432,6 +448,7 @@ export function CodingPlanStatusPanel({
       id: "settings.modelProvider.planCard.codingPlan",
     }),
   });
+  const titleBillingDiscountVisible = !isStartPlanProvider && billingDiscount.active;
   const notPurchasedStatusLabel = isNotPurchased ? (
     <span className="flex w-fit items-center gap-1.5 text-foreground-subtle">
       <InfoIcon className="size-3 shrink-0" aria-hidden="true" />
@@ -501,7 +518,7 @@ export function CodingPlanStatusPanel({
             : "flex w-fit items-center gap-1.5 text-ui-base text-foreground-subtle"
         }
       >
-        {isChecking ? <Loader2Icon className="size-3 animate-spin" /> : null}
+        {isChecking ? <LoaderCircle className="size-3 animate-spin" /> : null}
         {isNotPurchased || teamPlanWarningVisible ? (
           <InfoIcon className="size-3 shrink-0" aria-hidden="true" />
         ) : null}
@@ -533,7 +550,7 @@ export function CodingPlanStatusPanel({
       onClick={() => onLogin?.()}
       disabled={effectiveViewState.loginLoading}
     >
-      {effectiveViewState.loginLoading ? <Loader2Icon className="size-3.5 animate-spin" /> : null}
+      {effectiveViewState.loginLoading ? <LoaderCircle className="size-3.5 animate-spin" /> : null}
       {intl.formatMessage({ id: loginButtonId }, { provider: providerName })}
     </Button>
   ) : upgradeAction ? (
@@ -604,6 +621,11 @@ export function CodingPlanStatusPanel({
           <PlanStatusCardSurface
             key="current-plan"
             planTitle={planTitle}
+            titleAccessory={
+              titleBillingDiscountVisible ? (
+                <CodingPlanBillingDiscountBadge config={billingDiscount.config} size="compact" />
+              ) : undefined
+            }
             statusMeta={statusContent}
             trailingAction={trailingAction}
             usageContent={
@@ -640,6 +662,19 @@ export function CodingPlanStatusPanel({
     <div className="space-y-3">
       {planCards}
 
+      {usageDetailsVisible &&
+      isIndividualCodingPlanModelProviderId(providerId) &&
+      !isDisconnected &&
+      !isChecking &&
+      !isUnsupported ? (
+        <CodingPlanCreditsCard
+          providerId={providerId}
+          accountAccess={quotaResetAccountAccess}
+          active={isPurchased}
+          onOpenExternal={onOpenPurchase}
+        />
+      ) : null}
+
       {startPlanCardVisible && !startPlanPreview.loading && startPlanPreview.preview ? (
         <StartPlanCard preview={startPlanPreview.preview} />
       ) : null}
@@ -647,7 +682,212 @@ export function CodingPlanStatusPanel({
   );
 }
 
-function hasStartPlanEntitlementQuota(
+function CodingPlanCreditsCard({
+  providerId,
+  accountAccess,
+  active,
+  onOpenExternal,
+}: {
+  providerId: CodingPlanProviderId;
+  accountAccess?: ZCodeProviderAccountAccess | ZCodeAccountAccess;
+  active: boolean;
+  onOpenExternal?: (url: string) => void;
+}) {
+  const { intl, locale } = useZCodeIntl();
+  const credits = useCodingPlanCredits({
+    preferredProviderId: providerId,
+    accountAccess,
+    enabled: active,
+  });
+  const authScope = useZCodeStoreWithDefault(
+    (store) => `${store.user?.id}:${store.authSessionSeq}`,
+    "unscoped",
+  );
+  const [page, setPage] = useState<{ tab: "purchase" | "history"; scope: string } | null>(null);
+  const refreshCredits = credits.refresh;
+  const purchased = useCallback(() => {
+    void refreshCredits();
+  }, [refreshCredits]);
+  const [hintOpen, setHintOpen] = useState(false);
+  const [hintPinned, setHintPinned] = useState(false);
+  const message = (id: string) => intl.formatMessage({ id: `codingPlan.credits.${id}` });
+  const balance = credits.snapshot?.balance;
+  const { canPurchase, unavailableReason } = credits.purchaseEligibility;
+  const used =
+    balance && balance.packageCount > 0 && balance.remainingPercent !== null
+      ? Math.min(100, Math.max(0, 100 - balance.remainingPercent))
+      : null;
+  // 平台返回剩余百分比。转换后不足 1% 的真实消耗显示 1%，不能冒充完全未使用。
+  const displayedUsed = used !== null ? (used > 0 && used < 1 ? 1 : Math.round(used)) : null;
+  const rulesUrl = providerId.includes("zai")
+    ? "https://docs.z.ai/devpack/overview"
+    : "https://docs.bigmodel.cn/cn/coding-plan/credits-pack";
+  const closeHint = () => {
+    setHintOpen(false);
+    setHintPinned(false);
+  };
+
+  return (
+    <>
+      <section
+        data-testid="coding-plan-credits-card"
+        hidden={!credits.rolloutEnabled}
+        className="rounded-xl border border-border p-4"
+      >
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div className="flex items-center gap-1">
+            <h3 className="text-ui-lg font-semibold">{message("title")}</h3>
+            <TooltipProvider>
+              <Tooltip open={hintOpen || hintPinned} onOpenChange={setHintOpen}>
+                <TooltipTrigger asChild>
+                  <button
+                    type="button"
+                    data-testid="credits-info"
+                    aria-label={message("info")}
+                    className="inline-flex size-5 items-center justify-center rounded-full text-foreground-subtle"
+                    onClick={() => {
+                      setHintPinned(!hintPinned);
+                      setHintOpen(!hintPinned);
+                    }}
+                  >
+                    <InfoIcon className="size-3.5" />
+                  </button>
+                </TooltipTrigger>
+                {/* 规则是段落；覆盖通用 Tooltip 的横排，避免链接被挤成独立窄列。 */}
+                <TooltipContent
+                  side="top"
+                  align="start"
+                  collisionPadding={8}
+                  className="block max-w-[min(22rem,calc(100vw-2rem))] text-ui-sm leading-relaxed"
+                  onEscapeKeyDown={closeHint}
+                  onPointerDownOutside={closeHint}
+                >
+                  <span>{message("rules")} </span>
+                  <a
+                    href={rulesUrl}
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    data-testid="credits-rules"
+                    className="text-usage-chart-1 underline underline-offset-2"
+                    onClick={(event) => {
+                      if (onOpenExternal) {
+                        event.preventDefault();
+                        onOpenExternal(rulesUrl);
+                      }
+                    }}
+                  >
+                    {message("rulesLink")}
+                  </a>
+                </TooltipContent>
+              </Tooltip>
+            </TooltipProvider>
+          </div>
+          <div className="flex flex-wrap items-center gap-1">
+            <Button
+              variant="ghost"
+              size="icon-sm"
+              data-testid="credits-refresh"
+              aria-label={intl.formatMessage({ id: "common.refresh" })}
+              disabled={!active || credits.loading}
+              onClick={() => {
+                void credits.refresh();
+              }}
+            >
+              <RefreshCwIcon className={credits.loading ? "size-3.5 animate-spin" : "size-3.5"} />
+            </Button>
+            <Button
+              variant="ghost"
+              data-testid="credits-history"
+              disabled={!accountAccess}
+              onClick={() => setPage({ tab: "history", scope: authScope })}
+            >
+              {message("history")}
+            </Button>
+            <Button
+              variant="outline"
+              data-testid="credits-buy"
+              disabled={!canPurchase || !accountAccess}
+              onClick={() => {
+                void credits.canOpenPurchase().then((open) => {
+                  if (open) setPage({ tab: "purchase", scope: authScope });
+                });
+              }}
+            >
+              {message("buy")}
+            </Button>
+          </div>
+        </div>
+        {!active ? (
+          <p className="mt-3 text-ui-sm text-foreground-subtle">{message("planRequired")}</p>
+        ) : credits.loading && !credits.snapshot ? (
+          <p className="mt-3 text-ui-sm text-foreground-subtle">
+            {intl.formatMessage({ id: "common.loading" })}
+          </p>
+        ) : !balance ? (
+          <p role="status" className="mt-3 text-ui-sm text-foreground-subtle">
+            {message("loadFailed")}
+          </p>
+        ) : balance.packageCount === 0 ? (
+          <p className="mt-3 text-ui-sm text-foreground-subtle">{message("empty")}</p>
+        ) : (
+          <>
+            <div className="mt-4 flex items-baseline gap-2">
+              <span className="text-ui-xl font-semibold tabular-nums">
+                {displayedUsed === null
+                  ? "—"
+                  : `${new Intl.NumberFormat(locale).format(displayedUsed)}%`}
+              </span>
+              <span className="text-ui-sm text-foreground-subtle">{message("used")}</span>
+            </div>
+            {displayedUsed !== null ? (
+              <div
+                role="progressbar"
+                aria-label={message("used")}
+                aria-valuenow={displayedUsed}
+                aria-valuemin={0}
+                aria-valuemax={100}
+                className="mt-2 h-1.5 overflow-hidden rounded-full bg-secondary"
+              >
+                <div
+                  className="h-full rounded-full bg-usage-chart-3"
+                  style={{ width: `${displayedUsed}%` }}
+                />
+              </div>
+            ) : null}
+            {balance.nearestExpireTime ? (
+              <p className="mt-3 text-ui-sm text-foreground-subtle">
+                {intl.formatMessage(
+                  { id: "codingPlan.credits.expires" },
+                  { time: balance.nearestExpireTime },
+                )}
+              </p>
+            ) : null}
+          </>
+        )}
+        {unavailableReason ? (
+          <p className="mt-2 text-ui-sm text-foreground-subtle">{message(unavailableReason)}</p>
+        ) : null}
+      </section>
+      {page && page.scope === authScope && (
+        <CodingPlanEmbeddedWebviewDialog
+          key={`${authScope}:${providerId}`}
+          open
+          providerId={providerId}
+          creditsTab={page.tab}
+          onOpenChange={(open) => {
+            if (!open) {
+              setPage(null);
+              void refreshCredits();
+            }
+          }}
+          onPurchaseComplete={purchased}
+        />
+      )}
+    </>
+  );
+}
+
+export function hasStartPlanEntitlementQuota(
   entitlements: UsageEntitlementSubscriptionDetail["entitlements"],
   limits: readonly UsageQuotaLimit[],
 ): boolean {
@@ -662,7 +902,7 @@ function hasStartPlanEntitlementQuota(
   return limits.some((limit) => entitlementIds.has(limit.type.trim().toLowerCase()));
 }
 
-function resolveCodingPlanStatusCardTitle({
+export function resolveCodingPlanStatusCardTitle({
   isPurchased,
   isUnavailable = false,
   isStartPlanProvider,
@@ -738,9 +978,6 @@ function CodingPlanUsageSummaryCards({
     findUsageLimit(limits, "TOKENS_LIMIT", 6),
     resetUi.week.entry,
   );
-  // 额度剩余 100% 时重置没有收益:隐藏重置按钮与机会徽标(纯展示,不影响发放与轮询)。
-  const fiveHourQuotaFull = isCodingPlanQuotaLimitFull(fiveHourLimit);
-  const weeklyQuotaFull = isCodingPlanQuotaLimitFull(weeklyLimit);
   const standardCards = [
     createCodingPlanUsageSummaryCard({
       key: "fiveHour",
@@ -799,21 +1036,22 @@ function CodingPlanUsageSummaryCards({
   const fiveHourCardVisible = cards.some((card) => card.key === "fiveHour");
   const weeklyCardVisible = cards.some((card) => card.key === "weekly");
   // 五小时与周机会合并为一个徽标,次数累加,倒计时取最早到期的一档。
+  // Bugfix：曾用「剩余 100% 则重置无收益」隐藏徽标与按钮。核销会把剩余改写成 100%，
+  // 同类型余下的机会随即被藏掉，用户以为卡丢了。只要额度卡在且有可用机会就展示。
   const opportunityBadge = mergeCodingPlanQuotaResetOpportunityBadges([
     {
       count: resetUi.entry?.opportunityCount ?? 0,
       expiresAt: resetUi.entry?.opportunityExpiresAt ?? null,
-      visible: fiveHourCardVisible && resetUi.opportunityVisible && !fiveHourQuotaFull,
+      visible: fiveHourCardVisible && resetUi.opportunityVisible,
     },
     {
       count: resetUi.week.entry?.opportunityCount ?? 0,
       expiresAt: resetUi.week.entry?.opportunityExpiresAt ?? null,
-      visible: weeklyCardVisible && resetUi.week.opportunityVisible && !weeklyQuotaFull,
+      visible: weeklyCardVisible && resetUi.week.opportunityVisible,
     },
   ]);
   const quotaResetDialog = buildCodingPlanQuotaResetDialogConfig({
     fiveHourEnabled: Boolean(fiveHourLimit),
-    fiveHourQuotaFull,
     resetUi,
     usageItems: cards.map((card) => {
       const percentage = resolveLimitRemainingPercentage(card.limit);
@@ -832,7 +1070,6 @@ function CodingPlanUsageSummaryCards({
       };
     }),
     weekEnabled: Boolean(weeklyLimit),
-    weekQuotaFull: weeklyQuotaFull,
   });
 
   return (
@@ -859,25 +1096,26 @@ function CodingPlanUsageSummaryCards({
             key={card.key}
             action={
               // 额度标题旁入口只打开统一弹窗；真正核销由弹窗内对应类型按钮触发。
+              // Bugfix：这里曾额外要求 opportunityBadge.count <= 1，多张机会时反而把
+              // 卡上的重置入口藏掉（Usage 页已修，此处遗漏）。与 Usage 页口径对齐：
+              // 有可用机会就展示，不因满额或多张隐藏。
               card.key === "fiveHour" &&
               resetUi.entry &&
-              ((resetUi.opportunityVisible && !fiveHourQuotaFull && opportunityBadge.count <= 1) ||
+              (resetUi.opportunityVisible ||
                 resetUi.processing ||
                 resetUi.entry.status === "completed") ? (
                 <LocalizedCodingPlanQuotaResetAction
-                  completedAt={resetUi.entry.completedAt}
+                  completedAt={resolveCodingPlanQuotaResetActionCompletedAt(resetUi)}
                   processing={resetUi.processing}
                   onOpenDialog={() => setQuotaResetDialogOpen(true)}
                 />
               ) : card.key === "weekly" &&
                 resetUi.week.entry &&
-                ((resetUi.week.opportunityVisible &&
-                  !weeklyQuotaFull &&
-                  opportunityBadge.count <= 1) ||
+                (resetUi.week.opportunityVisible ||
                   resetUi.week.processing ||
                   resetUi.week.entry.status === "completed") ? (
                 <LocalizedCodingPlanQuotaResetAction
-                  completedAt={resetUi.week.entry.completedAt}
+                  completedAt={resolveCodingPlanQuotaResetActionCompletedAt(resetUi.week)}
                   processing={resetUi.week.processing}
                   resetType="WEEK"
                   onOpenDialog={() => setQuotaResetDialogOpen(true)}

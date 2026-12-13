@@ -1,97 +1,89 @@
-/* oxlint-disable eslint(max-lines) -- 状态面板同时维护收起态摘要、展开态分区、菜单策略和宽度自适应，同文件能保证两种形态共享同一内容优先级。 */
+import { getPathLeaf } from "@/lib/path.js";
+import type { GitRepositorySummary } from "@zcode/shared";
+import { ServiceProvider } from "@/hooks/useServices.js";
+import { useWorkspaceServices } from "@/hooks/useWorkspaceServices.js";
+import {
+  WorkspaceGitDirectoryGroup,
+  getDirectoryWorktreeId,
+  WorkspaceGitActionDialog,
+  useWorkspaceGitDirectories,
+} from "@/WorkspaceHeaderSections/WorkspaceContextPath.js";
+import { ConversationFileSummaryPanel } from "@/v4/ConversationFileSummaryPanel.js";
+import type { ConversationRowRenderContext } from "@/v4/conversationRowContext.js";
+import { stationLampClass } from "@/components/workflow-timeline/WorkflowTimelineLedge.js";
+import {
+  WorkflowAgentFace,
+  AgentResultBadge,
+  SubagentCollectionIcon,
+} from "@/components/workflow-timeline/WorkflowAgentFace.js";
+import { SUBAGENT_WORKFLOW_COLOR } from "@/lib/subagentColors.js";
+import { useToolPresentationCapabilities } from "@/ToolCallBlocks/presentationCapabilities.js";
+/* oxlint-disable eslint(max-lines) -- 状态胶囊复用各类详情与已有操作，保持摘要和详情使用同一数据源。 */
 import { useIsOfficeMode } from "@/hooks/useInterfaceMode.js";
 import {
-  forwardRef,
+  createContext,
+  useContext,
+  useRef,
   memo,
   useCallback,
   useEffect,
+  useLayoutEffect,
   useMemo,
-  useRef,
   useState,
-  type ComponentPropsWithoutRef,
-  type CSSProperties,
   type MouseEvent,
   type ReactNode,
+  type RefObject,
 } from "react";
 import {
-  ActivityIcon,
+  createLucideIcon,
   ArrowRightIcon,
-  BotIcon,
   CheckCircle2Icon,
-  ChevronDownIcon,
-  ChevronLeftIcon,
   ChevronRightIcon,
+  ChevronLeftIcon,
   CircleCheckBigIcon,
   CircleIcon,
-  EllipsisIcon,
+  CircleAlertIcon,
   FileDiffIcon,
+  FolderIcon,
+  FolderGit2,
   GoalIcon,
   ListChecksIcon,
-  Maximize2Icon,
-  Minimize2Icon,
   PauseIcon,
   PlayIcon,
-  SquareIcon,
+  CircleStopIcon,
   SquareTerminalIcon,
-  Workflow,
+  WorkflowIcon,
 } from "lucide-react";
 import {
-  TID_CHAT_SUMMARY_PANEL,
   TID_V4_BACKGROUND_WORK_CANCEL,
   TID_V4_BACKGROUND_WORK_ITEM,
   testId,
-} from "@zcode/shared";
-import type {
-  GitChangeSourceId,
-  GitRepositorySummary,
-  ZCodeSessionRunningSubagent,
-  ZCodeTaskChangeSummary,
-} from "@zcode/shared";
+} from "@zcode/shared/test-ids";
+import type { ZCodeSessionRunningSubagent } from "@zcode/shared";
 import type {
   BackgroundWorkSummary,
+  ConversationSnapshot,
+  SubagentProjectionState,
   GoalState,
   PlanState,
-  ToolCallRow,
   WorkflowRunState,
 } from "@zcode/shared/zcode-protocol-v4";
 import { cn } from "@/components/lib/utils.js";
+import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover.js";
 import { Button } from "@/components/ui/button.js";
-import {
-  RUN_STATUS_DOT,
-  RUN_STATUS_TEXT,
-} from "@/components/workflow-graph/run-status-presentation.js";
 import { useNowTicker } from "@/components/workflow-graph/use-now-ticker.js";
-import {
-  Collapsible,
-  CollapsibleContent,
-  CollapsibleTrigger,
-} from "@/components/ui/collapsible.js";
-import {
-  DropdownMenu,
-  DropdownMenuContent,
-  DropdownMenuRadioGroup,
-  DropdownMenuRadioItem,
-  DropdownMenuTrigger,
-} from "@/components/ui/dropdown-menu.js";
-import { HoverCard, HoverCardContent, HoverCardTrigger } from "@/components/ui/hover-card.js";
 import { ControlHintTooltip } from "@/ControlHintTooltip.js";
 import { formatBackgroundTaskElapsedLabel } from "@/BackgroundTaskElapsedLabel.js";
-import { GitActionMenu } from "@/GitActionMenu.js";
-import { GitBranchSwitcher } from "@/GitBranchSwitcher.js";
 import { useZCodeIntl } from "@/i18n/IntlProvider.js";
 import type {
-  OpenPlanDetailSideTabRequest,
   OpenSubagentDirectorySideTabRequest,
   OpenSubagentSideTabRequest,
   OpenWorkflowRunDirectorySideTabRequest,
 } from "@/lib/workspaceSidePane.js";
-import type { ChatViewSummaryPanelVariant } from "@/v4/legacyChatViewTypes.js";
-import { resolveConversationStatusPanelVariant } from "@/v4/conversationLayout.js";
 import {
   buildConversationStatusPanelModel,
   type ConversationStatusPanelRunningSubagent,
   type ConversationStatusPanelModel,
-  type ConversationStatusPanelSessionPlanItem,
   type ConversationStatusPanelWorkflowRun,
 } from "@/v4/conversationStatusPanelModel.js";
 import type { ConversationStatusPanelWorkflowRunTarget } from "@/v4/conversationStatusPanelModel.js";
@@ -101,19 +93,289 @@ import {
   getConversationGoalElapsedSeconds,
 } from "@/v4/conversationGoalSummaryModel.js";
 
-interface ConversationStatusPanelProps {
+// 当前图标库没有 MonitorActivity；用单个 SVG 描边，避免叠加图标的背景遮住显示器轮廓。
+const MonitorActivityIcon = createLucideIcon("MonitorActivity", [
+  ["rect", { x: "2", y: "3", width: "20", height: "14", rx: "2", key: "screen" }],
+  ["path", { d: "M8 21h8M12 17v4M5 10h3l2-4 3 8 2-4h4", key: "activity" }],
+]);
+
+// 胶囊只共享展开身份，不复制会话状态；同一输入框一次只打开一个详情。
+const StatusCapsuleContext = createContext<{
+  hiddenLabels: readonly string[];
+  open: string | null;
+  setOpen: React.Dispatch<React.SetStateAction<string | null>>;
+} | null>(null);
+
+export function ComposerStatusRow({ children }: { children: ReactNode }) {
+  const [open, setOpen] = useState<string | null>(null);
+  const row = useRef<HTMLDivElement>(null);
+  const [hiddenLabels, setHiddenLabels] = useState<string[]>([]);
+  useLayoutEffect(() => {
+    const element = row.current;
+    if (!element) return;
+    // 按完整文案计算所需宽度，不用折叠后的宽度判断恢复，避免显隐反复跳动。
+    const measure = () => {
+      const buttons = [...element.querySelectorAll<HTMLElement>("[data-status-capsule]")];
+      const sizes = buttons.map((button) => {
+        const css = getComputedStyle(button);
+        const title = button.querySelector("[data-activity-summary-text], [data-capsule-label]");
+        const range = document.createRange();
+        if (title)
+          range.selectNodeContents(
+            title.hasAttribute("data-activity-summary-text")
+              ? title
+              : (title.firstElementChild ?? title),
+          );
+        const textWidth = title ? range.getBoundingClientRect().width : 0;
+        const icon = button.firstElementChild?.getBoundingClientRect().width ?? 0;
+        const secondary = button.querySelector(":scope > [data-status-capsule-secondary]");
+        const fixed =
+          icon +
+          (secondary?.getBoundingClientRect().width ?? 0) +
+          parseFloat(css.paddingLeft) +
+          parseFloat(css.paddingRight) +
+          parseFloat(css.borderLeftWidth) +
+          parseFloat(css.borderRightWidth) +
+          parseFloat(css.columnGap) * (secondary ? 2 : 1);
+        return {
+          id: button.dataset.statusCapsule!,
+          full: fixed + textWidth,
+          max: parseFloat(css.maxWidth),
+        };
+      });
+      const total =
+        sizes.reduce((sum, item) => sum + Math.min(item.full, item.max), 0) +
+        Math.max(0, sizes.length - 1) * parseFloat(getComputedStyle(element).columnGap);
+      const next = sizes
+        .filter(
+          (item) =>
+            ["todo", "git", "activity"].includes(item.id) &&
+            (total > element.clientWidth + 0.5 || item.full > item.max + 0.5),
+        )
+        .map((item) => item.id);
+      setHiddenLabels((previous) => (previous.join() === next.join() ? previous : next));
+      buttons.forEach((button) => resize.observe(button));
+    };
+    const resize = new ResizeObserver(measure);
+    resize.observe(element);
+    const mutation = new MutationObserver(measure);
+    mutation.observe(element, { childList: true, characterData: true, subtree: true });
+    measure();
+    return () => {
+      resize.disconnect();
+      mutation.disconnect();
+    };
+  }, []);
+  const value = useMemo(() => ({ open, setOpen, hiddenLabels }), [open, hiddenLabels]);
+  return (
+    <StatusCapsuleContext.Provider value={value}>
+      <div className="@container min-w-0 max-w-full px-3">
+        <div
+          ref={row}
+          data-testid="composer-status-row"
+          // 与输入框底部 pb-4、滚动按钮 mb-4 对齐；不叠加顶部 padding。
+          className="flex min-w-0 max-w-full items-center justify-center gap-2 pb-4 empty:hidden @max-[640px]:gap-1 has-[[data-capsule-keep-label=true]]:flex-wrap"
+        >
+          {children}
+        </div>
+      </div>
+    </StatusCapsuleContext.Provider>
+  );
+}
+
+function StatusCapsuleTitle({ title }: { title: string }) {
+  const ref = useRef<HTMLSpanElement>(null);
+  const [overflow, setOverflow] = useState(false);
+  useEffect(() => {
+    const element = ref.current;
+    if (!element) return;
+    // Goal 标题保留溢出淡出；其他胶囊由状态栏统一决定折叠。
+    const measure = () => setOverflow(element.scrollWidth > element.clientWidth);
+    measure();
+    const observer = new ResizeObserver(measure);
+    observer.observe(element);
+    return () => observer.disconnect();
+  }, [title]);
+  return (
+    <span
+      ref={ref}
+      className={cn(
+        "block min-w-0 overflow-hidden whitespace-nowrap",
+        overflow && "[mask-image:linear-gradient(to_right,black_calc(100%_-_1rem),transparent)]",
+      )}
+    >
+      {title}
+    </span>
+  );
+}
+
+export function StatusCapsule({
+  id,
+  label,
+  secondary,
+  icon,
+  children,
+  tone,
+  attention = false,
+  dataAttributes,
+  keepLabel = false,
+  hint,
+}: {
+  id: string;
+  label: ReactNode;
+  secondary?: ReactNode;
+  icon: ReactNode;
+  children: ReactNode;
+  tone?: "warning" | "destructive";
+  attention?: boolean;
+  dataAttributes?: Record<`data-${string}`, string | number | undefined>;
+  keepLabel?: boolean;
+  hint?: string;
+}) {
+  const shared = useContext(StatusCapsuleContext);
+  const hideLabel = !keepLabel && (shared?.hiddenLabels.includes(id) ?? false);
+  const [localOpen, setLocalOpen] = useState(false);
+  const trigger = useRef<HTMLButtonElement>(null);
+  const setSharedOpen = shared?.setOpen;
+  useEffect(
+    () => () => {
+      // 状态消失时清除展开身份，避免同类状态再次出现时自动展开。
+      setSharedOpen?.((current) => (current === id ? null : current));
+    },
+    [id, setSharedOpen],
+  );
+  const open = shared ? shared.open === id : localOpen;
+  useEffect(() => {
+    if (attention) trigger.current?.scrollIntoView({ block: "nearest", inline: "nearest" });
+  }, [attention]);
+  const capsuleTrigger = (
+    <PopoverTrigger asChild>
+      <Button
+        ref={trigger}
+        type="button"
+        variant="outline"
+        size="sm"
+        data-status-capsule={id}
+        data-capsule-keep-label={keepLabel || undefined}
+        {...dataAttributes}
+        // Tooltip 与 Popover 共用触发器时会覆盖 data-state，导致已打开详情被误判为关闭。
+        // 此按钮的公开状态只属于详情浮层；提示使用自己的内容节点状态。
+        data-state={open ? "open" : "closed"}
+        aria-label={hint ?? (hideLabel && typeof label === "string" ? label : undefined)}
+        // 基础 Button 的 bg-clip-padding 会让边框下方缺少背景；胶囊局部覆盖以保持边缘连续。
+        className={cn(
+          "relative grid h-8 min-w-min max-w-64 shrink gap-1.5 rounded-full border-[0.5px] border-input-border bg-input bg-clip-border backdrop-blur-md pl-2 pr-2.5 text-ui-base shadow-(--shadow-composer-soft) @max-[640px]:gap-1",
+          // flex 的 min-w-0 会把外框缩得比固定图标与数字更窄；Grid 最小列宽保护这些槽位。
+          hideLabel
+            ? "grid-cols-[auto_auto] shrink-0"
+            : secondary != null && id !== "activity"
+              ? "grid-cols-[auto_minmax(0,1fr)_auto]"
+              : "grid-cols-[auto_minmax(0,1fr)]",
+          tone === "warning" && "text-warning",
+          tone === "destructive" && "text-destructive",
+          keepLabel && "h-auto min-h-8 min-w-0 max-w-full shrink-0 py-1",
+        )}
+      >
+        <span
+          className={cn(
+            "flex h-4 shrink-0 items-center justify-center",
+            id === "activity" ? "min-w-4" : "w-4",
+          )}
+        >
+          {icon}
+        </span>
+        {id === "activity" ? (
+          // 摘要使用内联文本；空格保持主字号，数字沿用其他胶囊的次要层级。
+          <span
+            data-activity-summary-text
+            className="whitespace-nowrap text-ui-base text-foreground tabular-nums"
+          >
+            <span data-capsule-label>{label}</span>
+            {secondary != null ? (
+              <>
+                {" "}
+                <span data-status-capsule-secondary className="text-ui-sm text-foreground-subtle">
+                  {secondary}
+                </span>
+              </>
+            ) : null}
+          </span>
+        ) : (
+          <>
+            <span
+              data-capsule-label
+              className={cn(
+                "min-w-0 text-ui-base",
+                hideLabel
+                  ? "pointer-events-none invisible absolute w-max whitespace-nowrap"
+                  : "overflow-hidden",
+              )}
+            >
+              {typeof label === "string" ? <StatusCapsuleTitle title={label} /> : label}
+            </span>
+            {secondary != null ? (
+              <span
+                data-status-capsule-secondary
+                className="flex shrink-0 items-center gap-1 text-ui-sm text-foreground-subtle tabular-nums"
+              >
+                {secondary}
+              </span>
+            ) : null}
+          </>
+        )}
+      </Button>
+    </PopoverTrigger>
+  );
+  return (
+    <Popover
+      open={open}
+      onOpenChange={(next) => (shared ? shared.setOpen(next ? id : null) : setLocalOpen(next))}
+    >
+      {hint ? (
+        <ControlHintTooltip title={hint} collisionPadding={12} triggerClassName="shrink">
+          {capsuleTrigger}
+        </ControlHintTooltip>
+      ) : (
+        capsuleTrigger
+      )}
+      {open ? (
+        <PopoverContent
+          side="top"
+          align="center"
+          collisionPadding={12}
+          data-status-capsule-content={id}
+          className={cn(
+            "composer-status-popover w-80 max-w-[calc(100vw-1.5rem)] max-h-[min(60dvh,var(--radix-popover-content-available-height))] overflow-y-auto rounded-xl p-2",
+            // 操作区分隔线已提供间距，避免叠加共享浮层的 gap-4。
+            (id === "git" || id === "activity") && "gap-0",
+          )}
+        >
+          {children}
+        </PopoverContent>
+      ) : null}
+    </Popover>
+  );
+}
+
+export interface ConversationStatusPanelProps {
+  latestFileChanges?: ConversationSnapshot["latestFileChanges"];
+  fileChangesContext?: ConversationRowRenderContext;
+  worktreeRoot?: string;
   workspacePath: string;
   workspaceIdentity?: string;
-  gitSummary?: GitRepositorySummary | null;
-  gitDirtyFileCount?: number;
-  gitWorktreeReviewSourceId?: GitChangeSourceId | null;
-  gitWorktreeChangeSummary?: { added: number; removed: number } | null;
-  activeTaskChangeSummary?: ZCodeTaskChangeSummary | null;
   goal?: GoalState | null;
-  sessionPlans?: readonly ToolCallRow[];
   plan?: PlanState | null;
   backgroundWorks?: readonly BackgroundWorkSummary[];
-  runningSubagents?: readonly ZCodeSessionRunningSubagent[];
+  runningSubagents?: readonly ConversationStatusPanelRunningSubagent[];
+  endedSubagents?: SubagentProjectionState["ended"];
+  activitySummaryDismissed?: ConversationSnapshot["activitySummaryDismissed"];
+  activityAvatarDismissed?: ConversationSnapshot["activityAvatarDismissed"];
+  pendingSubagentStops?: ReadonlySet<string>;
+  /**
+   * runtime 不在线时为 true：终端、工作流、智能体三个分区的运行项都在 runtime 里执行，此时都没有
+   * 执行者，计时停在断开前（停止 / 取消入口由宿主不下发回调来隐藏）。
+   */
+  timersPaused?: boolean;
   /** 本会话 `snapshot.workflowRuns.runs`；与 backgroundWorks 在模型层按 workId ≡ runId 联接。 */
   workflowRuns?: readonly WorkflowRunState[];
   /**
@@ -122,38 +384,22 @@ interface ConversationStatusPanelProps {
    * 仍然正确。
    */
   endedWorkflowRunCount?: number;
+  /** CLI 当前批次完整成功数，不含 Bash；缺席时兼容旧 CLI 的预览计数。 */
+  completedActivityCount?: number | null;
   endedSubagentCount?: number;
   rootSessionId?: string;
   parentSessionId?: string;
-  /** 当前 pane 是否由手机 Web 远控壳承载。 */
-  /** 当前是否为粗指针手机视口。 */
-  isMobileViewport?: boolean;
-  layoutMode?: "none" | "auto" | "inline";
-  summaryPanelVariantOverride?: ChatViewSummaryPanelVariant | null;
-  onVariantChange?: (variant: ChatViewSummaryPanelVariant | null) => void;
-  terminalSectionOpen?: boolean;
-  onTerminalSectionOpenChange?: (open: boolean) => void;
-  agentSectionOpen?: boolean;
-  onAgentSectionOpenChange?: (open: boolean) => void;
-  workflowSectionOpen?: boolean;
-  onWorkflowSectionOpenChange?: (open: boolean) => void;
-  onRefreshGit?: () => void;
-  onOpenGitReview?: (sourceId?: GitChangeSourceId) => void;
   onPauseGoal?: () => void;
   onResumeGoal?: () => void;
-  onOpenPlanDetail?: (request: OpenPlanDetailSideTabRequest) => void;
   onOpenBackgroundBash?: (work: BackgroundWorkSummary) => void;
   onCancelBackgroundWork?: (workId: string) => void;
+  onStopSubagent?: (control: { taskId: string; executionId: string }) => void;
   onOpenSubagentSession?: (request: OpenSubagentSideTabRequest) => void;
   onOpenSubagentDirectory?: (request: OpenSubagentDirectorySideTabRequest) => void;
   onOpenWorkflowRun?: (target: ConversationStatusPanelWorkflowRunTarget) => void;
   onOpenWorkflowRunDirectory?: (request: OpenWorkflowRunDirectorySideTabRequest) => void;
-  className?: string;
 }
-
-// memo 组件默认 props 不内联创建数组，避免每次渲染生成新引用触发稳定引用边界测试。
-const EMPTY_BACKGROUND_WORKS: readonly BackgroundWorkSummary[] = [];
-const EMPTY_RUNNING_SUBAGENTS: readonly ZCodeSessionRunningSubagent[] = [];
+const EMPTY_RUNNING_SUBAGENTS: readonly ConversationStatusPanelRunningSubagent[] = [];
 const EMPTY_WORKFLOW_RUNS: readonly WorkflowRunState[] = [];
 
 function formatDurationUnits(
@@ -185,285 +431,14 @@ function getBackgroundWorkElapsedMs(work: BackgroundWorkSummary, now: number) {
   return Math.max(0, now - work.startedAt);
 }
 
-function getLongestRunningWorkElapsedMs(works: readonly BackgroundWorkSummary[], now: number) {
-  return works.reduce(
-    (longestElapsedMs, work) => Math.max(longestElapsedMs, getBackgroundWorkElapsedMs(work, now)),
-    0,
-  );
-}
-
-function formatRunningCount(
-  formatMessage: ReturnType<typeof useZCodeIntl>["intl"]["formatMessage"],
-  count: number,
-) {
-  return formatMessage(
-    {
-      id:
-        count === 1
-          ? "chat.summaryPanel.runningBackgroundTasksMiniValue"
-          : "chat.summaryPanel.runningBackgroundTasksMiniValuePlural",
-    },
-    { count: String(count) },
-  );
-}
-
-function formatRunningSubagentCount(
-  formatMessage: ReturnType<typeof useZCodeIntl>["intl"]["formatMessage"],
-  count: number,
-) {
-  return formatMessage(
-    {
-      // 这里的计数至少包含 running 投影中的 subagent（可能是 mixed 胶囊总数）；
-      // subagent 又包含 foreground、background、blocked 和 waiting，复用后台任务文案
-      // 会把计数语义错误地缩窄成“后台”。
-      id:
-        count === 1
-          ? "chat.statusPanel.runningAgentsValue"
-          : "chat.statusPanel.runningAgentsValuePlural",
-    },
-    { count: String(count) },
-  );
-}
-
-type StatusSectionKind =
-  | "environment"
-  | "goal"
-  | "sessionPlans"
-  | "plan"
-  | "terminal"
-  | "workflow"
-  | "agent";
-
-const STATUS_SECTION_SCROLL_POLICY = {
-  environment: null,
-  goal: "max-h-48",
-  sessionPlans: "max-h-48",
-  // 六个双行 Todo（6 × 52px）需要约 20rem；超过后只滚动进程区块。
-  plan: "max-h-80",
-  terminal: "max-h-48",
-  // workflow 行与 terminal / agent 行同高（两行 + 控制），限高沿用同一档。
-  workflow: "max-h-48",
-  agent: "max-h-48",
-} as const satisfies Record<StatusSectionKind, string | null>;
-
-function StatusSectionHeader({
-  children,
-  isOpen,
-  section,
-  title,
-}: {
-  children?: ReactNode;
-  isOpen: boolean;
-  section: StatusSectionKind;
-  title: string;
-}) {
-  return (
-    <div className="mb-0.5 flex h-8 min-w-0 shrink-0 items-center gap-1.5 px-2 pr-8">
-      <CollapsibleTrigger asChild>
-        <button
-          type="button"
-          aria-expanded={isOpen}
-          data-status-section-trigger={section}
-          className="group flex min-w-0 shrink-0 items-center gap-1 text-left focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--color-input-border-focused)]"
-        >
-          <span className="shrink-0 text-ui-base text-[var(--color-foreground-subtle)]">
-            {title}
-          </span>
-          {isOpen ? (
-            <ChevronDownIcon className="size-3.5 shrink-0 text-[var(--color-foreground-subtle)] opacity-0 transition-opacity group-hover:opacity-100 group-focus-visible:opacity-100" />
-          ) : (
-            <ChevronRightIcon className="size-3.5 shrink-0 text-[var(--color-foreground-subtle)] opacity-0 transition-opacity group-hover:opacity-100 group-focus-visible:opacity-100" />
-          )}
-        </button>
-      </CollapsibleTrigger>
-      {children ? (
-        <div className="inline-flex min-w-0 max-w-full shrink items-center gap-1.5 text-ui-sm text-[var(--color-foreground-subtlest)]">
-          {children}
-        </div>
-      ) : null}
-    </div>
-  );
-}
-
-function StatusSection({
-  children,
-  defaultOpen = true,
-  onOpenChange,
-  open,
-  separated = false,
-  section,
-  title,
-  trailing,
-}: {
-  children: ReactNode;
-  defaultOpen?: boolean;
-  onOpenChange?: (open: boolean) => void;
-  open?: boolean;
-  separated?: boolean;
-  section: StatusSectionKind;
-  title: string;
-  trailing?: (isOpen: boolean) => ReactNode;
-}) {
-  const [uncontrolledOpen, setUncontrolledOpen] = useState(defaultOpen);
-  const isControlled = open !== undefined;
-  const isOpen = open ?? uncontrolledOpen;
-  // 限高过去依赖每个调用方显式传 scrollable，组合区块或新增类型时容易
-  // 旁路滚动视口。改为按完整区块类型表统一裁决，让计划等新类型漏配时直接触发类型检查。
-  const scrollViewportMaxHeightClass = STATUS_SECTION_SCROLL_POLICY[section];
-  const handleOpenChange = useCallback(
-    (nextOpen: boolean) => {
-      if (!isControlled) {
-        setUncontrolledOpen(nextOpen);
-      }
-      onOpenChange?.(nextOpen);
-    },
-    [isControlled, onOpenChange],
-  );
-
-  return (
-    <Collapsible
-      open={isOpen}
-      onOpenChange={handleOpenChange}
-      data-status-section={section}
-      className={cn("min-w-0 flex-none", separated && "border-t border-[var(--color-border)] pt-2")}
-    >
-      <section className="min-w-0 flex-none">
-        <StatusSectionHeader isOpen={isOpen} section={section} title={title}>
-          {trailing?.(isOpen)}
-        </StatusSectionHeader>
-        <CollapsibleContent>
-          {scrollViewportMaxHeightClass ? (
-            // 长 Goal / 计划 / Todo / 终端 / 智能体列表过去保持自然高度，外层 shell
-            // 只能把超出 max-height 的内容裁掉。滚动边界必须放在折叠动画内容层内部，
-            // 既固定区块标题和控制，也不破坏 CollapsibleContent 的高度动画。
-            <div
-              data-status-section-scroll={section}
-              className={cn(
-                scrollViewportMaxHeightClass,
-                "min-h-0 overflow-x-hidden overflow-y-auto pr-1",
-              )}
-            >
-              {children}
-            </div>
-          ) : (
-            children
-          )}
-        </CollapsibleContent>
-      </section>
-    </Collapsible>
-  );
-}
-
-function GitStatusSection({
-  activeTaskChangeSummary,
-  gitSummary,
-  gitWorktreeReviewSourceId,
-  model,
-  onOpenGitReview,
-  onRefreshGit,
-  separated,
-  workspaceIdentity,
-  workspacePath,
-  useVerticalFloatingPanels,
-}: {
-  activeTaskChangeSummary?: ZCodeTaskChangeSummary | null;
-  gitSummary: GitRepositorySummary | null | undefined;
-  gitWorktreeReviewSourceId?: GitChangeSourceId | null;
-  model: ConversationStatusPanelModel;
-  onOpenGitReview?: (sourceId?: GitChangeSourceId) => void;
-  onRefreshGit?: () => void;
-  separated: boolean;
-  workspaceIdentity?: string;
-  workspacePath: string;
-  useVerticalFloatingPanels: boolean;
-}) {
-  const { intl } = useZCodeIntl();
-  const git = model.git;
-  if (!git || !gitSummary || !onRefreshGit) {
-    return null;
-  }
-  const hasChanges = git.added + git.removed > 0;
-  const canOpenReview = Boolean(onOpenGitReview && gitSummary.isRepository);
-
-  return (
-    <StatusSection
-      section="environment"
-      separated={separated}
-      title={intl.formatMessage({ id: "chat.statusPanel.environment" })}
-      trailing={(isOpen) =>
-        isOpen ? null : (
-          <span className="shrink-0 font-mono text-ui-sm tabular-nums">
-            <span className={cn("text-[var(--color-diff-added)]", !hasChanges && "opacity-50")}>
-              +{git.added}
-            </span>{" "}
-            <span className={cn("text-[var(--color-diff-removed)]", !hasChanges && "opacity-50")}>
-              -{git.removed}
-            </span>
-          </span>
-        )
-      }
-    >
-      <div className="space-y-0">
-        {/* V4 状态面板迁移时只保留了 Changes 的静态展示，
-            没有继续透传旧版 Git review 回调，导致规范中的审阅入口不可点击。 */}
-        <button
-          type="button"
-          disabled={!canOpenReview}
-          className={cn(
-            "flex h-8 w-full min-w-0 items-center gap-2 rounded-lg px-2 text-left text-ui-base text-[var(--color-foreground)] transition-colors",
-            canOpenReview
-              ? "hover:bg-[var(--color-hover)] hover:text-[var(--color-foreground)] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--color-input-border-focused)]"
-              : "cursor-default opacity-50",
-          )}
-          onClick={() => {
-            onOpenGitReview?.(gitWorktreeReviewSourceId ?? undefined);
-          }}
-        >
-          <FileDiffIcon className="size-4 shrink-0 text-[var(--color-foreground)]" />
-          <span className="min-w-0 flex-1 truncate">
-            {intl.formatMessage({ id: "chat.statusPanel.changes" })}
-          </span>
-          <span className="shrink-0 font-mono tabular-nums">
-            <span className="text-[var(--color-diff-added)]">+{git.added}</span>{" "}
-            <span className="text-[var(--color-diff-removed)]">-{git.removed}</span>
-          </span>
-        </button>
-        <GitBranchSwitcher
-          workspacePath={workspacePath}
-          gitSummary={gitSummary}
-          dirtyFileCount={git.dirtyFileCount}
-          onRefreshGit={onRefreshGit}
-          className="w-full px-0 pt-0"
-          triggerClassName="flex h-8 w-full min-w-0 justify-start gap-2 rounded-lg px-2 text-left text-ui-base text-[var(--color-foreground)] hover:bg-[var(--color-hover)] hover:text-[var(--color-foreground)] [&>span]:max-w-[calc(100%-3.5rem)] [&_svg:first-child]:text-[var(--color-foreground)]"
-          popoverClassName="w-72 max-w-[calc(100vw-2rem)]"
-          branchListClassName="max-h-56"
-          popoverSide={useVerticalFloatingPanels ? "bottom" : "left"}
-          showFooterActions
-        />
-        <GitActionMenu
-          workspacePath={workspacePath}
-          workspaceIdentity={workspaceIdentity}
-          gitSummary={gitSummary}
-          activeTaskChangeSummary={activeTaskChangeSummary ?? null}
-          onRefreshGit={onRefreshGit}
-          triggerLayout="status-row"
-          className="w-full"
-        />
-      </div>
-    </StatusSection>
-  );
-}
-
 function GoalStatusSection({
   model,
   onPauseGoal,
   onResumeGoal,
-  separated,
 }: {
   model: ConversationStatusPanelModel;
   onPauseGoal?: () => void;
   onResumeGoal?: () => void;
-  separated: boolean;
 }) {
   const { intl } = useZCodeIntl();
   const goal = model.goal;
@@ -491,14 +466,15 @@ function GoalStatusSection({
       <Button
         type="button"
         variant="ghost"
-        size="icon-sm"
-        className="size-6 shrink-0"
+        size="sm"
+        className="shrink-0"
         data-goal-action="pause"
         disabled={!onPauseGoal}
         aria-label={intl.formatMessage({ id: "chat.target.pause" })}
         onClick={onPauseGoal}
       >
         <PauseIcon className="size-3.5" />
+        {intl.formatMessage({ id: "chat.target.pause" })}
       </Button>
     </ControlHintTooltip>
   ) : isPaused ? (
@@ -506,145 +482,93 @@ function GoalStatusSection({
       <Button
         type="button"
         variant="ghost"
-        size="icon-sm"
-        className="size-6 shrink-0"
+        size="sm"
+        className="shrink-0"
         data-goal-action="resume"
         disabled={!onResumeGoal}
         aria-label={intl.formatMessage({ id: "chat.target.resume" })}
         onClick={onResumeGoal}
       >
         <PlayIcon className="size-3.5" />
+        {intl.formatMessage({ id: "chat.target.resume" })}
       </Button>
     </ControlHintTooltip>
   ) : isDone ? (
     <CircleCheckBigIcon
       aria-label={intl.formatMessage({ id: "chat.goalVerification.complete" })}
-      className="size-4 shrink-0 text-[var(--color-success)]"
+      className="size-4 shrink-0 text-success"
     />
   ) : null;
 
   return (
-    <StatusSection
-      section="goal"
-      separated={separated}
-      title={intl.formatMessage({ id: "chat.statusPanel.goal" })}
-      trailing={() => (
-        <>
-          <span
-            className="shrink-0 tabular-nums"
-            data-goal-elapsed-seconds={getConversationGoalElapsedSeconds(goal, now)}
-          >
-            {elapsed}
-          </span>
-          {control ? <span className="shrink-0">·</span> : null}
-          {control}
-        </>
-      )}
-    >
-      <div className="space-y-0">
-        {iterationRows.map((row) => {
-          const title =
-            row.title ??
-            intl.formatMessage(
-              { id: "chat.summaryPanel.goalIterationValue" },
-              { count: String(row.iteration) },
-            );
-          return (
-            <div
-              key={row.iteration}
-              data-goal-iteration={row.iteration}
-              data-goal-iteration-completed={row.completed}
-              data-goal-verification-outcome={row.verificationOutcome ?? undefined}
-              className="flex min-w-0 cursor-default items-start gap-2 rounded-lg px-2 py-2 hover:bg-[var(--color-hover)]"
-              title={title}
-            >
-              {row.completed ? (
-                <span className="flex size-4 shrink-0 items-center justify-center rounded-full border border-[var(--color-success)] text-ui-xs tabular-nums text-[var(--color-success)]">
-                  {row.iteration}
-                </span>
-              ) : (
-                <GoalIcon className="size-4 shrink-0 text-[var(--color-foreground-subtle)]" />
-              )}
-              <p className="line-clamp-3 min-w-0 flex-1 text-ui-base leading-4 text-[var(--color-foreground)]">
-                {title}
-              </p>
-              {row.totalCount > 0 ? (
-                <span className="shrink-0 text-ui-sm tabular-nums text-[var(--color-foreground-subtle)]">
-                  {row.completedCount}/{row.totalCount}
-                </span>
-              ) : null}
-            </div>
-          );
-        })}
+    <section data-status-section="goal" className="min-w-0">
+      <div className="px-2 pt-2 text-ui-base break-words">{goal.objective}</div>
+      <div className="flex min-h-8 items-center justify-between gap-2 px-2 py-2 text-ui-sm text-foreground-subtle">
+        <span
+          className="tabular-nums"
+          data-goal-elapsed-seconds={getConversationGoalElapsedSeconds(goal, now)}
+        >
+          {intl.formatMessage({ id: "chat.target.elapsed" }, { duration: elapsed })}
+        </span>
+        {control}
       </div>
-    </StatusSection>
+      <div className="space-y-0">
+        {/* 首轮摘要是模型自动生成的占位；没有轮次数据时不重复展示目标短标题。 */}
+        {iterationRows
+          .filter(
+            (row) =>
+              row.iteration > 1 ||
+              row.totalCount > 0 ||
+              row.verificationOutcome != null ||
+              goal.iterations?.some((entry) => entry.iteration === row.iteration),
+          )
+          .map((row) => {
+            const title =
+              row.title ??
+              intl.formatMessage(
+                { id: "chat.summaryPanel.goalIterationValue" },
+                { count: String(row.iteration) },
+              );
+            return (
+              <div
+                key={row.iteration}
+                data-goal-iteration={row.iteration}
+                data-goal-iteration-completed={row.completed}
+                data-goal-verification-outcome={row.verificationOutcome ?? undefined}
+                className="flex min-w-0 cursor-default items-start gap-2 rounded-lg px-2 py-2 hover:bg-hover"
+                title={title}
+              >
+                {row.completed ? (
+                  <span className="flex size-4 shrink-0 items-center justify-center rounded-full border border-success text-ui-xs tabular-nums text-success">
+                    {row.iteration}
+                  </span>
+                ) : (
+                  <GoalIcon className="size-4 shrink-0 text-foreground-subtle" />
+                )}
+                <p className="line-clamp-3 min-w-0 flex-1 text-ui-base leading-4 text-foreground">
+                  {title}
+                </p>
+                {row.totalCount > 0 ? (
+                  <span className="shrink-0 text-ui-sm tabular-nums text-foreground-subtle">
+                    {row.completedCount}/{row.totalCount}
+                  </span>
+                ) : null}
+              </div>
+            );
+          })}
+      </div>
+    </section>
   );
 }
 
 function PlanStatusIcon({ status }: { status: PlanState["items"][number]["status"] }) {
   if (status === "completed") {
-    return (
-      <CheckCircle2Icon
-        aria-hidden
-        className="mt-0.5 size-3.5 shrink-0 text-[var(--color-success)]"
-      />
-    );
+    return <CheckCircle2Icon aria-hidden className="mt-0.5 size-3.5 shrink-0 text-success" />;
   }
   if (status === "inProgress") {
-    return (
-      <ArrowRightIcon
-        aria-hidden
-        className="mt-0.5 size-3.5 shrink-0 text-[var(--color-foreground)]"
-      />
-    );
+    return <ArrowRightIcon aria-hidden className="mt-0.5 size-3.5 shrink-0 text-foreground" />;
   }
-  return (
-    <CircleIcon
-      aria-hidden
-      className="mt-0.5 size-3.5 shrink-0 text-[var(--color-foreground-subtlest)]"
-    />
-  );
-}
-
-const COMPACT_TODO_THRESHOLD = 6;
-const TODO_FOCUS_WINDOW_SIZE = 3;
-
-interface StatusPanelTodoFocusWindow {
-  compact: boolean;
-  precedingItems: PlanState["items"];
-  focusItems: PlanState["items"];
-  followingItems: PlanState["items"];
-}
-
-function getStatusPanelTodoFocusWindow(items: PlanState["items"]): StatusPanelTodoFocusWindow {
-  if (items.length <= COMPACT_TODO_THRESHOLD) {
-    return {
-      compact: false,
-      precedingItems: [],
-      focusItems: items,
-      followingItems: [],
-    };
-  }
-
-  const runningIndex = items.findIndex((item) => item.status === "inProgress");
-  const firstUnfinishedIndex = items.findIndex((item) => item.status !== "completed");
-  const focusIndex =
-    runningIndex >= 0
-      ? runningIndex
-      : firstUnfinishedIndex >= 0
-        ? firstUnfinishedIndex
-        : Math.max(0, items.length - TODO_FOCUS_WINDOW_SIZE);
-  // 只取“当前 + 后两条”会让靠近列表末尾的当前项只剩一两条上下文。
-  // 从前面回补可以让精简窗口在项目数足够时始终保持三条，同时不改变 snapshot 原序。
-  const focusStartIndex = Math.max(0, Math.min(focusIndex, items.length - TODO_FOCUS_WINDOW_SIZE));
-  const focusEndIndex = Math.min(items.length, focusStartIndex + TODO_FOCUS_WINDOW_SIZE);
-
-  return {
-    compact: true,
-    precedingItems: items.slice(0, focusStartIndex),
-    focusItems: items.slice(focusStartIndex, focusEndIndex),
-    followingItems: items.slice(focusEndIndex),
-  };
+  return <CircleIcon aria-hidden className="mt-0.5 size-3.5 shrink-0 text-foreground-subtlest" />;
 }
 
 function PlanStatusItemRows({ items }: { items: PlanState["items"] }) {
@@ -652,16 +576,14 @@ function PlanStatusItemRows({ items }: { items: PlanState["items"] }) {
     <li
       key={item.id}
       data-plan-status={item.status}
-      className="flex min-h-8 items-start gap-2 rounded-lg px-2 py-1.5 text-ui-base hover:bg-[var(--color-hover)]"
+      className="flex min-h-8 items-start gap-2 rounded-lg px-2 py-1.5 text-ui-base hover:bg-hover"
     >
       <PlanStatusIcon status={item.status} />
       <span
         title={item.content}
         className={cn(
-          "line-clamp-2 min-w-0 flex-1 break-words leading-5",
-          item.status === "completed"
-            ? "text-[var(--color-foreground-subtlest)] line-through"
-            : "text-[var(--color-foreground)]",
+          "min-w-0 flex-1 break-words leading-5",
+          item.status === "completed" ? "text-foreground-subtlest line-through" : "text-foreground",
         )}
       >
         {item.content}
@@ -670,242 +592,19 @@ function PlanStatusItemRows({ items }: { items: PlanState["items"] }) {
   ));
 }
 
-const TodoPreviewTrigger = forwardRef<
-  HTMLButtonElement,
-  ComponentPropsWithoutRef<"button"> & {
-    group: "preceding" | "following";
-    label: string;
-    open: boolean;
-    onTouchOpen: () => void;
-  }
->(function TodoPreviewTrigger({ group, label, onClick, onTouchOpen, open, ...buttonProps }, ref) {
-  return (
-    <button
-      {...buttonProps}
-      ref={ref}
-      type="button"
-      aria-expanded={open}
-      data-status-todo-preview-trigger={group}
-      className="flex h-8 w-full min-w-0 items-center gap-2 rounded-lg px-2 text-left text-ui-base text-[var(--color-foreground-subtle)] hover:bg-[var(--color-hover)] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-[var(--color-input-border-focused)]"
-      onClick={(event) => {
-        onClick?.(event);
-        // HoverCard 在桌面由 hover/focus 驱动；仅无 hover 输入补充点击打开，
-        // 避免桌面点击把已经由 hover 打开的预览反向关闭。
-        if (
-          !event.defaultPrevented &&
-          typeof window !== "undefined" &&
-          window.matchMedia?.("(hover: none)").matches
-        ) {
-          onTouchOpen();
-        }
-      }}
-    >
-      <ChevronLeftIcon className="size-3.5 shrink-0" />
-      <span className="min-w-0 truncate">{label}</span>
-    </button>
-  );
-});
-
-type TodoPreviewGroup = "preceding" | "following";
-
-function TodoHiddenGroupPreview({
-  group,
-  items,
-  onOpenChange,
-  open,
-  popoverSide,
-}: {
-  group: TodoPreviewGroup;
-  items: PlanState["items"];
-  onOpenChange: (open: boolean) => void;
-  open: boolean;
-  popoverSide: "bottom" | "left";
-}) {
-  const { intl } = useZCodeIntl();
-  const messageId =
-    group === "preceding"
-      ? items.every((item) => item.status === "completed")
-        ? "chat.statusPanel.todoCompletedFold"
-        : "chat.statusPanel.todoEarlierFold"
-      : items.every((item) => item.status === "pending")
-        ? "chat.statusPanel.todoWaitingFold"
-        : "chat.statusPanel.todoLaterFold";
-  const label = intl.formatMessage({ id: messageId }, { count: String(items.length) });
-
-  return (
-    <HoverCard closeDelay={80} open={open} openDelay={120} onOpenChange={onOpenChange}>
-      <HoverCardTrigger asChild>
-        <TodoPreviewTrigger
-          group={group}
-          label={label}
-          open={open}
-          onTouchOpen={() => onOpenChange(true)}
-        />
-      </HoverCardTrigger>
-      <HoverCardContent
-        align="start"
-        side={popoverSide}
-        sideOffset={4}
-        data-status-todo-preview-content={group}
-        className="w-80 max-w-[min(20rem,calc(100vw-2rem))] rounded-xl border border-[var(--color-popover-border)] bg-[var(--color-menu)] p-3 shadow-md ring-0"
-      >
-        <div className="flex max-h-[min(24rem,calc(100dvh-2rem))] min-w-0 flex-col">
-          <p className="flex h-8 shrink-0 items-center px-2 text-ui-base text-[var(--color-foreground-subtle)]">
-            {label}
-          </p>
-          <ul className="min-h-0 space-y-0 overflow-y-auto pr-1">
-            <PlanStatusItemRows items={items} />
-          </ul>
-        </div>
-      </HoverCardContent>
-    </HoverCard>
-  );
-}
-
-function PlanStatusItems({
-  plan,
-  popoverSide,
-}: {
-  plan: NonNullable<ConversationStatusPanelModel["plan"]>;
-  popoverSide: "bottom" | "left";
-}) {
-  const [openPreviewGroup, setOpenPreviewGroup] = useState<TodoPreviewGroup | null>(null);
-  const window = getStatusPanelTodoFocusWindow(plan.displayItems);
-  const handlePreviewOpenChange = (group: TodoPreviewGroup, open: boolean) => {
-    setOpenPreviewGroup((current) => (open ? group : current === group ? null : current));
-  };
-
-  return (
-    <ul className="space-y-0 pb-1">
-      {window.compact && window.precedingItems.length > 0 ? (
-        <li>
-          <TodoHiddenGroupPreview
-            group="preceding"
-            items={window.precedingItems}
-            open={openPreviewGroup === "preceding"}
-            onOpenChange={(open) => handlePreviewOpenChange("preceding", open)}
-            popoverSide={popoverSide}
-          />
-        </li>
-      ) : null}
-      <PlanStatusItemRows items={window.focusItems} />
-      {window.compact && window.followingItems.length > 0 ? (
-        <li>
-          <TodoHiddenGroupPreview
-            group="following"
-            items={window.followingItems}
-            open={openPreviewGroup === "following"}
-            onOpenChange={(open) => handlePreviewOpenChange("following", open)}
-            popoverSide={popoverSide}
-          />
-        </li>
-      ) : null}
-    </ul>
-  );
-}
-
-function SessionPlansStatusSection({
-  model,
-  onOpenPlanDetail,
-  parentSessionId,
-  separated,
-}: {
-  model: ConversationStatusPanelModel;
-  onOpenPlanDetail?: (request: OpenPlanDetailSideTabRequest) => void;
-  parentSessionId?: string;
-  separated: boolean;
-}) {
-  const { intl } = useZCodeIntl();
-  const sessionPlans = model.sessionPlans;
-  if (!sessionPlans) return null;
-
-  return (
-    <StatusSection
-      section="sessionPlans"
-      separated={separated}
-      title={intl.formatMessage({ id: "chat.statusPanel.sessionPlans" })}
-    >
-      <ul className="space-y-0">
-        {sessionPlans.items.map((item) => {
-          const title = item.title ?? intl.formatMessage({ id: "chat.statusPanel.planFallback" });
-          const canOpen = Boolean(parentSessionId && onOpenPlanDetail);
-          return (
-            <li key={item.toolCallId}>
-              <button
-                type="button"
-                data-plan-directory-tool-call-id={item.toolCallId}
-                disabled={!canOpen}
-                aria-label={intl.formatMessage({ id: "chat.statusPanel.openPlan" }, { title })}
-                onClick={() => {
-                  if (!parentSessionId) return;
-                  onOpenPlanDetail?.(buildSessionPlanOpenRequest(parentSessionId, item));
-                }}
-                className={cn(
-                  "flex min-h-8 w-full min-w-0 items-center gap-2 rounded-lg px-2 py-1.5 text-left text-ui-base text-[var(--color-foreground)] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-[var(--color-input-border-focused)]",
-                  canOpen && "hover:bg-[var(--color-hover)]",
-                )}
-              >
-                <ListChecksIcon className="size-4 shrink-0 text-[var(--color-foreground-subtle)]" />
-                <span className="min-w-0 flex-1 truncate">{title}</span>
-              </button>
-            </li>
-          );
-        })}
-      </ul>
-    </StatusSection>
-  );
-}
-
-function buildSessionPlanOpenRequest(
-  parentSessionId: string,
-  item: ConversationStatusPanelSessionPlanItem,
-): OpenPlanDetailSideTabRequest {
-  return {
-    parentSessionId,
-    toolCallId: item.toolCallId,
-    markdown: item.markdown,
-    ...(item.planFilePath ? { planFilePath: item.planFilePath } : {}),
-  };
-}
-
-function PlanStatusSection({
-  model,
-  popoverSide,
-  separated,
-}: {
-  model: ConversationStatusPanelModel;
-  popoverSide: "bottom" | "left";
-  separated: boolean;
-}) {
-  const { intl } = useZCodeIntl();
+function PlanStatusSection({ model }: { model: ConversationStatusPanelModel }) {
+  const focusCurrent = useCallback((node: HTMLUListElement | null) => {
+    node?.querySelector('[data-plan-status="inProgress"]')?.scrollIntoView({ block: "nearest" });
+  }, []);
   const plan = model.plan;
   if (!plan) return null;
-  const isCompleted = plan.totalCount > 0 && plan.completedCount >= plan.totalCount;
 
   return (
-    <StatusSection
-      section="plan"
-      separated={separated}
-      title={intl.formatMessage({ id: "chat.statusPanel.todo" })}
-      trailing={() => (
-        <span
-          className={cn(
-            "tabular-nums",
-            isCompleted ? "text-[var(--color-success)]" : "text-[var(--color-foreground-subtle)]",
-          )}
-        >
-          {plan.completedCount}/{plan.totalCount}
-        </span>
-      )}
-    >
-      <PlanStatusItems
-        key={plan.displayItems
-          .map((item) => `${item.id}\u0000${item.content}\u0000${item.status}`)
-          .join("\u0001")}
-        plan={plan}
-        popoverSide={popoverSide}
-      />
-    </StatusSection>
+    <section data-status-section="plan" className="min-w-0">
+      <ul ref={focusCurrent}>
+        <PlanStatusItemRows items={plan.items} />
+      </ul>
+    </section>
   );
 }
 
@@ -937,15 +636,15 @@ function RunningWorkCancelButton({
         id: "chat.summaryPanel.stopRunningBackgroundTask",
       })}
       onClick={handleClick}
-      className="pointer-events-auto relative z-[2] ml-auto h-6 shrink-0 px-1.5 text-ui-base text-[var(--color-foreground)]"
+      className="pointer-events-auto relative z-[2] ml-auto h-6 shrink-0 px-1.5 text-ui-base text-foreground"
     >
-      <SquareIcon aria-hidden className="size-3 fill-current" />
+      <CircleStopIcon aria-hidden className="size-3" />
       {intl.formatMessage({ id: "chat.statusPanel.runningStop" })}
     </Button>
   );
 }
 
-function buildRunningSubagentOpenRequest({
+export function buildRunningSubagentOpenRequest({
   parentSessionId,
   rootSessionId,
   subagent,
@@ -983,7 +682,7 @@ function RunningStatusItem({
       data-background-task-kind={work.kind}
       data-work-id={work.workId}
       data-work-status={work.status}
-      className="group relative flex min-w-0 items-start gap-2 rounded-lg px-2 py-2 hover:bg-[var(--color-hover)]"
+      className="group relative flex min-w-0 items-start gap-2 rounded-lg px-2 py-2 hover:bg-hover"
     >
       {onOpenBackgroundBash ? (
         <button
@@ -994,13 +693,11 @@ function RunningStatusItem({
           onClick={() => onOpenBackgroundBash(work)}
         />
       ) : null}
-      <SquareTerminalIcon className="pointer-events-none relative z-[1] mt-0.5 size-4 shrink-0 text-[var(--color-foreground-subtle)]" />
+      <SquareTerminalIcon className="pointer-events-none relative z-[1] mt-0.5 size-4 shrink-0 text-foreground-subtle" />
       <div className="pointer-events-none relative z-[1] flex min-w-0 flex-1 flex-col gap-1.5">
-        <p className="line-clamp-2 text-ui-base leading-5 text-[var(--color-foreground)]">
-          {work.title}
-        </p>
+        <p className="line-clamp-2 text-ui-base leading-5 text-foreground">{work.title}</p>
         <div className="flex min-w-0 flex-wrap items-center gap-x-2 gap-y-1 text-ui-base">
-          <span className="shrink-0 tabular-nums text-[var(--color-foreground-subtle)]">
+          <span className="shrink-0 text-ui-sm tabular-nums text-foreground-subtle">
             {formatBackgroundTaskElapsedLabel(
               getBackgroundWorkElapsedMs(work, now),
               intl.formatMessage,
@@ -1015,445 +712,237 @@ function RunningStatusItem({
   );
 }
 
-function BackgroundWorkStatusSection({
-  onOpenBackgroundBash,
-  onCancelBackgroundWork,
-  onOpenChange,
-  open,
-  separated,
-  section,
-  title,
-  works,
-}: {
-  onOpenBackgroundBash?: (work: BackgroundWorkSummary) => void;
-  onCancelBackgroundWork?: (workId: string) => void;
-  onOpenChange?: (open: boolean) => void;
-  open?: boolean;
-  separated: boolean;
-  section: "terminal" | "agent";
-  title: string;
-  works: readonly BackgroundWorkSummary[];
-}) {
-  const { intl } = useZCodeIntl();
-  const [now, setNow] = useState(() => Date.now());
-  const orderedRunningWorks = useMemo(
-    () => [...works].sort((left, right) => left.startedAt - right.startedAt),
-    [works],
-  );
+/** 未命名的判定：`title ≡ runId`（见 `ConversationStatusPanelWorkflowRun.title`）。 */
+function workflowRunDisplayName(run: ConversationStatusPanelWorkflowRun): string | null {
+  return run.title && run.title !== run.runId ? run.title : null;
+}
 
-  useEffect(() => {
-    if (works.length === 0) {
-      return;
-    }
-    const timer = setInterval(() => {
-      setNow(Date.now());
-    }, 1000);
-    return () => clearInterval(timer);
-  }, [works.length]);
-
-  if (works.length === 0) return null;
-
-  const collapsedElapsedLabel = formatDurationUnits(
-    Math.max(1, Math.floor(getLongestRunningWorkElapsedMs(works, now) / 1000)),
-    intl.formatMessage,
-  );
-
+/** 单盏状态灯（pending 空心、running 脉冲），与卡片、侧栏同一套 `STATUS_DOT`。 */
+function WorkflowRunLamp({ status }: { status: "pending" | "running" }) {
   return (
-    <StatusSection
-      section={section}
-      defaultOpen={false}
-      open={open}
-      onOpenChange={onOpenChange}
-      separated={separated}
-      title={title}
-      trailing={(isOpen) =>
-        isOpen ? (
-          <span>
-            {intl.formatMessage(
-              {
-                id:
-                  works.length === 1
-                    ? "chat.statusPanel.runningStatusValue"
-                    : "chat.statusPanel.runningStatusValuePlural",
-              },
-              { count: String(works.length) },
-            )}
-          </span>
-        ) : (
-          <>
-            <span className="min-w-0 truncate">{collapsedElapsedLabel}</span>
-            <span className="shrink-0">·</span>
-            <span className="shrink-0">{formatRunningCount(intl.formatMessage, works.length)}</span>
-          </>
-        )
-      }
-    >
-      <ul className="space-y-0">
-        {orderedRunningWorks.map((work) => (
-          <RunningStatusItem
-            key={work.workId}
-            work={work}
-            now={now}
-            onOpenBackgroundBash={onOpenBackgroundBash}
-            onCancelBackgroundWork={onCancelBackgroundWork}
-          />
-        ))}
-      </ul>
-    </StatusSection>
+    <span aria-hidden="true" data-workflow-run-lamp={status} className={stationLampClass(status)} />
   );
 }
 
-/**
- * Workflows 分区：与 Terminals / Agents 并列的第三类实时活动，**外加**一条通往 run 目录的
- * 页脚行——已结束的 run 折进这条页脚行，不占活动列表的位置。
- *
- * 行的字段分三簇（见 `ConversationStatusPanelWorkflowRun`），渲染逐簇独立缺席：
- * - 无 `status`：偏斜降级行（旧 CLI 没有 workflowRuns 投影键），没有状态词与步数；
- * - 无 `startedAt`：run 还没有配对的后台任务，没有时长；
- * - 无 `workId`：停不了，不出 Stop。
- * 把它们并成一个「有没有 work」的布尔就会漏掉偏斜形态——这三簇正是偏斜的全部表现。
- *
- * **不排序**：顺序 = 投影 runs 序 = 启动序（模型层已经保证）。Terminals / Agents 按
- * startedAt 排是因为它们的投影无序；这里重排反而会让行在每次投影更新时跳位。
- */
-function WorkflowStatusSection({
-  endedRunCount,
+// 活动行按标题、头像、耗时与操作分层，避免悬停时用停止按钮遮住耗时。
+function WorkflowRunRow({
+  now,
   onCancelBackgroundWork,
-  onOpenChange,
-  onOpenDirectory,
   onOpenWorkflowRun,
-  open,
-  parentSessionId,
-  runs,
-  separated,
-  title,
+  run,
+  actors,
 }: {
-  endedRunCount: number;
+  now: number;
   onCancelBackgroundWork?: (workId: string) => void;
-  onOpenChange?: (open: boolean) => void;
-  onOpenDirectory?: (request: OpenWorkflowRunDirectorySideTabRequest) => void;
   onOpenWorkflowRun?: (target: ConversationStatusPanelWorkflowRunTarget) => void;
-  open?: boolean;
-  parentSessionId?: string;
-  runs: readonly ConversationStatusPanelWorkflowRun[];
-  separated: boolean;
-  title: string;
+  run: ConversationStatusPanelWorkflowRun;
+  actors?: WorkflowRunState["actors"];
 }) {
   const { intl } = useZCodeIntl();
-  const [now, setNow] = useState(() => Date.now());
-  // 只有带 startedAt 的行需要秒级刷新；一行都没有时不必让面板每秒重渲染。
-  const tickingRunCount = runs.filter((run) => run.startedAt !== undefined).length;
-  useEffect(() => {
-    if (tickingRunCount === 0) return;
-    const timer = window.setInterval(() => setNow(Date.now()), 1000);
-    return () => window.clearInterval(timer);
-  }, [tickingRunCount]);
-
-  // 活动行与已结束计数**都**为零才收起整个分区：只按活动数开门的那一版，重启后一个 run
-  // 都不在跑，于是入口连带目录页一起消失——而重启后回看被打断的 run 正是它的主要用途。
-  if (runs.length === 0 && endedRunCount <= 0) return null;
-
-  const longestElapsedMs = runs.reduce(
-    (longest, run) =>
-      run.startedAt === undefined ? longest : Math.max(longest, Math.max(0, now - run.startedAt)),
-    0,
-  );
-  const openLabel = intl.formatMessage({ id: "chat.toolCall.workflow.openRunDetails" });
-
+  const openTarget = onOpenWorkflowRun ? workflowRunOpenTarget(run) : null;
+  const displayName =
+    workflowRunDisplayName(run) ??
+    intl.formatMessage({ id: "chat.toolCall.workflow.fallbackName" });
+  const canStop = Boolean(run.workId && run.cancellable !== false && onCancelBackgroundWork);
   return (
-    <StatusSection
-      section="workflow"
-      defaultOpen={false}
-      open={open}
-      onOpenChange={onOpenChange}
-      separated={separated}
-      title={title}
-      trailing={(isOpen) =>
-        isOpen ? (
-          <span>
-            {intl.formatMessage(
-              {
-                // 复用 Terminals 的计数文案而不是 Agents 的：workflow run 确实是一条后台任务
-                // （它有自己的 BackgroundWorkSummary），而 subagent 可能是前台的，那条文案
-                // 才需要把语义放宽成「运行」。
-                id:
-                  runs.length === 1
-                    ? "chat.statusPanel.runningStatusValue"
-                    : "chat.statusPanel.runningStatusValuePlural",
-              },
-              { count: String(runs.length) },
-            )}
-          </span>
-        ) : (
-          <>
-            {/* 一行都没有 startedAt 时收起态只剩计数：宁可少一段，也不显示一个 0 秒的假时长。 */}
-            {longestElapsedMs > 0 ? (
-              <>
-                <span className="min-w-0 truncate">
-                  {formatDurationUnits(
-                    Math.max(1, Math.floor(longestElapsedMs / 1000)),
-                    intl.formatMessage,
-                  )}
-                </span>
-                <span className="shrink-0">·</span>
-              </>
-            ) : null}
-            <span className="shrink-0">{formatRunningCount(intl.formatMessage, runs.length)}</span>
-          </>
-        )
-      }
+    <li
+      data-testid={run.workId ? testId(TID_V4_BACKGROUND_WORK_ITEM, run.workId) : undefined}
+      data-background-task-kind="workflow"
+      data-workflow-run-id={run.runId}
+      data-work-id={run.workId}
+      data-work-status={run.status}
+      className="group relative flex min-w-0 items-start gap-2 rounded-lg p-2 hover:bg-hover"
     >
-      <ul className="space-y-0">
-        {runs.map((run) => {
-          // 行 → 打开意图的换算与 composer 徽标直达共用（模型层 workflowRunOpenTarget）。
-          const openTarget = onOpenWorkflowRun ? workflowRunOpenTarget(run) : null;
-          const canOpen = openTarget !== null;
-          // 未命名的判定：`title ≡ workId`（≡ runId）就是 core 的 workflowTaskSubject 兜底到
-          // taskId 的样子，投影会把非空 description 原样抄进 title。降级行的 runId 也 ≡ workId，
-          // 所以一次比较覆盖两簇。
-          const displayName =
-            run.title && run.title !== run.runId
-              ? run.title
-              : intl.formatMessage({ id: "chat.toolCall.workflow.fallbackName" });
-          return (
-            <li
-              key={run.runId}
-              data-testid={run.workId ? testId(TID_V4_BACKGROUND_WORK_ITEM, run.workId) : undefined}
-              data-background-task-kind="workflow"
-              data-workflow-run-id={run.runId}
-              data-work-id={run.workId}
-              data-work-status={run.status}
-              className={cn(
-                "group relative flex min-w-0 items-start gap-2 rounded-lg px-2 py-2 hover:bg-[var(--color-hover)]",
-                canOpen && "cursor-pointer",
+      {openTarget ? (
+        <button
+          type="button"
+          data-workflow-run-details-trigger="true"
+          data-workflow-run-id={run.runId}
+          aria-label={intl.formatMessage({ id: "chat.toolCall.workflow.openRunDetails" })}
+          onClick={() => onOpenWorkflowRun?.(openTarget)}
+          className="absolute inset-0 z-0 rounded-lg focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-input-border-focused"
+        />
+      ) : null}
+      <span className="pointer-events-none relative z-[1] flex h-5 w-4 shrink-0 items-center justify-center">
+        {run.status ? <WorkflowRunLamp status={run.status} /> : null}
+      </span>
+      <div className="pointer-events-none relative z-[1] flex min-w-0 flex-1 flex-col gap-1.5">
+        <span className="line-clamp-2 text-ui-base leading-5 text-foreground">{displayName}</span>
+        {actors?.length ? (
+          <span className="flex flex-wrap items-center gap-2">
+            {actors.map((actor) => (
+              <WorkflowAgentFace
+                key={`${actor.siteId}:${actor.ordinal}`}
+                avatarIndex={undefined}
+                name={actor.name || actor.siteId}
+                status={
+                  actor.status === "completed"
+                    ? "done"
+                    : actor.status === "running"
+                      ? "running"
+                      : undefined
+                }
+                showCompletionMark={actor.status === "completed"}
+                className="size-4 min-h-4! min-w-4!"
+              />
+            ))}
+          </span>
+        ) : null}
+        <div className="flex min-w-0 flex-wrap items-center gap-x-2 gap-y-1">
+          {run.startedAt !== undefined && run.status !== "pending" ? (
+            <span className="text-ui-sm tabular-nums text-foreground-subtle">
+              {formatBackgroundTaskElapsedLabel(
+                Math.max(0, now - run.startedAt),
+                intl.formatMessage,
               )}
-            >
-              {openTarget ? (
-                // 与 Agent 行同款：行里已经有 Stop 这个嵌套交互，整行 button 会套出嵌套按钮。
-                // 透明同级按钮承接「打开详情页」，Stop 保持独立交互层并阻止冒泡。
-                <button
-                  type="button"
-                  data-workflow-run-details-trigger="true"
-                  data-workflow-run-id={run.runId}
-                  aria-label={openLabel}
-                  onClick={() => onOpenWorkflowRun?.(openTarget)}
-                  className="absolute inset-0 z-0 rounded-lg focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-[var(--color-input-border-focused)]"
-                />
-              ) : null}
-              <Workflow className="pointer-events-none relative z-[1] mt-0.5 size-4 shrink-0 text-[var(--color-foreground-subtle)]" />
-              <div className="pointer-events-none relative z-[1] flex min-w-0 flex-1 flex-col gap-1.5">
-                <span className="line-clamp-2 text-ui-base leading-5 text-[var(--color-foreground)]">
-                  {displayName}
-                </span>
-                <span className="flex min-w-0 flex-wrap items-center gap-x-2 gap-y-1 text-ui-base">
-                  {run.status ? (
-                    <>
-                      {/* 状态永远有词，绝不只靠颜色或动画表达（a11y）。 */}
-                      <span
-                        aria-hidden="true"
-                        data-workflow-run-status-dot={run.status}
-                        className={cn("size-1.5 shrink-0 rounded-full", RUN_STATUS_DOT[run.status])}
-                      />
-                      <span className={cn("shrink-0", RUN_STATUS_TEXT[run.status])}>
-                        {intl.formatMessage({
-                          id: `chat.toolCall.workflow.run.status.${run.status}`,
-                        })}
-                      </span>
-                      <span className="shrink-0 tabular-nums text-[var(--color-foreground-subtle)]">
-                        {intl.formatMessage(
-                          { id: "chat.toolCall.workflow.card.steps" },
-                          {
-                            // 步数与 status 在模型层同簇出现（present iff status present），
-                            // 但类型上是各自独立的可选字段；`?? 0` 只是补这道类型形式，
-                            // 真跑到它意味着模型违反了自己的不变量。
-                            done: String(run.nodesSettled ?? 0),
-                            total: String(run.nodesTotal ?? 0),
-                          },
-                        )}
-                      </span>
-                    </>
-                  ) : null}
-                  {run.startedAt === undefined ? null : (
-                    <span className="shrink-0 tabular-nums text-[var(--color-foreground-subtle)]">
-                      {formatBackgroundTaskElapsedLabel(
-                        Math.max(0, now - run.startedAt),
-                        intl.formatMessage,
-                      )}
-                    </span>
-                  )}
-                  {run.workId && run.cancellable !== false ? (
-                    <RunningWorkCancelButton
-                      workId={run.workId}
-                      onCancel={onCancelBackgroundWork}
-                    />
-                  ) : null}
-                </span>
-              </div>
-            </li>
-          );
-        })}
-      </ul>
-      {/* 已结束的 run 折进这条页脚行（与 Agents 分区共用同一个 affordance）：终态 run 不占
-          活动列表的位置，但入口必须留着——被打断的那些正是最需要点进去的。 */}
-      <EndedDirectoryRow
-        count={endedRunCount}
-        icon={
-          <CheckCircle2Icon className="size-4 shrink-0 text-[var(--color-foreground-subtle)]" />
-        }
-        label={intl.formatMessage({ id: "chat.statusPanel.endedWorkflows" })}
-        separated={runs.length > 0}
-        testId="workflow-run-directory-trigger"
-        onOpen={
-          parentSessionId && onOpenDirectory
-            ? () => onOpenDirectory({ parentSessionId })
-            : undefined
-        }
-      />
-    </StatusSection>
+            </span>
+          ) : null}
+          {canStop && run.workId ? (
+            <RunningWorkCancelButton workId={run.workId} onCancel={onCancelBackgroundWork} />
+          ) : null}
+        </div>
+      </div>
+    </li>
   );
 }
 
 function SubagentStatusSection({
-  endedSubagentCount,
-  onCancelBackgroundWork,
-  onOpenChange,
-  onOpenSubagentDirectory,
+  timersPaused = false,
+  onStopSubagent,
+  pendingSubagentStops,
   onOpenSubagentSession,
-  open,
   parentSessionId,
   rootSessionId,
-  separated,
-  title,
   subagents,
 }: {
-  endedSubagentCount: number;
-  onCancelBackgroundWork?: (workId: string) => void;
-  onOpenChange?: (open: boolean) => void;
-  onOpenSubagentDirectory?: (request: OpenSubagentDirectorySideTabRequest) => void;
+  timersPaused?: boolean;
+  onStopSubagent?: (control: { taskId: string; executionId: string }) => void;
+  pendingSubagentStops?: ReadonlySet<string>;
   onOpenSubagentSession?: (request: OpenSubagentSideTabRequest) => void;
-  open?: boolean;
   parentSessionId?: string;
   rootSessionId?: string;
-  separated: boolean;
-  title: string;
   subagents: readonly ConversationStatusPanelRunningSubagent[];
 }) {
   const { intl } = useZCodeIntl();
   const [now, setNow] = useState(() => Date.now());
+  const presentation = useToolPresentationCapabilities();
   const ordered = useMemo(
     () => [...subagents].sort((left, right) => (left.startedAt ?? 0) - (right.startedAt ?? 0)),
     [subagents],
   );
   useEffect(() => {
-    if (subagents.length === 0) return;
+    if (subagents.length === 0 || timersPaused) return;
     const timer = window.setInterval(() => setNow(Date.now()), 1000);
     return () => window.clearInterval(timer);
-  }, [subagents.length]);
-  if (subagents.length === 0 && endedSubagentCount <= 0) return null;
-  const longestElapsedMs = subagents.reduce(
-    (longest, item) => Math.max(longest, Math.max(0, now - (item.startedAt ?? now))),
-    0,
-  );
-
-  return (
-    <StatusSection
-      section="agent"
-      defaultOpen={false}
-      open={open}
-      onOpenChange={onOpenChange}
-      separated={separated}
-      title={title}
-      trailing={(isOpen) =>
-        subagents.length === 0 ? null : isOpen ? (
-          <span>{formatRunningSubagentCount(intl.formatMessage, subagents.length)}</span>
-        ) : (
-          <>
-            <span className="min-w-0 truncate">
-              {formatDurationUnits(
-                Math.max(1, Math.floor(longestElapsedMs / 1000)),
-                intl.formatMessage,
-              )}
+  }, [subagents.length, timersPaused]);
+  if (subagents.length === 0) return null;
+  const rows = (
+    <ul className="space-y-0">
+      {ordered.map((subagent) => {
+        const configuredColor = presentation.agentColor?.(subagent.subagentType);
+        const request = buildRunningSubagentOpenRequest({
+          parentSessionId,
+          rootSessionId,
+          subagent,
+        });
+        const canOpenSubagentSession = Boolean(request && onOpenSubagentSession);
+        const stopControl = subagent.stopControl;
+        const pendingStopKey = stopControl
+          ? JSON.stringify([stopControl.taskId, stopControl.executionId])
+          : null;
+        const stopPending = Boolean(pendingStopKey && pendingSubagentStops?.has(pendingStopKey));
+        const canStopSubagent = Boolean(stopControl && onStopSubagent);
+        // parked：后台子代理这一轮已结束，在等它自己的后台工作；仍在运行、可停止，用等待表情和状态文字区分。
+        const parked = subagent.parked === true;
+        return (
+          <li
+            key={subagent.childSessionId}
+            data-testid="v4-running-subagent-item"
+            data-background-task-kind="agent"
+            data-child-session-id={subagent.childSessionId}
+            data-subagent-task-id={stopControl?.taskId}
+            data-subagent-execution-id={stopControl?.executionId}
+            data-subagent-status={parked ? "parked" : subagent.status}
+            data-work-status="running"
+            className={cn(
+              "group relative flex min-w-0 items-start gap-2 rounded-lg px-2 py-2 hover:bg-hover",
+              canOpenSubagentSession && "cursor-pointer",
+            )}
+          >
+            {canOpenSubagentSession ? (
+              // Agent 行同时包含“打开详情”和 Stop，不能用整行 button 包住
+              // Stop 形成嵌套按钮。透明同级按钮承接详情，Stop 保持独立交互层且阻止冒泡。
+              <button
+                type="button"
+                data-running-subagent-session-trigger="true"
+                data-child-session-id={subagent.childSessionId}
+                aria-label={intl.formatMessage({
+                  id: "chat.summaryPanel.openRunningSubagentSession",
+                })}
+                onClick={() => request && onOpenSubagentSession?.(request)}
+                className="absolute inset-0 z-0 rounded-lg focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-input-border-focused"
+              />
+            ) : null}
+            {/* 活动项统一使用 16px 图标列；覆盖头像最小尺寸，并按标题首行居中。 */}
+            <span className="pointer-events-none relative z-[1] flex h-5 w-4 shrink-0 items-center justify-center">
+              <WorkflowAgentFace
+                avatarIndex={undefined}
+                name={subagent.subagentType}
+                status={parked ? undefined : "running"}
+                color={configuredColor ? SUBAGENT_WORKFLOW_COLOR[configuredColor] : undefined}
+                className="size-4 min-h-4! min-w-4!"
+              />
             </span>
-            <span className="shrink-0">·</span>
-            <span className="shrink-0">
-              {formatRunningSubagentCount(intl.formatMessage, subagents.length)}
-            </span>
-          </>
-        )
-      }
-    >
-      <ul className="space-y-0">
-        {ordered.map((subagent) => {
-          const request = buildRunningSubagentOpenRequest({
-            parentSessionId,
-            rootSessionId,
-            subagent,
-          });
-          const canOpenSubagentSession = Boolean(request && onOpenSubagentSession);
-          return (
-            <li
-              key={subagent.childSessionId}
-              data-testid={
-                subagent.controlWorkId
-                  ? testId(TID_V4_BACKGROUND_WORK_ITEM, subagent.controlWorkId)
-                  : undefined
-              }
-              data-background-task-kind="agent"
-              data-child-session-id={subagent.childSessionId}
-              data-work-id={subagent.controlWorkId}
-              data-work-status="running"
-              className={cn(
-                "group relative flex min-w-0 items-start gap-2 rounded-lg px-2 py-2 hover:bg-[var(--color-hover)]",
-                canOpenSubagentSession && "cursor-pointer",
-              )}
-            >
-              {canOpenSubagentSession ? (
-                // Agent 行同时包含“打开详情”和 Stop，不能用整行 button 包住
-                // Stop 形成嵌套按钮。透明同级按钮承接详情，Stop 保持独立交互层且阻止冒泡。
-                <button
-                  type="button"
-                  data-running-subagent-session-trigger="true"
-                  data-child-session-id={subagent.childSessionId}
-                  aria-label={intl.formatMessage({
-                    id: "chat.summaryPanel.openRunningSubagentSession",
-                  })}
-                  onClick={() => request && onOpenSubagentSession?.(request)}
-                  className="absolute inset-0 z-0 rounded-lg focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-[var(--color-input-border-focused)]"
-                />
-              ) : null}
-              <BotIcon className="pointer-events-none relative z-[1] mt-0.5 size-4 shrink-0 text-[var(--color-foreground-subtle)]" />
-              <div className="pointer-events-none relative z-[1] flex min-w-0 flex-1 flex-col gap-1.5">
-                <span className="line-clamp-2 text-ui-base leading-5 text-[var(--color-foreground)]">
-                  {subagent.title}
+            <div className="pointer-events-none relative z-[1] flex min-w-0 flex-1 flex-col gap-1.5">
+              <span className="line-clamp-2 text-ui-base leading-5 text-foreground">
+                {subagent.title}
+              </span>
+              <span className="flex min-w-0 flex-wrap items-center gap-x-2 gap-y-1 text-ui-base">
+                <span className="text-ui-sm tabular-nums text-foreground-subtle">
+                  {formatBackgroundTaskElapsedLabel(
+                    Math.max(0, now - (subagent.startedAt ?? now)),
+                    intl.formatMessage,
+                  )}
                 </span>
-                <span className="flex min-w-0 flex-wrap items-center gap-x-2 gap-y-1 text-ui-base">
-                  <span className="text-ui-base tabular-nums text-[var(--color-foreground-subtle)]">
-                    {formatBackgroundTaskElapsedLabel(
-                      Math.max(0, now - (subagent.startedAt ?? now)),
-                      intl.formatMessage,
-                    )}
+                {parked ? (
+                  <span
+                    data-testid="v4-running-subagent-parked"
+                    className="text-ui-sm text-foreground-subtle"
+                  >
+                    {intl.formatMessage({ id: "subagentDirectory.status.parked" })}
                   </span>
-                  {subagent.controlWorkId && subagent.cancellable !== false ? (
-                    <RunningWorkCancelButton
-                      workId={subagent.controlWorkId}
-                      onCancel={onCancelBackgroundWork}
-                    />
-                  ) : null}
-                </span>
-              </div>
-            </li>
-          );
-        })}
-      </ul>
-      <EndedSubagentDirectoryRow
-        count={endedSubagentCount}
-        parentSessionId={parentSessionId}
-        rootSessionId={rootSessionId}
-        onOpen={onOpenSubagentDirectory}
-        separated={subagents.length > 0}
-      />
-    </StatusSection>
+                ) : null}
+                {canStopSubagent && stopControl ? (
+                  <Button
+                    type="button"
+                    variant="ghost"
+                    size="sm"
+                    data-testid="v4-running-subagent-stop"
+                    data-subagent-task-id={stopControl.taskId}
+                    data-subagent-execution-id={stopControl.executionId}
+                    aria-label={intl.formatMessage({
+                      id: "chat.summaryPanel.stopRunningSubagent",
+                    })}
+                    aria-busy={stopPending}
+                    disabled={stopPending}
+                    onClick={(event) => {
+                      event.stopPropagation();
+                      onStopSubagent?.(stopControl);
+                    }}
+                    className="pointer-events-auto relative z-[2] ml-auto h-6 shrink-0 px-1.5 text-ui-base text-foreground"
+                  >
+                    <CircleStopIcon aria-hidden className="size-3" />
+                    {intl.formatMessage({ id: "chat.statusPanel.runningStop" })}
+                  </Button>
+                ) : null}
+              </span>
+            </div>
+          </li>
+        );
+      })}
+    </ul>
   );
+  return <li>{rows}</li>;
 }
 
 /**
@@ -1482,604 +971,1134 @@ function EndedDirectoryRow({
 }) {
   if (count <= 0 || !onOpen) return null;
   return (
-    <div className={cn(separated && "border-t border-[var(--color-border)] pt-2")}>
+    <div className={cn(separated && "mt-1 border-t-[0.5px] border-border/50 pt-1")}>
       <button
         type="button"
         data-testid={testId}
-        className="flex w-full items-center gap-2 rounded-lg px-2 py-2 text-left text-ui-base text-[var(--color-foreground)] hover:bg-[var(--color-hover)] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-[var(--color-input-border-focused)]"
+        className="flex w-full items-center gap-2 rounded-lg px-2 py-2 text-left text-ui-base text-foreground hover:bg-hover focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-input-border-focused"
         onClick={onOpen}
       >
         {icon}
         <span>{label}</span>
-        <span className="ml-auto text-[var(--color-foreground-subtle)]">{count}</span>
-        <ChevronRightIcon className="size-4 text-[var(--color-foreground-subtle)]" />
+        <span className="ml-auto text-ui-sm tabular-nums text-foreground-subtle">{count}</span>
+        <ChevronRightIcon className="size-4 text-foreground-subtle" />
       </button>
     </div>
   );
 }
 
-function EndedSubagentDirectoryRow({
-  count,
+type ActivityResult = "completed" | "stopped" | "failed";
+
+function EndedActivityItem({
+  title,
+  summary,
+  result,
+  icon,
+  actors,
+  startedAt,
+  endedAt,
   onOpen,
-  parentSessionId,
-  rootSessionId,
-  separated,
 }: {
-  count: number;
-  onOpen?: (request: OpenSubagentDirectorySideTabRequest) => void;
-  parentSessionId?: string;
-  rootSessionId?: string;
-  separated: boolean;
+  title: string;
+  summary?: string;
+  result: ActivityResult;
+  icon: ReactNode;
+  actors?: WorkflowRunState["actors"];
+  startedAt?: number;
+  endedAt?: number;
+  onOpen?: () => void;
 }) {
   const { intl } = useZCodeIntl();
   return (
-    <EndedDirectoryRow
-      count={count}
-      icon={<CheckCircle2Icon className="size-4 shrink-0 text-[var(--color-foreground-subtle)]" />}
-      label={intl.formatMessage({ id: "chat.statusPanel.endedAgents" })}
-      separated={separated}
-      onOpen={
-        parentSessionId && onOpen
-          ? () =>
-              onOpen({
-                rootSessionId: rootSessionId ?? parentSessionId,
-                parentSessionId,
-              })
-          : undefined
-      }
-    />
-  );
-}
-
-function StatusSummaryMetric({ children, icon }: { children: ReactNode; icon: ReactNode }) {
-  return (
-    <div className="flex h-8 w-max max-w-80 min-w-0 items-center gap-1.5 pl-2 pr-3 text-ui-base text-[var(--color-foreground)]">
-      <span className="relative size-4 shrink-0">
-        <span className="absolute inset-0 transition-opacity group-hover:opacity-0 group-focus-visible:opacity-0">
-          {icon}
+    <li
+      data-activity-result={result}
+      className="relative flex items-start gap-2 rounded-lg p-2 hover:bg-hover"
+    >
+      {onOpen ? (
+        <button
+          type="button"
+          className="absolute inset-0 rounded-lg"
+          aria-label={title}
+          onClick={onOpen}
+        />
+      ) : null}
+      <span className="pointer-events-none relative mt-0.5 size-4 shrink-0">{icon}</span>
+      <div className="pointer-events-none relative flex min-w-0 flex-1 flex-col gap-1.5">
+        <span className="line-clamp-2 text-ui-base leading-5">{title}</span>
+        {actors?.length ? (
+          <span className="flex flex-wrap gap-2">
+            {actors.map((actor) => (
+              <WorkflowAgentFace
+                key={`${actor.siteId}:${actor.ordinal}`}
+                avatarIndex={undefined}
+                name={actor.name || actor.siteId}
+                status={actor.status === "completed" ? "done" : undefined}
+                showCompletionMark={actor.status === "completed"}
+                className="size-4 min-h-4! min-w-4!"
+              />
+            ))}
+          </span>
+        ) : null}
+        {/* 结束摘要可能沿用启动描述，和标题相同时不重复展示；保留不同摘要的原文。 */}
+        {summary?.trim() && summary.trim() !== title.trim() ? (
+          <span className="line-clamp-2 text-ui-sm text-foreground-subtle">{summary}</span>
+        ) : null}
+        <span className="flex gap-2 text-ui-sm text-foreground-subtle">
+          {intl.formatMessage({ id: `chat.capsule.activity.${result}` })}
+          {startedAt !== undefined && endedAt !== undefined ? (
+            <span className="tabular-nums">
+              {formatDurationUnits(
+                Math.max(0, Math.floor((endedAt - startedAt) / 1000)),
+                intl.formatMessage,
+              )}
+            </span>
+          ) : null}
         </span>
-        <Maximize2Icon className="absolute inset-0 size-4 text-[var(--color-foreground)] opacity-0 transition-opacity group-hover:opacity-100 group-focus-visible:opacity-100" />
-      </span>
-      {children}
-    </div>
+      </div>
+    </li>
   );
 }
 
-function getCurrentPlanItem(plan: ConversationStatusPanelModel["plan"]) {
-  return (
-    plan?.items.find((item) => item.status === "inProgress") ??
-    plan?.items.find((item) => item.status === "pending") ??
-    null
-  );
-}
-
-function getCompletedPlanItem(plan: ConversationStatusPanelModel["plan"]) {
-  return [...(plan?.items ?? [])].reverse().find((item) => item.status === "completed") ?? null;
-}
-
-function StatusSummaryRow({
-  endedWorkflowRunCount,
-  gitWorktreeChangeSummary,
-  model,
-  onVariantChange,
-}: {
-  /** 已结束 run 的目录计数；宿主给 0 表示目录入口不可渲染（缺会话或缺回调）。 */
-  endedWorkflowRunCount: number;
-  gitWorktreeChangeSummary?: { added: number; removed: number } | null;
-  model: ConversationStatusPanelModel;
-  onVariantChange?: (variant: ChatViewSummaryPanelVariant | null) => void;
-}) {
+function ConversationStatusPanelImpl(props: ConversationStatusPanelProps) {
   const { intl } = useZCodeIntl();
-  const expandLabel = intl.formatMessage({ id: "chat.summaryPanel.showPanel" });
-  const currentPlanItem = getCurrentPlanItem(model.plan);
-  const completedPlanItem = getCompletedPlanItem(model.plan);
-  const latestSessionPlan = model.sessionPlans?.items[0] ?? null;
-  const goal = model.goal;
-  const goalTitle = goal ? goal.summaryTitle?.trim() || goal.objective.trim() || null : null;
-  const goalStatus = goal?.status ?? null;
-  // V4 goal 在 verifier 判定未完成后会进入 notSatisfied；mini 过去漏掉
-  // 这个合法开放态并返回 null，导致只剩 2px 空 shell，也失去重新展开入口。
-  const isActiveGoal =
-    goalStatus === "active" ||
-    goalStatus === "notSatisfied" ||
-    goalStatus === "paused" ||
-    goalStatus === "verifying";
-  const isDoneGoal = goalStatus === "verified";
-  const added = gitWorktreeChangeSummary?.added ?? 0;
-  const removed = gitWorktreeChangeSummary?.removed ?? 0;
-  const hasGitMiniSummary = Boolean(model.git && added + removed > 0);
-
-  // 胶囊摘要过去把所有后台任务都写死成 Activity，纯 Subagent 因而没有复用
-  // Running 明细的 Bot 语义。规则现在是三类的：**恰好一类**沿用该类图标，混合才是 Activity
-  // （两类矩阵在 workflow 加入后就不够用了，硬写下去会漏掉 workflow+agent 这种组合）。
-  const hasRunningBash = model.runningBashWorks.length > 0;
-  const hasRunningSubagent = model.runningSubagentWorks.length > 0;
-  const hasRunningWorkflow = model.runningWorkflowRuns.length > 0;
-  const runningCount =
-    model.runningBashWorks.length +
-    model.runningSubagentWorks.length +
-    model.runningWorkflowRuns.length;
-  const runningKindCount = [hasRunningWorkflow, hasRunningBash, hasRunningSubagent].filter(
-    Boolean,
-  ).length;
-  const RunningSummaryIcon =
-    runningKindCount > 1
-      ? ActivityIcon
-      : hasRunningWorkflow
-        ? Workflow
-        : hasRunningBash
-          ? SquareTerminalIcon
-          : BotIcon;
-  const summaryMetric = currentPlanItem ? (
-    <StatusSummaryMetric
-      icon={<ArrowRightIcon className="size-4 text-[var(--color-foreground)]" />}
-    >
-      <span className="min-w-0 truncate">{currentPlanItem.content}</span>
-    </StatusSummaryMetric>
-  ) : goalTitle && isActiveGoal ? (
-    <StatusSummaryMetric icon={<GoalIcon className="size-4 text-[var(--color-foreground)]" />}>
-      <span className="min-w-0 truncate">{goalTitle}</span>
-    </StatusSummaryMetric>
-  ) : hasGitMiniSummary ? (
-    <StatusSummaryMetric icon={<FileDiffIcon className="size-4 text-[var(--color-foreground)]" />}>
-      <span className="min-w-0 truncate">
-        {intl.formatMessage({ id: "chat.statusPanel.changes" })}
-      </span>
-      <span className="shrink-0 text-[var(--color-diff-added)]">+{added}</span>
-      <span className="shrink-0 text-[var(--color-diff-removed)]">-{removed}</span>
-    </StatusSummaryMetric>
-  ) : goalTitle && isDoneGoal ? (
-    <StatusSummaryMetric icon={<GoalIcon className="size-4 text-[var(--color-foreground)]" />}>
-      <span className="min-w-0 truncate">{goalTitle}</span>
-    </StatusSummaryMetric>
-  ) : completedPlanItem ? (
-    <StatusSummaryMetric icon={<CheckCircle2Icon className="size-4 text-[var(--color-success)]" />}>
-      <span className="min-w-0 truncate">{completedPlanItem.content}</span>
-    </StatusSummaryMetric>
-  ) : model.plan ? (
-    <StatusSummaryMetric
-      icon={<ListChecksIcon className="size-4 text-[var(--color-foreground-subtle)]" />}
-    >
-      <span className="min-w-0 truncate">
-        {intl.formatMessage({ id: "chat.statusPanel.todo" })}
-      </span>
-      <span className="shrink-0 text-[var(--color-foreground-subtle)]">
-        {model.plan.completedCount}/{model.plan.totalCount}
-      </span>
-    </StatusSummaryMetric>
-  ) : latestSessionPlan ? (
-    <StatusSummaryMetric
-      icon={<ListChecksIcon className="size-4 text-[var(--color-foreground)]" />}
-    >
-      <span className="min-w-0 truncate">
-        {latestSessionPlan.title ?? intl.formatMessage({ id: "chat.statusPanel.planFallback" })}
-      </span>
-    </StatusSummaryMetric>
-  ) : runningCount > 0 ? (
-    <StatusSummaryMetric
-      icon={<RunningSummaryIcon className="size-4 text-[var(--color-foreground)]" />}
-    >
-      {/* 产品规则：实时活动只能在没有 Goal/Todo/Git 等主状态时兜底，
-          避免胶囊把主状态和输入框已展示的实时计数重复拼接。 */}
-      <span className="shrink-0">
-        {hasRunningSubagent
-          ? formatRunningSubagentCount(intl.formatMessage, runningCount)
-          : formatRunningCount(intl.formatMessage, runningCount)}
-      </span>
-    </StatusSummaryMetric>
-  ) : endedWorkflowRunCount > 0 ? (
-    // 胶囊的兜底链止步于「活动计数」，而面板级的卸载闸门（!hasContent &&
-    // !canRenderEndedWorkflows）为了保住 run 目录入口，会在**只剩已结束 run**时仍保留
-    // 整个壳——工作区无 Git 变更时 workflow 一结束，胶囊各分支全 null，只剩一条 2px
-    // 空壳线（与 goal notSatisfied 那次是同一个失效形状）。这里补上最低优先级的终态
-    // 分支：图标沿用 Workflow 域，文案与 Workflows 分区页脚同 key，点开即展开面板。
-    <StatusSummaryMetric
-      icon={<Workflow className="size-4 text-[var(--color-foreground-subtle)]" />}
-    >
-      <span className="min-w-0 truncate">
-        {intl.formatMessage({ id: "chat.statusPanel.endedWorkflows" })}
-      </span>
-      <span className="shrink-0 text-[var(--color-foreground-subtle)]">
-        {endedWorkflowRunCount}
-      </span>
-    </StatusSummaryMetric>
-  ) : null;
-
-  if (!summaryMetric) {
-    return null;
-  }
-
-  return (
-    <ControlHintTooltip title={expandLabel} sideOffset={4} side="left">
-      <button
-        type="button"
-        aria-label={expandLabel}
-        className="group inline-flex w-max max-w-80 cursor-pointer flex-col items-stretch text-left text-[var(--color-foreground)] transition-colors hover:bg-[var(--color-menu-hover)] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--color-input-border-focused)]"
-        onClick={() => onVariantChange?.("panel")}
-      >
-        {summaryMetric}
-      </button>
-    </ControlHintTooltip>
-  );
-}
-
-function ConversationStatusPanelImpl({
-  workspacePath,
-  workspaceIdentity,
-  gitSummary,
-  gitDirtyFileCount = 0,
-  gitWorktreeReviewSourceId,
-  gitWorktreeChangeSummary,
-  activeTaskChangeSummary,
-  goal,
-  sessionPlans,
-  plan,
-  backgroundWorks = EMPTY_BACKGROUND_WORKS,
-  runningSubagents = EMPTY_RUNNING_SUBAGENTS,
-  workflowRuns = EMPTY_WORKFLOW_RUNS,
-  endedWorkflowRunCount = 0,
-  endedSubagentCount = 0,
-  rootSessionId,
-  parentSessionId,
-  isMobileViewport = false,
-  layoutMode = "none",
-  summaryPanelVariantOverride,
-  onVariantChange,
-  terminalSectionOpen,
-  onTerminalSectionOpenChange,
-  agentSectionOpen,
-  onAgentSectionOpenChange,
-  workflowSectionOpen,
-  onWorkflowSectionOpenChange,
-  onRefreshGit,
-  onOpenGitReview,
-  onPauseGoal,
-  onResumeGoal,
-  onOpenPlanDetail,
-  onOpenBackgroundBash,
-  onCancelBackgroundWork,
-  onOpenSubagentSession,
-  onOpenSubagentDirectory,
-  onOpenWorkflowRun,
-  onOpenWorkflowRunDirectory,
-  className,
-}: ConversationStatusPanelProps) {
+  const presentation = useToolPresentationCapabilities();
+  const capsuleContext = useContext(StatusCapsuleContext);
   const isOfficeMode = useIsOfficeMode();
-  const miniMeasureRef = useRef<HTMLDivElement | null>(null);
-  const [miniWidth, setMiniWidth] = useState(320);
-  const model = useMemo(
-    () =>
-      buildConversationStatusPanelModel({
-        isOfficeMode,
-        gitSummary,
-        gitDirtyFileCount,
-        gitWorktreeChangeSummary,
-        goal,
-        sessionPlans,
-        workspacePath,
-        plan,
-        backgroundWorks,
-        runningSubagents,
-        workflowRuns,
-      }),
-    [
-      isOfficeMode,
-      backgroundWorks,
-      gitDirtyFileCount,
-      gitSummary,
-      gitWorktreeChangeSummary,
-      goal,
-      sessionPlans,
-      plan,
-      runningSubagents,
-      workflowRuns,
-      workspacePath,
-    ],
-  );
-  const variant = resolveConversationStatusPanelVariant({
-    variantOverride: summaryPanelVariantOverride ?? null,
-  });
-  const isVariantAutomatic = summaryPanelVariantOverride == null;
-  const useVerticalFloatingPanels = false;
-  const panelModeValue = isVariantAutomatic ? "auto" : variant;
-  const { intl } = useZCodeIntl();
-  const panelMenuLabel = intl.formatMessage({
-    id: "chat.summaryPanel.displayMode",
-  });
-  const shellStyle = useMemo(
-    () =>
-      ({
-        "--chat-summary-panel-mini-width": `${miniWidth}px`,
-      }) as CSSProperties,
-    [miniWidth],
-  );
-  const canRenderGit = Boolean(model.git && gitSummary && onRefreshGit);
-  const canRenderGoal = Boolean(model.goal);
-  const canRenderSessionPlans = Boolean(model.sessionPlans);
-  const canRenderPlan = Boolean(model.plan);
-  const canRenderTerminals = model.runningBashWorks.length > 0;
-  // 已结束的 run 也开门（与 canRenderAgents 同判断）：重启后活动数为零，若只按它开门，
-  // 通往 run 目录的唯一入口会连带消失。
-  const canRenderEndedWorkflows = Boolean(
-    endedWorkflowRunCount > 0 && parentSessionId && onOpenWorkflowRunDirectory,
-  );
-  const canRenderWorkflows = model.runningWorkflowRuns.length > 0 || canRenderEndedWorkflows;
-  const canRenderEndedAgents = Boolean(
-    endedSubagentCount > 0 && parentSessionId && onOpenSubagentDirectory,
-  );
-  // 已结束目录入口过去渲染在 Agent StatusSection 之后，视觉和 DOM 都被提升成
-  // 并列顶层 section。Agent 的运行态和已结束目录属于同一领域，统一由 Agent 折叠分组承载。
-  const canRenderAgents = model.runningSubagentWorks.length > 0 || canRenderEndedAgents;
-  const handlePanelModeChange = useCallback(
-    (value: string) => {
-      if (value === "auto") {
-        onVariantChange?.(null);
-        return;
-      }
-      if (value === "panel" || value === "mini") {
-        onVariantChange?.(value);
-      }
-    },
-    [onVariantChange],
-  );
-  const handleCollapseToMini = useCallback(() => {
-    onVariantChange?.("mini");
-  }, [onVariantChange]);
-
-  useEffect(() => {
-    const element = miniMeasureRef.current;
-    if (!element) {
-      return;
-    }
-    const updateMiniWidth = () => {
-      const nextWidth = Math.ceil(element.getBoundingClientRect().width);
-      if (nextWidth > 0) {
-        const nextMiniWidth = Math.min(nextWidth, 320);
-        setMiniWidth((currentMiniWidth) =>
-          currentMiniWidth === nextMiniWidth ? currentMiniWidth : nextMiniWidth,
-        );
-      }
-    };
-
-    updateMiniWidth();
-
-    if (typeof ResizeObserver === "undefined") {
-      return;
-    }
-    const observer = new ResizeObserver(updateMiniWidth);
-    observer.observe(element);
-    return () => observer.disconnect();
-  }, [model]);
-
-  // `model.hasContent` 只认**活的**内容（模型手上的投影都是活状态），所以「只剩历史」的
-  // 会话会连整个胶囊一起消失——而那正是重启后打开一条旧对话的样子，run 目录的入口于是又没了。
-  // 已结束的 run 因此单独开这道门。（Agents 的已结束行有同一个洞：`endedSubagentCount` 也
-  // 没进 `hasContent`。那是既有行为，不在本轮一起翻。）
-  if (!model.hasContent && !canRenderEndedWorkflows) {
-    return null;
-  }
-
-  return (
-    <div
-      className={cn(
-        "pointer-events-none absolute top-0 z-20 pt-4",
-        // 旧 ChatView 的 inline 面板直接钉在右侧，正文列通过独立 translate 让位。
-        // v4 若继续用 inset-x-0 + justify-end，会让面板容器宽铺满并改变宽屏下的横向对齐。
-        layoutMode === "inline"
-          ? "right-4"
-          : layoutMode === "auto"
-            ? "inset-x-0 flex justify-end px-4 @min-[1280px]/conversation:left-auto @min-[1280px]/conversation:right-4 @min-[1280px]/conversation:px-0"
-            : "inset-x-0 flex justify-end px-4",
-        className,
-      )}
-    >
-      {/* 状态面板恢复旧 ChatView 的同 shell 收起/展开模型。
-          之前 v4 用固定展开卡片替代 summary panel，窄屏会遮挡聊天正文，也丢失用户 override。 */}
-      <aside
-        aria-label={intl.formatMessage({ id: "chat.summaryPanel.title" })}
-        data-testid={TID_CHAT_SUMMARY_PANEL}
-        data-state={variant === "mini" ? "collapsed" : "expanded"}
-        data-display-mode={variant}
-        data-goal-status={model.goal?.status}
-        data-goal-objective={model.goal?.objective}
-        data-running-background-count={
-          model.runningBashWorks.length +
-          model.runningSubagentWorks.length +
-          model.runningWorkflowRuns.length
+  const {
+    parentSessionId,
+    rootSessionId,
+    onCancelBackgroundWork,
+    onStopSubagent,
+    pendingSubagentStops,
+  } = props;
+  // 子会话标签切换只隐藏 forceMount 内容，不会卸载；导航前关闭 Portal，避免失去锚点。
+  const closeOnNavigate = <Args extends unknown[]>(action: ((...args: Args) => void) | undefined) =>
+    action
+      ? (...args: Args) => {
+          capsuleContext?.setOpen(null);
+          action(...args);
         }
-        data-running-terminal-count={model.runningBashWorks.length}
-        data-running-agent-count={model.runningSubagentWorks.length}
-        data-running-workflow-count={model.runningWorkflowRuns.length}
-        data-ended-workflow-count={endedWorkflowRunCount}
-        style={shellStyle}
-        className={cn(
-          "pointer-events-auto relative overflow-hidden rounded-2xl border border-[var(--color-popover-border)] bg-[var(--color-popover)] text-[var(--color-foreground)] shadow-md transition-[border-radius,padding,background-color,box-shadow] duration-300 ease-in-out",
-          variant === "mini"
-            ? "inline-flex max-h-8.5 w-[var(--chat-summary-panel-mini-width)] max-w-[calc(100vw-1.5rem)] flex-col"
-            : variant === "panel"
-              ? "flex max-h-[min(64dvh,32rem)] w-80 max-w-[calc(100vw-1.5rem)] flex-col"
-              : "inline-flex max-h-8.5 w-[var(--chat-summary-panel-mini-width)] max-w-[calc(100vw-1.5rem)] flex-col @min-[1280px]/conversation:max-h-[min(64dvh,32rem)] @min-[1280px]/conversation:w-80",
-        )}
-      >
-        {variant !== "mini" ? (
-          <div
-            className={cn(
-              "absolute right-3 top-3 z-10 items-center gap-1",
-              variant === "auto" ? "hidden @min-[1280px]/conversation:flex" : "flex",
-            )}
-          >
-            <DropdownMenu>
-              <ControlHintTooltip title={panelMenuLabel} side="left">
-                <DropdownMenuTrigger asChild>
-                  <Button
-                    type="button"
-                    variant="ghost"
-                    size="icon-sm"
-                    className="size-6"
-                    aria-label={panelMenuLabel}
-                  >
-                    <EllipsisIcon className="size-3.5" />
-                  </Button>
-                </DropdownMenuTrigger>
-              </ControlHintTooltip>
-              <DropdownMenuContent align="end" side="bottom" className="w-44">
-                <DropdownMenuRadioGroup
-                  value={panelModeValue}
-                  onValueChange={handlePanelModeChange}
-                >
-                  <DropdownMenuRadioItem value="auto">
-                    {intl.formatMessage({
-                      id: "chat.summaryPanel.displayModeAuto",
-                    })}
-                  </DropdownMenuRadioItem>
-                </DropdownMenuRadioGroup>
-              </DropdownMenuContent>
-            </DropdownMenu>
-            <ControlHintTooltip
-              title={intl.formatMessage({ id: "chat.summaryPanel.showMini" })}
-              side="left"
-            >
-              <Button
-                type="button"
-                variant="ghost"
-                size="icon-sm"
-                className="size-6"
-                aria-label={intl.formatMessage({
-                  id: "chat.summaryPanel.showMini",
-                })}
-                onClick={handleCollapseToMini}
-              >
-                <Minimize2Icon className="size-3.5" />
-              </Button>
-            </ControlHintTooltip>
-          </div>
-        ) : null}
-        {variant !== "mini" ? (
-          // 单个区块限高后，多区块同时展开仍可能超过 shell；外层必须提供
-          // 第二层兜底滚动，保证后续区块标题和操作始终可达，不能继续直接裁切。
-          <div
-            className={cn(
-              "min-h-0 flex-1 flex-col gap-2 overflow-x-hidden overflow-y-auto p-2",
-              variant === "auto" ? "hidden @min-[1280px]/conversation:flex" : "flex",
-            )}
-          >
-            {canRenderGit ? (
-              <GitStatusSection
-                model={model}
-                gitSummary={gitSummary}
-                gitWorktreeReviewSourceId={gitWorktreeReviewSourceId}
-                workspacePath={workspacePath}
-                workspaceIdentity={workspaceIdentity}
-                activeTaskChangeSummary={activeTaskChangeSummary}
-                onRefreshGit={onRefreshGit}
-                onOpenGitReview={onOpenGitReview}
-                separated={false}
-                useVerticalFloatingPanels={useVerticalFloatingPanels}
-              />
-            ) : null}
-            {canRenderGoal ? (
-              <GoalStatusSection
-                model={model}
-                separated={canRenderGit}
-                onPauseGoal={onPauseGoal}
-                onResumeGoal={onResumeGoal}
-              />
-            ) : null}
-            {canRenderSessionPlans ? (
-              <SessionPlansStatusSection
-                model={model}
-                parentSessionId={parentSessionId}
-                onOpenPlanDetail={onOpenPlanDetail}
-                separated={canRenderGit || canRenderGoal}
-              />
-            ) : null}
-            {canRenderPlan ? (
-              <PlanStatusSection
-                model={model}
-                popoverSide={useVerticalFloatingPanels ? "bottom" : "left"}
-                separated={canRenderGit || canRenderGoal || canRenderSessionPlans}
-              />
-            ) : null}
-            {canRenderTerminals ? (
-              <BackgroundWorkStatusSection
-                onOpenBackgroundBash={onOpenBackgroundBash}
-                section="terminal"
-                title={intl.formatMessage({ id: "chat.statusPanel.terminals" })}
-                works={model.runningBashWorks}
-                open={terminalSectionOpen}
-                onOpenChange={onTerminalSectionOpenChange}
-                separated={canRenderGit || canRenderGoal || canRenderSessionPlans || canRenderPlan}
-                onCancelBackgroundWork={onCancelBackgroundWork}
-              />
-            ) : null}
-            {canRenderWorkflows ? (
-              <WorkflowStatusSection
-                title={intl.formatMessage({ id: "chat.statusPanel.workflows" })}
-                runs={model.runningWorkflowRuns}
-                endedRunCount={canRenderEndedWorkflows ? endedWorkflowRunCount : 0}
-                open={workflowSectionOpen}
-                onOpenChange={onWorkflowSectionOpenChange}
-                separated={
-                  canRenderGit ||
-                  canRenderGoal ||
-                  canRenderSessionPlans ||
-                  canRenderPlan ||
-                  canRenderTerminals
-                }
-                parentSessionId={parentSessionId}
-                onCancelBackgroundWork={onCancelBackgroundWork}
-                onOpenWorkflowRun={onOpenWorkflowRun}
-                onOpenDirectory={onOpenWorkflowRunDirectory}
-              />
-            ) : null}
-            {canRenderAgents ? (
-              <SubagentStatusSection
-                title={intl.formatMessage({ id: "chat.statusPanel.agents" })}
-                subagents={model.runningSubagentWorks}
-                endedSubagentCount={canRenderEndedAgents ? endedSubagentCount : 0}
-                onCancelBackgroundWork={onCancelBackgroundWork}
-                open={agentSectionOpen}
-                onOpenChange={onAgentSectionOpenChange}
-                separated={
-                  canRenderGit ||
-                  canRenderGoal ||
-                  canRenderSessionPlans ||
-                  canRenderPlan ||
-                  canRenderTerminals ||
-                  canRenderWorkflows
-                }
-                parentSessionId={parentSessionId}
-                rootSessionId={rootSessionId}
-                onOpenSubagentSession={onOpenSubagentSession}
-                onOpenSubagentDirectory={onOpenSubagentDirectory}
-              />
-            ) : null}
-          </div>
-        ) : null}
-        <div
-          ref={miniMeasureRef}
-          aria-hidden={variant === "panel"}
-          className={cn(
-            "w-max max-w-80 transition-opacity duration-150",
-            variant === "mini"
-              ? "pointer-events-auto relative visible opacity-100"
-              : variant === "panel"
-                ? "pointer-events-none invisible absolute left-0 top-0 opacity-0"
-                : "pointer-events-auto relative visible opacity-100 @min-[1280px]/conversation:hidden",
-          )}
-        >
-          <StatusSummaryRow
-            model={model}
-            // 与页脚同一道门（canRenderEndedWorkflows）：缺会话或缺回调时目录打不开，
-            // 胶囊也就不该报一个点了没反应的数。
-            endedWorkflowRunCount={canRenderEndedWorkflows ? endedWorkflowRunCount : 0}
-            gitWorktreeChangeSummary={gitWorktreeChangeSummary}
-            onVariantChange={onVariantChange}
+      : undefined;
+  const onOpenBackgroundBash = closeOnNavigate(props.onOpenBackgroundBash);
+  const onOpenWorkflowRun = closeOnNavigate(props.onOpenWorkflowRun);
+  const onOpenSubagentSession = closeOnNavigate(props.onOpenSubagentSession);
+  const onOpenSubagentDirectory = closeOnNavigate(props.onOpenSubagentDirectory);
+  const onOpenWorkflowRunDirectory = closeOnNavigate(props.onOpenWorkflowRunDirectory);
+  const workflowRuns = props.workflowRuns ?? EMPTY_WORKFLOW_RUNS;
+  // actor.sessionId 是协议中的归属事实；没有关联的旧数据不猜测、不隐藏。
+  const workflowChildren = new Set(
+    workflowRuns.flatMap((run) =>
+      run.actors.flatMap((actor) => (actor.sessionId ? [actor.sessionId] : [])),
+    ),
+  );
+  const model = buildConversationStatusPanelModel({
+    ...props,
+    isOfficeMode,
+    runningSubagents: (props.runningSubagents ?? EMPTY_RUNNING_SUBAGENTS).filter(
+      (agent) => !workflowChildren.has(agent.childSessionId),
+    ),
+  });
+  const endedAgents = (props.endedSubagents ?? []).filter(
+    (agent) =>
+      !workflowChildren.has(agent.childSessionId) &&
+      (!props.activitySummaryDismissed?.subagentIds.includes(agent.childSessionId) ||
+        (agent.endedAt ?? 0) > props.activitySummaryDismissed.at),
+  );
+  const endedRuns = workflowRuns.filter(
+    (run) =>
+      run.status !== "pending" &&
+      run.status !== "running" &&
+      !props.activitySummaryDismissed?.workflowRunIds.includes(run.runId),
+  );
+  const endedWorks = (props.backgroundWorks ?? []).filter(
+    (work) =>
+      work.kind === "bash" &&
+      work.status !== "running" &&
+      !props.activityAvatarDismissed?.workIds.includes(work.workId),
+  );
+  const now = useNowTicker(
+    !props.timersPaused &&
+      (model.runningBashWorks.length + model.runningWorkflowRuns.length > 0 ||
+        (model.goal?.status === "active" && model.goal.activeRunStartedAtMs != null)),
+  );
+  const fileSummary = props.latestFileChanges?.fileChanges;
+  const canShowChanges = !isOfficeMode && Boolean(fileSummary?.files && props.fileChangesContext);
+  // 运行与已结束项来自权威投影；已结束摘要保留到下次成功发送边界。
+  const activities = [
+    ...model.runningBashWorks.map((work) => ({
+      id: "bash:" + work.workId,
+      startedAt: work.startedAt,
+      node: (
+        <RunningStatusItem
+          work={work}
+          now={now}
+          onOpenBackgroundBash={onOpenBackgroundBash}
+          onCancelBackgroundWork={onCancelBackgroundWork}
+        />
+      ),
+    })),
+    ...model.runningWorkflowRuns.map((run) => ({
+      id: "workflow:" + run.runId,
+      startedAt: run.startedAt,
+      node: (
+        <WorkflowRunRow
+          run={run}
+          actors={workflowRuns.find((item) => item.runId === run.runId)?.actors}
+          now={now}
+          onOpenWorkflowRun={onOpenWorkflowRun}
+          onCancelBackgroundWork={onCancelBackgroundWork}
+        />
+      ),
+    })),
+    ...model.runningSubagentWorks.map((agent) => ({
+      id: "agent:" + agent.childSessionId,
+      startedAt: agent.startedAt,
+      node: (
+        <SubagentStatusSection
+          timersPaused={props.timersPaused}
+          subagents={[agent]}
+          parentSessionId={parentSessionId}
+          rootSessionId={rootSessionId}
+          onStopSubagent={onStopSubagent}
+          pendingSubagentStops={pendingSubagentStops}
+          onOpenSubagentSession={onOpenSubagentSession}
+        />
+      ),
+    })),
+  ].sort(
+    (a, b) =>
+      (a.startedAt ?? Number.MAX_SAFE_INTEGER) - (b.startedAt ?? Number.MAX_SAFE_INTEGER) ||
+      a.id.localeCompare(b.id),
+  );
+  const endedActivities: { id: string; result: ActivityResult; node: ReactNode }[] = [
+    ...endedWorks.map((work) => {
+      const result: ActivityResult =
+        work.status === "failed" ? "failed" : work.status === "cancelled" ? "stopped" : "completed";
+      return {
+        id: `bash:${work.workId}`,
+        result,
+        node: (
+          <EndedActivityItem
+            title={work.title}
+            summary={work.resultSummary}
+            result={result}
+            icon={<SquareTerminalIcon className="size-4" />}
+            startedAt={work.startedAt}
+            endedAt={work.endedAt}
+            onOpen={onOpenBackgroundBash ? () => onOpenBackgroundBash(work) : undefined}
           />
-        </div>
-      </aside>
-    </div>
+        ),
+      };
+    }),
+    ...endedRuns.map((run) => {
+      const work = props.backgroundWorks?.find((item) => item.workId === run.runId);
+      const result: ActivityResult =
+        run.status === "errored" ? "failed" : run.status === "stopped" ? "stopped" : "completed";
+      const title =
+        work?.title && work.title !== run.runId
+          ? work.title
+          : intl.formatMessage({ id: "chat.toolCall.workflow.fallbackName" });
+      return {
+        id: `workflow:${run.runId}`,
+        result,
+        node: (
+          <EndedActivityItem
+            title={title}
+            result={result}
+            summary={run.error || run.resultPreview}
+            icon={
+              <span
+                className={cn(
+                  "mt-1 block size-1.5 rounded-full",
+                  result === "completed"
+                    ? "bg-success"
+                    : result === "failed"
+                      ? "bg-destructive"
+                      : "bg-foreground-subtle",
+                )}
+              />
+            }
+            actors={run.actors}
+            startedAt={work?.startedAt}
+            endedAt={work?.endedAt}
+            onOpen={
+              run.toolCallId && onOpenWorkflowRun
+                ? () =>
+                    onOpenWorkflowRun({
+                      runId: run.runId,
+                      toolCallId: run.toolCallId!,
+                      workflowName: title,
+                    })
+                : undefined
+            }
+          />
+        ),
+      };
+    }),
+    ...endedAgents.map((agent) => {
+      const configuredColor = presentation.agentColor?.(agent.subagentType);
+      const result: ActivityResult =
+        agent.status === "failed"
+          ? "failed"
+          : agent.status === "cancelled"
+            ? "stopped"
+            : "completed";
+      return {
+        id: `agent:${agent.childSessionId}`,
+        result,
+        node: (
+          <EndedActivityItem
+            title={agent.title}
+            result={result}
+            summary={agent.summary}
+            icon={
+              <WorkflowAgentFace
+                avatarIndex={undefined}
+                name={agent.subagentType}
+                color={configuredColor ? SUBAGENT_WORKFLOW_COLOR[configuredColor] : undefined}
+                // 停止和失败不能回退 undefined，否则头像会显示等待三点。
+                status={
+                  result === "completed" ? "done" : result === "failed" ? "failed" : undefined
+                }
+                idle={result === "stopped"}
+                result={result}
+                className="size-4 min-h-4! min-w-4!"
+              />
+            }
+            startedAt={agent.startedAt}
+            endedAt={agent.endedAt}
+            onOpen={
+              parentSessionId && onOpenSubagentSession
+                ? () =>
+                    onOpenSubagentSession({
+                      parentSessionId,
+                      rootSessionId: rootSessionId ?? parentSessionId,
+                      childSessionId: agent.childSessionId,
+                      subagentType: agent.subagentType,
+                      title: agent.title,
+                    })
+                : undefined
+            }
+          />
+        ),
+      };
+    }),
+  ];
+  // 旧实现用本轮结束明细统一挡住目录，导致新终端完成时上一轮历史入口消失。
+  // 两类目录按各自已收起身份独立展示，与本轮结果共存；首次完成不提前显示目录。
+  const hasSubagentDirectory = Boolean(
+    props.activitySummaryDismissed?.subagentIds.length &&
+    parentSessionId &&
+    onOpenSubagentDirectory &&
+    (props.endedSubagentCount ?? 0) > 0,
+  );
+  const hasWorkflowDirectory = Boolean(
+    props.activitySummaryDismissed?.workflowRunIds.length &&
+    parentSessionId &&
+    onOpenWorkflowRunDirectory &&
+    (props.endedWorkflowRunCount ?? 0) > 0,
+  );
+  const hasHistoryEntry = hasSubagentDirectory || hasWorkflowDirectory;
+  // 数字和头像共用新活动边界；详情按输入收起，不能据此清掉空轮保留的数字。
+  const countBoundary = props.activityAvatarDismissed;
+  const countedAgents = (props.endedSubagents ?? []).filter(
+    (agent) =>
+      !workflowChildren.has(agent.childSessionId) &&
+      (!countBoundary?.subagentIds.includes(agent.childSessionId) ||
+        (agent.endedAt ?? 0) > countBoundary.at),
+  );
+  const countedRuns = workflowRuns.filter(
+    (run) => !countBoundary?.workflowRunIds.includes(run.runId),
+  );
+  const countedWorks = (props.backgroundWorks ?? []).filter(
+    (work) => work.kind === "bash" && !countBoundary?.workIds.includes(work.workId),
+  );
+  const failedCount =
+    countedAgents.filter((agent) => agent.status === "failed").length +
+    countedRuns.filter((run) => run.status === "errored").length +
+    countedWorks.filter((work) => work.status === "failed").length;
+  const stoppedCount = endedActivities.filter((item) => item.result === "stopped").length;
+  const completedBashCount = countedWorks.filter((work) => work.status === "resultPending").length;
+  const previewCompletedCount =
+    countedRuns.filter((run) => run.status === "completed").length +
+    countedAgents.filter((agent) => agent.status === "success").length;
+  // null 只表示完整数量未知，不能抹掉已观察到的成功状态；undefined 兼容旧 CLI。
+  const completedCount =
+    props.completedActivityCount === null
+      ? null
+      : completedBashCount + (props.completedActivityCount ?? previewCompletedCount);
+  const hasCompletedResult =
+    (completedCount ?? 0) > 0 || completedBashCount + previewCompletedCount > 0;
+  const finishedCount = completedCount === null ? null : completedCount + failedCount;
+  const hasFinishedResult = hasCompletedResult || failedCount > 0;
+  const activityResult: ActivityResult = failedCount
+    ? "failed"
+    : !hasCompletedResult && stoppedCount > 0
+      ? "stopped"
+      : "completed";
+  // 原先只取最高优先级会遮住运行中的失败和停止；各组直接从同一投影派生，不另存计数。
+  const activityStatuses: { status: ActivityResult | "running"; count: number | null }[] = [];
+  if (activities.length) activityStatuses.push({ status: "running", count: activities.length });
+  if (!activities.length && hasFinishedResult)
+    activityStatuses.push({ status: "completed", count: finishedCount });
+  if (failedCount) activityStatuses.push({ status: "failed", count: failedCount });
+  const primaryActivityStatus = activityStatuses[0];
+  const activityLabel =
+    primaryActivityStatus || endedActivities.length > 0
+      ? `chat.capsule.activity.${activities.length ? "running" : "finished"}`
+      : "chat.capsule.activity.history";
+  const compactActivity = activityStatuses.some(({ count }) => count !== null);
+  const mainActivityCount = activities.length || (hasFinishedResult ? finishedCount : null);
+  const activityHint = [
+    intl.formatMessage({ id: activityLabel }) +
+      (mainActivityCount === null ? "" : ` ${mainActivityCount}`),
+    ...(failedCount
+      ? [`${intl.formatMessage({ id: "chat.capsule.activity.failed" })} ${failedCount}`]
+      : []),
+  ].join(" · ");
+  const avatarResult: ActivityResult | undefined = activities.length ? undefined : activityResult;
+  // 头像组保留运行和成功项，不能复用摘要状态过滤；每个头像按自身事实显示徽标。
+  const avatarAgents = [
+    ...model.runningSubagentWorks,
+    ...(activities.length || avatarResult === "completed"
+      ? (props.endedSubagents ?? []).filter(
+          (agent) =>
+            agent.status === "success" &&
+            !workflowChildren.has(agent.childSessionId) &&
+            !props.activityAvatarDismissed?.subagentIds.includes(agent.childSessionId),
+        )
+      : endedAgents.filter((agent) =>
+          avatarResult === "failed" ? agent.status === "failed" : agent.status === "cancelled",
+        )),
+  ];
+  const activityAvatars = Array.from(
+    new Map<
+      string,
+      {
+        name: string;
+        status: "running" | "done" | "failed" | undefined;
+        result: ActivityResult | undefined;
+        color?: string;
+      }
+    >([
+      ...workflowRuns
+        // 父 run 停止或失败不撤销 actor 已完成的事实；只补入本轮仍可见的结束 run。
+        .filter(
+          (run) =>
+            !props.activityAvatarDismissed?.workflowRunIds.includes(run.runId) &&
+            (endedRuns.includes(run) ||
+              (activities.length
+                ? run.status === "running" || run.status === "pending" || run.status === "completed"
+                : avatarResult === "completed" && run.status === "completed")),
+        )
+        .flatMap((run) =>
+          run.actors
+            .filter(
+              (actor) =>
+                actor.status === "completed" ||
+                (activities.length && (run.status === "running" || run.status === "pending")),
+            )
+            .map(
+              (actor) =>
+                [
+                  actor.sessionId || `${run.runId}:${actor.siteId}:${actor.ordinal}`,
+                  {
+                    name: actor.name || actor.siteId,
+                    status:
+                      actor.status === "completed"
+                        ? "done"
+                        : actor.status === "running"
+                          ? "running"
+                          : undefined,
+                    result: actor.status === "completed" ? "completed" : undefined,
+                  },
+                ] as const,
+            ),
+        ),
+      ...avatarAgents.map((agent) => {
+        // 消息区与运行详情已经读取配置色，胶囊和结束详情必须使用同一身份来源。
+        const configuredColor = presentation.agentColor?.(agent.subagentType);
+        const result: ActivityResult | undefined =
+          agent.status === "success"
+            ? "completed"
+            : agent.status === "failed"
+              ? "failed"
+              : agent.status === "cancelled"
+                ? "stopped"
+                : undefined;
+        return [
+          agent.childSessionId,
+          {
+            name: agent.subagentType,
+            status:
+              result === undefined
+                ? agent.status === "running"
+                  ? "running"
+                  : undefined
+                : result === "completed"
+                  ? "done"
+                  : result === "failed"
+                    ? "failed"
+                    : undefined,
+            result,
+            color: configuredColor ? SUBAGENT_WORKFLOW_COLOR[configuredColor] : undefined,
+          },
+        ] as const;
+      }),
+    ]).entries(),
+  )
+    // 等待和运行都没有 result，旧排序会让三个等待 actor 挤掉真正运行的代理。
+    // 先按运行、等待、结束占名额，再单独排列展示位置。
+    .sort(
+      ([, left], [, right]) =>
+        Number(left.result !== undefined) - Number(right.result !== undefined) ||
+        Number(right.status === "running") - Number(left.status === "running"),
+    )
+    .slice(0, 3)
+    // 占位优先级不等于展示顺序：选定后完成在左、进行中在右，不能先换序再截取。
+    .sort(
+      ([, left], [, right]) =>
+        Number(right.result !== undefined) - Number(left.result !== undefined),
+    );
+
+  const goal = model.goal;
+  const goalSeconds = goal ? getConversationGoalElapsedSeconds(goal, now) : 0;
+  const goalDuration = formatDurationUnits(goalSeconds, intl.formatMessage);
+  const goalStatus =
+    goal && goal.status !== "active"
+      ? intl.formatMessage({ id: `chat.capsule.goal.${goal.status}` })
+      : "";
+  const todoStatus = model.plan?.items.some((item) => item.status === "inProgress")
+    ? "running"
+    : model.plan && model.plan.completedCount === model.plan.totalCount
+      ? "completed"
+      : "pending";
+  return (
+    <>
+      {goal ? (
+        <StatusCapsule
+          id="goal"
+          icon={
+            goal.status === "verified" ? (
+              <CircleCheckBigIcon className="size-4 text-success" />
+            ) : (
+              <GoalIcon className="size-4" />
+            )
+          }
+          label={goal.summaryTitle || goal.objective}
+          secondary={
+            goal.status !== "verified"
+              ? goal.status === "active"
+                ? goalDuration
+                : goalStatus
+              : undefined
+          }
+        >
+          <GoalStatusSection
+            model={model}
+            onPauseGoal={props.onPauseGoal}
+            onResumeGoal={props.onResumeGoal}
+          />
+        </StatusCapsule>
+      ) : null}
+      {model.plan?.totalCount ? (
+        <StatusCapsule
+          id="todo"
+          icon={
+            model.plan.completedCount === model.plan.totalCount ? (
+              <CheckCircle2Icon className="size-4 text-success" />
+            ) : (
+              <ListChecksIcon className="size-4" />
+            )
+          }
+          label={intl.formatMessage({ id: "chat.capsule.todo." + todoStatus })}
+          secondary={`${model.plan.completedCount}/${model.plan.totalCount}`}
+        >
+          <PlanStatusSection model={model} />
+        </StatusCapsule>
+      ) : null}
+      {canShowChanges && props.latestFileChanges && props.fileChangesContext ? (
+        <ChangesStatusCapsule
+          key={JSON.stringify([
+            props.fileChangesContext.workspacePath,
+            props.fileChangesContext.workspaceIdentity,
+            props.fileChangesContext.workspaceRemoteSessionId,
+            props.fileChangesContext.sessionId,
+          ])}
+          worktreeRoot={props.worktreeRoot}
+          header={props.latestFileChanges}
+          context={props.fileChangesContext}
+        />
+      ) : null}
+      {activities.length > 0 ||
+      endedActivities.length > 0 ||
+      hasFinishedResult ||
+      hasHistoryEntry ? (
+        <StatusCapsule
+          id="activity"
+          // 计数与实际渲染共用去重模型；已结束摘要不计入运行数。
+          dataAttributes={{
+            "data-background-bash-count": model.runningBashWorks.length,
+            "data-background-workflow-count": model.runningWorkflowRuns.length,
+            "data-background-subagent-count": model.runningSubagentWorks.length,
+            "data-background-total-count": activities.length,
+          }}
+          icon={
+            <span className="relative flex">
+              {activityAvatars.length ? (
+                <span className="isolate flex -space-x-1.5" aria-hidden="true">
+                  {activityAvatars.map(([id, avatar], index) => (
+                    // 徽标画在头像左下角；后一个头像整体置顶，保持自身徽标不被前一个头像挡住。
+                    <span
+                      key={id}
+                      className="relative size-4 shrink-0"
+                      style={{ zIndex: index + 1 }}
+                    >
+                      <WorkflowAgentFace
+                        avatarIndex={undefined}
+                        name={avatar.name}
+                        color={avatar.color}
+                        status={avatar.status}
+                        // 失败统一由摘要 CircleAlert 提示，左侧不再叠加失败红点。
+                        result={avatar.result === "completed" ? avatar.result : undefined}
+                        idle={avatar.result === "stopped"}
+                        motionPaused={Boolean(avatar.result)}
+                        outlineColor="var(--color-input)"
+                        className="relative size-4 min-h-4! min-w-4!"
+                      />
+                    </span>
+                  ))}
+                </span>
+              ) : (
+                <MonitorActivityIcon className="size-4" aria-hidden="true" />
+              )}
+              {!activityAvatars.length &&
+              !activities.length &&
+              endedActivities.length > 0 &&
+              activityResult === "completed" ? (
+                <svg
+                  aria-hidden
+                  className="pointer-events-none absolute bottom-0 left-0 size-4 overflow-visible"
+                  viewBox="0 0 20 20"
+                >
+                  <AgentResultBadge result={activityResult} />
+                </svg>
+              ) : null}
+            </span>
+          }
+          keepLabel
+          hint={activityHint}
+          label={intl.formatMessage({ id: activityLabel })}
+          secondary={
+            compactActivity ? (
+              <span>
+                {activityStatuses
+                  .filter(({ count }) => count !== null)
+                  .map(({ status, count }, index) => {
+                    return (
+                      <span
+                        key={status}
+                        data-activity-summary-state={status}
+                        aria-hidden="true"
+                        className="whitespace-nowrap"
+                      >
+                        {index > 0 ? <span className="text-ui-base"> </span> : null}
+                        {status === "failed" ? (
+                          <>
+                            {/* 分隔点和数量不能继承失败文字的错误色。 */}
+                            <span className="text-foreground-subtlest">·</span>
+                            <span className="text-ui-base"> </span>
+                            <CircleAlertIcon
+                              className="inline-block size-3 align-[-0.125em] text-destructive"
+                              aria-hidden="true"
+                            />
+                            <span className="text-ui-base"> </span>
+                            <span className="text-foreground-subtle">{count}</span>
+                          </>
+                        ) : count !== null ? (
+                          <span className="text-foreground-subtle">{count}</span>
+                        ) : null}
+                      </span>
+                    );
+                  })}
+              </span>
+            ) : undefined
+          }
+        >
+          <div className="max-h-72 overflow-y-auto">
+            {[...activities, ...endedActivities].map((activity) => (
+              <ul key={activity.id} data-activity-id={activity.id}>
+                {activity.node}
+              </ul>
+            ))}
+          </div>
+          {hasHistoryEntry ? (
+            <>
+              <EndedDirectoryRow
+                count={hasSubagentDirectory ? (props.endedSubagentCount ?? 0) : 0}
+                icon={<SubagentCollectionIcon className="size-4 min-h-4! min-w-4!" />}
+                label={intl.formatMessage({ id: "sidePane.subagentDirectory" })}
+                testId="activity-subagent-directory"
+                separated={activities.length + endedActivities.length > 0}
+                onOpen={
+                  parentSessionId && onOpenSubagentDirectory
+                    ? () =>
+                        onOpenSubagentDirectory?.({
+                          parentSessionId,
+                          rootSessionId: rootSessionId ?? parentSessionId,
+                        })
+                    : undefined
+                }
+              />
+              <EndedDirectoryRow
+                count={hasWorkflowDirectory ? (props.endedWorkflowRunCount ?? 0) : 0}
+                icon={<WorkflowIcon className="size-4 shrink-0 text-foreground-subtle" />}
+                label={intl.formatMessage({ id: "sidePane.workflowDirectory" })}
+                testId="activity-workflow-directory"
+                separated={activities.length + endedActivities.length > 0 && !hasSubagentDirectory}
+                onOpen={
+                  parentSessionId && onOpenWorkflowRunDirectory
+                    ? () => onOpenWorkflowRunDirectory?.({ parentSessionId })
+                    : undefined
+                }
+              />
+            </>
+          ) : null}
+        </StatusCapsule>
+      ) : null}
+    </>
   );
 }
 
 export const ConversationStatusPanel = memo(ConversationStatusPanelImpl);
+
+// 对话框由身份隔离的胶囊宿主持有，不能放在随关闭卸载的 PopoverContent 中。
+function ChangesStatusCapsule({
+  worktreeRoot,
+  header,
+  context,
+}: {
+  worktreeRoot?: string;
+  header: NonNullable<ConversationSnapshot["latestFileChanges"]>;
+  context: ConversationRowRenderContext;
+}) {
+  const { intl } = useZCodeIntl();
+  const capsuleContext = useContext(StatusCapsuleContext);
+  const fileSummary = header.fileChanges;
+  const services = useWorkspaceServices(
+    context.workspacePath,
+    context.workspaceRemoteSessionId,
+    context.workspaceIdentity,
+  );
+  const [revision, setRevision] = useState(0);
+  const [action, setAction] = useState<{ summary: GitRepositorySummary; sequence: number } | null>(
+    null,
+  );
+  const sequence = useRef(0);
+  const refresh = () => setRevision((value) => value + 1);
+  const openReview = context.onOpenCodeViewer
+    ? (source: Parameters<NonNullable<ConversationRowRenderContext["onOpenCodeViewer"]>>[0]) => {
+        capsuleContext?.setOpen(null);
+        context.onOpenCodeViewer?.(source);
+      }
+    : undefined;
+  return (
+    <ServiceProvider services={services}>
+      <StatusCapsule
+        id="git"
+        icon={<FileDiffIcon className="size-4" />}
+        // 本地国际化只做参数替换，不解析 ICU；单文件须显式选择单数键。
+        label={intl.formatMessage(
+          { id: fileSummary?.files === 1 ? "chat.capsule.files.one" : "chat.capsule.files" },
+          { count: fileSummary?.files ?? 0 },
+        )}
+        secondary={
+          fileSummary?.discontinuous ? (
+            intl.formatMessage({ id: "chat.changeSummary.separateEdits" })
+          ) : (
+            <>
+              <span className="text-diff-added">+{fileSummary?.additions ?? 0}</span>
+              <span className="text-diff-removed">−{fileSummary?.deletions ?? 0}</span>
+            </>
+          )
+        }
+      >
+        <ChangesGitRepositories
+          worktreeRoot={worktreeRoot}
+          context={context}
+          revision={revision}
+          onRefresh={refresh}
+          onOpenReview={openReview}
+          onOpenGitAction={(summary) => {
+            setAction({ summary, sequence: ++sequence.current });
+            capsuleContext?.setOpen(null);
+          }}
+        >
+          <ConversationFileSummaryPanel
+            variant="capsule"
+            header={header}
+            context={{
+              ...context,
+              onOpenCodeViewer: openReview,
+            }}
+          />
+        </ChangesGitRepositories>
+      </StatusCapsule>
+      {action ? (
+        <WorkspaceGitActionDialog
+          key={action.sequence}
+          summary={action.summary}
+          revision={revision}
+          onRefresh={refresh}
+          workspaceIdentity={context.workspaceIdentity}
+        />
+      ) : null}
+    </ServiceProvider>
+  );
+}
+
+function ChangesGitRepositories({
+  worktreeRoot,
+  context,
+  revision,
+  onRefresh,
+  onOpenReview,
+  onOpenGitAction,
+  children,
+}: {
+  worktreeRoot?: string;
+  context: ConversationRowRenderContext;
+  revision: number;
+  onRefresh: () => void;
+  onOpenReview: ConversationRowRenderContext["onOpenCodeViewer"];
+  onOpenGitAction: (summary: GitRepositorySummary) => void;
+  children: ReactNode;
+}) {
+  const { intl } = useZCodeIntl();
+  const [selection, setSelection] = useState<{ path: string; inline: boolean } | null>(null);
+  const corridor = useRef<RepositoryHoverCorridor | null>(null);
+  const navigation = useRef<HTMLDivElement>(null);
+  const back = useRef<HTMLButtonElement>(null);
+  const restorePath = useRef<string | null>(null);
+  useLayoutEffect(() => {
+    if (selection?.inline) back.current?.focus();
+    else if (restorePath.current) {
+      const path = restorePath.current;
+      restorePath.current = null;
+      Array.from(
+        navigation.current?.querySelectorAll<HTMLButtonElement>(
+          '[data-testid="status-git-repository-trigger"]',
+        ) ?? [],
+      )
+        .find((row) => row.title === path)
+        ?.focus();
+    }
+  }, [selection]);
+  const directories = useWorkspaceGitDirectories({
+    workspacePath: context.workspacePath,
+    workspaceIdentity: context.workspaceIdentity,
+    remoteSessionId: context.workspaceRemoteSessionId,
+    taskId: context.sessionId ?? null,
+    revision,
+    repositoriesOnly: true,
+  });
+  const group = (path: string) => (
+    <WorkspaceGitDirectoryGroup
+      worktreeId={getDirectoryWorktreeId(path, worktreeRoot)}
+      path={path}
+      variant="capsule"
+      workspaceIdentity={context.workspaceIdentity}
+      remoteSessionId={context.workspaceRemoteSessionId}
+      revision={revision}
+      onRefresh={onRefresh}
+      onOpenReview={onOpenReview}
+      onOpenGitAction={onOpenGitAction}
+    />
+  );
+  return (
+    <div ref={navigation}>
+      {selection?.inline ? (
+        <div data-testid="status-git-repository-inline">
+          <Button
+            ref={back}
+            data-testid="status-git-repository-back"
+            variant="ghost"
+            className="h-8 w-full justify-start gap-2 rounded-md border-0 px-2 text-ui-base"
+            onClick={() => {
+              restorePath.current = selection.path;
+              corridor.current = null;
+              setSelection(null);
+            }}
+          >
+            <ChevronLeftIcon className="size-4 text-foreground-subtle" />
+            {intl.formatMessage({ id: "common.back" })}
+          </Button>
+          {group(selection.path)}
+        </div>
+      ) : (
+        <>
+          {children}
+          {!directories ? (
+            <div className="px-2 py-2 text-ui-sm text-foreground-subtle">
+              {intl.formatMessage({ id: "common.loading" })}
+            </div>
+          ) : directories.error ? (
+            <div role="alert" className="px-2 py-2 text-ui-sm text-destructive">
+              {intl.formatMessage({ id: "git.error.title" })}
+            </div>
+          ) : directories.paths.length || directories.failures?.length ? (
+            <div
+              data-testid="status-git-repositories"
+              className="mt-2 border-t border-border/50 pt-2"
+            >
+              {directories.failures?.map(({ path }) => (
+                <div
+                  key={path}
+                  role="alert"
+                  className="break-all px-2 py-2 text-ui-sm text-destructive"
+                >
+                  {path}: {intl.formatMessage({ id: "git.error.title" })}
+                </div>
+              ))}
+              {directories.paths.map((path) =>
+                directories.paths.length === 1 ? (
+                  <div key={path}>{group(path)}</div>
+                ) : (
+                  <ChangesGitRepositoryMenu
+                    key={path}
+                    path={path}
+                    worktreeId={getDirectoryWorktreeId(path, worktreeRoot)}
+                    open={selection?.path === path}
+                    corridor={corridor}
+                    otherOpen={selection !== null && selection.path !== path}
+                    onInlineOpen={() => {
+                      corridor.current = null;
+                      setSelection({ path, inline: true });
+                    }}
+                    onOpenChange={(next) =>
+                      setSelection((current) =>
+                        next ? { path, inline: false } : current?.path === path ? null : current,
+                      )
+                    }
+                  >
+                    {group(path)}
+                  </ChangesGitRepositoryMenu>
+                ),
+              )}
+            </div>
+          ) : null}
+        </>
+      )}
+    </div>
+  );
+}
+
+// 以父面板外沿计算侧边空间；空间不足返回原位导航，不把二级菜单放到其他仓库的上方。
+function repositoryMenuPlacement(
+  row: HTMLElement | null,
+): { side: "left" | "right"; offset: number } | null {
+  const parent = row?.closest('[data-status-capsule-content="git"]');
+  if (!row || !parent) return null;
+  const rect = row.getBoundingClientRect(),
+    panel = parent.getBoundingClientRect();
+  const required = 18 * parseFloat(getComputedStyle(document.documentElement).fontSize) + 4 + 12;
+  if (document.documentElement.clientWidth - panel.right >= required)
+    return { side: "right", offset: panel.right - rect.right + 4 };
+  if (panel.left >= required) return { side: "left", offset: rect.left - panel.left + 4 };
+  return null;
+}
+
+type RepositoryHoverCorridor = {
+  path: string;
+  contains: (x: number, y: number) => boolean;
+};
+
+// 鼠标斜向穿过相邻仓库行会误切换；仅在离开点到菜单近侧边缘的三角形内保留原仓库。
+function repositoryHoverCorridor(
+  path: string,
+  x: number,
+  y: number,
+  menu: HTMLElement,
+): RepositoryHoverCorridor {
+  const rect = menu.getBoundingClientRect();
+  const side = menu.dataset.side;
+  type Point = [number, number];
+  const a: Point = [x, y];
+  const edge = side === "left" ? rect.right : rect.left;
+  const b: Point = [edge, rect.top - 4];
+  const c: Point = [edge, rect.bottom + 4];
+  const cross = (p: Point, q: Point, r: Point) =>
+    (p[0] - r[0]) * (q[1] - r[1]) - (q[0] - r[0]) * (p[1] - r[1]);
+  return {
+    path,
+    contains: (px, py) => {
+      if (Math.abs(cross(a, b, c)) < 1) return false;
+      const point: Point = [px, py];
+      const signs = [cross(point, a, b), cross(point, b, c), cross(point, c, a)];
+      return !(signs.some((value) => value < 0) && signs.some((value) => value > 0));
+    },
+  };
+}
+
+// 同一仓库行和 Portal 子树共享鼠标边界；不使用超时协调菜单关闭。
+// 嵌套 Popover 继续由 Radix 管理焦点与 Escape 顺序。
+function ChangesGitRepositoryMenu({
+  worktreeId,
+  path,
+  children,
+  open,
+  onOpenChange,
+  onInlineOpen,
+  corridor,
+  otherOpen,
+}: {
+  path: string;
+  worktreeId?: string;
+  children: ReactNode;
+  corridor: RefObject<RepositoryHoverCorridor | null>;
+  otherOpen: boolean;
+  open: boolean;
+  onOpenChange: (open: boolean) => void;
+  onInlineOpen: () => void;
+}) {
+  const DirectoryIcon = worktreeId ? FolderGit2 : FolderIcon;
+  const pinned = useRef(false);
+  const pointer = useRef({ x: 0, y: 0 });
+  const content = useRef<HTMLDivElement>(null);
+  const [placement, setPlacement] = useState<{ side: "left" | "right"; offset: number }>({
+    side: "right",
+    offset: 13,
+  });
+  const trigger = useRef<HTMLButtonElement>(null);
+  useLayoutEffect(() => {
+    if (!open) return;
+    const place = () => {
+      const next = repositoryMenuPlacement(trigger.current);
+      if (next) setPlacement(next);
+      else onInlineOpen();
+    };
+    place();
+    window.addEventListener("resize", place);
+    return () => window.removeEventListener("resize", place);
+  }, [open, onInlineOpen]);
+  useEffect(() => {
+    if (!open) {
+      if (corridor.current?.path === path) corridor.current = null;
+      return;
+    }
+    const move = (event: PointerEvent) => {
+      if (event.pointerType !== "mouse" || pinned.current) return;
+      const target = event.target;
+      if (
+        target instanceof Node &&
+        (trigger.current?.contains(target) || content.current?.contains(target))
+      ) {
+        if (corridor.current?.path === path) corridor.current = null;
+        return;
+      }
+      if (
+        corridor.current?.path === path &&
+        corridor.current.contains(event.clientX, event.clientY)
+      )
+        return;
+      onOpenChange(false);
+    };
+    document.addEventListener("pointermove", move);
+    return () => document.removeEventListener("pointermove", move);
+  }, [open, path, corridor, onOpenChange]);
+  // 进入相邻行时可能仍在旧菜单的路径保护区；继续移动离开保护区后必须重新判断，
+  // 否则 pointerenter 已消费，往返切换会留下高亮行但没有菜单。
+  const hoverRepository = (event: React.PointerEvent) => {
+    if (event.pointerType !== "mouse" || open) return;
+    const next = repositoryMenuPlacement(trigger.current);
+    if (!next) return;
+    setPlacement(next);
+    if (
+      corridor.current &&
+      corridor.current.path !== path &&
+      corridor.current.contains(event.clientX, event.clientY)
+    )
+      return;
+    corridor.current = null;
+    pointer.current = { x: event.clientX, y: event.clientY };
+    pinned.current = false;
+    onOpenChange(true);
+  };
+  return (
+    <div onPointerEnter={hoverRepository} onPointerMove={hoverRepository}>
+      <Popover
+        open={open}
+        onOpenChange={(next) => {
+          if (next) {
+            const target = repositoryMenuPlacement(trigger.current);
+            if (!target) {
+              onInlineOpen();
+              return;
+            }
+            setPlacement(target);
+            pinned.current = true;
+          }
+          onOpenChange(next);
+        }}
+      >
+        <PopoverTrigger asChild>
+          <Button
+            onPointerLeave={(event) => {
+              if (event.pointerType === "mouse" && open && !pinned.current && content.current) {
+                const direction = content.current.dataset.side;
+                const dx = event.clientX - pointer.current.x;
+                // 垂直移向下一仓库时不能应用右侧菜单的路径保护，否则正常切换也会被阻止。
+                const towardMenu = direction === "right" ? dx > 0 : dx < 0;
+                corridor.current = towardMenu
+                  ? repositoryHoverCorridor(path, event.clientX, event.clientY, content.current)
+                  : null;
+              }
+            }}
+            onPointerMove={(event) => {
+              pointer.current = { x: event.clientX, y: event.clientY };
+            }}
+            ref={trigger}
+            onClick={(event) => {
+              // hover 已打开时，第一次点击应固定菜单，而不是被 Popover 的 toggle 立即关闭。
+              if (open && !pinned.current) {
+                event.preventDefault();
+                pinned.current = true;
+              }
+            }}
+            data-testid="status-git-repository-trigger"
+            title={path}
+            variant="ghost"
+            className="h-8 w-full justify-start gap-2 rounded-md border-0 px-2 text-ui-base"
+          >
+            <DirectoryIcon className="size-4 shrink-0 text-foreground-subtle" />
+            <span className="min-w-0 flex-1 truncate text-left">Git · {getPathLeaf(path)}</span>
+            <ChevronRightIcon className="size-4 shrink-0 text-foreground-subtle" />
+          </Button>
+        </PopoverTrigger>
+        {open ? (
+          <PopoverContent
+            ref={content}
+            data-testid="status-git-repository-menu"
+            side={placement.side}
+            sideOffset={placement.offset}
+            onOpenAutoFocus={(event) => {
+              if (!pinned.current) event.preventDefault();
+            }}
+            onCloseAutoFocus={(event) => {
+              // 切换仓库时旧菜单恢复焦点会关闭新菜单；只在没有后继菜单时恢复。
+              if (!pinned.current || otherOpen) event.preventDefault();
+            }}
+            onPointerDownCapture={() => {
+              pinned.current = true;
+            }}
+            align="start"
+            collisionPadding={12}
+            className="data-open:animate-none data-closed:animate-none w-72 max-w-[calc(100vw-1.5rem)] max-h-[min(60dvh,var(--radix-popover-content-available-height))] overflow-y-auto gap-0 rounded-lg p-2"
+          >
+            {children}
+          </PopoverContent>
+        ) : null}
+      </Popover>
+    </div>
+  );
+}

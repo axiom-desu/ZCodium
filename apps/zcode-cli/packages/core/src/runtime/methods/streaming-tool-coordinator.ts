@@ -1,3 +1,5 @@
+import { resolveDeferredToolCall } from "../../tool/deferred-call.js";
+import { providerReplayPartMetadata, type ToolSearchExecutionContext } from "@zcode/contracts";
 import { TurnMachineImpl, createPartId } from "../deps.js";
 import type {
   MessageId,
@@ -32,24 +34,16 @@ import {
   recordModelHistoryRound,
   type RegularTurnLoopState,
 } from "./turn-loop-state.js";
-import { createRuntimeAssistantEntry } from "../../agent/message-history.js";
+import {
+  buildAssistantEntries,
+  createRuntimeAssistantEntry,
+  hasOrderedAssistantHistoryBlocks,
+  type AssistantHistoryBlock,
+} from "../../agent/message-history.js";
 import { commitTurnRequestEntries } from "./turn-output-token-continuation.js";
 
 const STREAMING_TOOL_CANCEL_DRAIN_TIMEOUT_MS = 250;
 const STREAMING_TOOL_EXECUTION_MODE = "readOnly";
-
-interface StreamingToolCoordinator {
-  accept(toolCall: ModelToolCall): void;
-  abandon(reason: "cancelled" | "model_failed"): Promise<void>;
-  drain(toolCalls: readonly ModelToolCall[]): Promise<StreamedToolExecutionResult[]>;
-  recordReasoningDelta(text: string): void;
-  recordTextDelta(text: string): void;
-  recoverFromModelFailure(
-    error: unknown,
-    assistantCreatedAt: number,
-    options?: { failedRequestId?: string },
-  ): Promise<boolean>;
-}
 
 export function createStreamingToolCoordinator(
   runtime: AgentRuntimeInternal,
@@ -57,34 +51,103 @@ export function createStreamingToolCoordinator(
   options: {
     assistantMessageId: MessageId;
     model: Model;
+    toolSearch?: ToolSearchExecutionContext;
     traceContext: TraceContext;
   },
-): StreamingToolCoordinator {
+) {
   const abortController = new AbortController();
   const handles = new Map<string, Promise<StreamedToolExecutionResult | undefined>>();
-  const acceptedToolCalls = new Map<string, ModelToolCall>();
+  const acceptedToolCalls = new Map<string, { call: ToolCall; error?: Error }>();
   let discardedReasoningBytes = 0;
   let discardedTextBytes = 0;
+  // 工具参数增量只用于判断「是否有未提交的 assistant tail」：参数里陷入重复循环时（多为 Write 的
+  // content），正文和思考可能都是空的，不计入会让 recovery 误判为无内容可丢弃而直接失败。
+  let discardedToolInputBytes = 0;
 
   const abortOnTurnCancel = () => abortController.abort();
   state.turnAbortSignal.addEventListener("abort", abortOnTurnCancel, { once: true });
 
+  const admit = (toolCall: ModelToolCall) => {
+    const accepted = acceptedToolCalls.get(toolCall.id);
+    if (accepted) return accepted;
+    const admission = resolveDeferredToolCall(toolCall, options.toolSearch, runtime.registry);
+    acceptedToolCalls.set(toolCall.id, admission);
+    return admission;
+  };
+
+  const prepareAcceptedToolSettlement = async () => {
+    abortController.abort();
+    const toolCalls = Array.from(acceptedToolCalls.values(), ({ call }) => call);
+    const settledResults = await collectCompletedResults(handles, toolCalls);
+    const settledResultById = new Map(settledResults.map((result) => [result.toolCallId, result]));
+    return {
+      toolCalls,
+      streamedToolResults: toolCalls.map(
+        (toolCall) =>
+          settledResultById.get(toolCall.id as ToolCallId) ??
+          createSyntheticStreamedToolResult(
+            toolCall,
+            handles.has(toolCall.id) ? "unknown_execution_state" : "not_executed",
+          ),
+      ),
+    };
+  };
+
+  const commitAcceptedToolSettlement = async (
+    assistantCreatedAt: number,
+    providerMetadata: Record<string, unknown>,
+    settlement: Awaited<ReturnType<typeof prepareAcceptedToolSettlement>>,
+  ) => {
+    state.modelResponse = "";
+    state.modelStepCount += 1;
+    recordModelHistoryRound(state);
+    state.toolCallCount += settlement.streamedToolResults.length;
+    // 完整 tool_call 已建立配对义务；切换模型前必须让 live、durable ToolPart 与冷恢复看到同一组 call/result。
+    const toolBlocks = settlement.toolCalls.map(
+      (call): AssistantHistoryBlock => ({ kind: "tool", call }),
+    );
+    commitTurnRequestEntries(
+      runtime,
+      state.turnRequestState,
+      hasOrderedAssistantHistoryBlocks(toolBlocks)
+        ? buildAssistantEntries({ blocks: toolBlocks, model: options.model })
+        : [createRuntimeAssistantEntry("", settlement.toolCalls, undefined, options.model)],
+    );
+    state.turnMachine = new TurnMachineImpl(state.turnMachine.receiveModelResponse(""));
+    await executeToolCallsForModelStep.call(runtime, state, {
+      toolSearch: options.toolSearch,
+      assistantCreatedAt,
+      assistantMessageId: options.assistantMessageId,
+      modelTraceContext: options.traceContext,
+      result: {
+        finishReason: "tool-calls",
+        providerMetadata,
+        text: "",
+        toolCalls: settlement.toolCalls,
+        usage: {},
+      },
+      streamedToolResults: settlement.streamedToolResults,
+      toolCalls: settlement.toolCalls,
+    });
+    state.turnAbortSignal.removeEventListener("abort", abortOnTurnCancel);
+  };
+
   return {
-    accept(toolCall) {
-      // model.ts 已完成 runtime admission。这里必须保留空名原值，使正常 finish
-      // 走 end-of-stream registry miss，同时让 finish 前断流保留 synthetic interrupted error。
+    admit: (toolCall: ModelToolCall) => admit(toolCall).call,
+    accept(toolCall: ModelToolCall) {
+      // 保留 runtime admission 后的空名，使正常 finish 走 registry miss，断流则保留 synthetic interrupted error。
       const normalizedToolCall = { ...toolCall };
       if (normalizedToolCall.providerExecuted) return;
-      acceptedToolCalls.set(normalizedToolCall.id, normalizedToolCall);
-      if (!shouldExecuteToolDuringStream(runtime, normalizedToolCall)) return;
+      const admission = admit(normalizedToolCall);
+      const acceptedCall = admission.call;
+      if (admission.error || !shouldExecuteToolDuringStream(runtime, acceptedCall)) return;
       if (handles.has(normalizedToolCall.id)) return;
       const promise = executeDuringStream(runtime, state, {
         abortSignal: abortController.signal,
         assistantMessageId: options.assistantMessageId,
-        // model admission 已去重；只读工具可能先落盘，序号必须来自全部本地声明。
-        declarationIndex: acceptedToolCalls.size - 1,
         model: options.model,
-        toolCall: normalizedToolCall,
+        toolSearch: options.toolSearch,
+        toolCall: acceptedCall,
         traceContext: options.traceContext,
       }).catch(async (error) => {
         runtime.logger?.warn("Streaming tool execution fell back to end-of-stream execution", {
@@ -97,21 +160,19 @@ export function createStreamingToolCoordinator(
         });
         return undefined;
       });
+      // abandon 有界返回仍可能留下工具 part 写入；session 关闭必须等真实执行落地。
+      void runtime.trackResidencyBlockingWork(promise).catch(() => undefined);
       handles.set(normalizedToolCall.id, promise);
     },
 
-    async abandon(reason) {
+    async abandon(reason: "cancelled" | "model_failed") {
       abortController.abort();
       const status = reason === "cancelled" ? "tool_cancelled" : "tool_abandoned";
       await Promise.all(
-        Array.from(acceptedToolCalls.values()).map((toolCall) =>
+        Array.from(acceptedToolCalls.values()).map(({ call: toolCall }) =>
           emitStreamingToolLedgerUpdate(runtime, state.events, options.traceContext, {
             assistantMessageId: options.assistantMessageId,
-            toolCall: {
-              id: toolCall.id as ToolCallId,
-              input: toolCall.input,
-              name: toolCall.name,
-            },
+            toolCall,
             status,
             executionTiming: "during_stream",
             blockedReason: reason,
@@ -125,7 +186,7 @@ export function createStreamingToolCoordinator(
       state.turnAbortSignal.removeEventListener("abort", abortOnTurnCancel);
     },
 
-    async drain(toolCalls) {
+    async drain(toolCalls: readonly ModelToolCall[]) {
       const results: StreamedToolExecutionResult[] = [];
       for (const toolCall of toolCalls) {
         const handle = handles.get(toolCall.id);
@@ -137,15 +198,23 @@ export function createStreamingToolCoordinator(
       return results;
     },
 
-    recordReasoningDelta(text) {
+    recordReasoningDelta(text: string) {
       discardedReasoningBytes += new TextEncoder().encode(text).byteLength;
     },
 
-    recordTextDelta(text) {
+    recordTextDelta(text: string) {
       discardedTextBytes += new TextEncoder().encode(text).byteLength;
     },
 
-    async recoverFromModelFailure(error, assistantCreatedAt, recoveryOptions = {}) {
+    recordToolInputDelta(text: string) {
+      discardedToolInputBytes += new TextEncoder().encode(text).byteLength;
+    },
+
+    async recoverFromModelFailure(
+      error: unknown,
+      assistantCreatedAt: number,
+      recoveryOptions: { failedRequestId?: string } = {},
+    ) {
       if (state.turnAbortSignal.aborted || !hasStreamRecoveryBudget(state)) return false;
       const recoveryEventOptions = {
         ...options,
@@ -159,6 +228,7 @@ export function createStreamingToolCoordinator(
           assistantCreatedAt,
           discardedReasoningBytes,
           discardedTextBytes,
+          discardedToolInputBytes,
           error,
           options: recoveryEventOptions,
           runtime,
@@ -166,54 +236,36 @@ export function createStreamingToolCoordinator(
           turnAbortListener: abortOnTurnCancel,
         });
       }
-      abortController.abort();
       const recoveryAttempt = beginStreamRecoveryAttempt(state);
-      const toolCalls = Array.from(acceptedToolCalls.values());
-      const settledResults = await collectCompletedResults(handles, toolCalls);
-      const settledResultById = new Map(
-        settledResults.map((result) => [result.toolCallId, result]),
-      );
-      const streamedToolResults = toolCalls.map(
-        (toolCall) =>
-          settledResultById.get(toolCall.id as ToolCallId) ??
-          createSyntheticStreamedToolResult(
-            toolCall,
-            handles.has(toolCall.id) ? "unknown_execution_state" : "not_executed",
-          ),
-      );
+      const settlement = await prepareAcceptedToolSettlement();
       await emitStreamRecoveryStarted(runtime, state, recoveryEventOptions, error, recoveryAttempt);
-      state.modelResponse = "";
-      state.modelStepCount += 1;
-      recordModelHistoryRound(state);
-      state.toolCallCount += streamedToolResults.length;
-      // 合并修复：恢复请求依赖 assistant tool-call 与随后 tool result 成对出现。
-      // 因此必须同步推进本轮 request history，不能只更新 canonical history。
-      commitTurnRequestEntries(runtime, state.turnRequestState, [
-        createRuntimeAssistantEntry("", toolCalls, undefined, options.model),
-      ]);
-      state.turnMachine = new TurnMachineImpl(state.turnMachine.receiveModelResponse(""));
-      await executeToolCallsForModelStep.call(runtime, state, {
+      await commitAcceptedToolSettlement(
         assistantCreatedAt,
-        assistantMessageId: options.assistantMessageId,
-        modelTraceContext: options.traceContext,
-        result: {
-          finishReason: "tool-calls",
-          providerMetadata: { recoveredFromStreamFailure: true },
-          text: "",
-          toolCalls,
-          usage: {},
-        },
-        streamedToolResults,
-        toolCalls,
-      });
+        { recoveredFromStreamFailure: true },
+        settlement,
+      );
       await emitStreamRecoveryRetryEvents(runtime, state, recoveryEventOptions, {
         ...recoveryAttempt,
         discardedReasoningBytes,
         discardedTextBytes,
         reason: "latest_committed_tool_result",
-        toolCallIds: streamedToolResults.map((result) => result.toolCallId),
+        toolCallIds: settlement.streamedToolResults.map((result) => result.toolCallId),
       });
-      state.turnAbortSignal.removeEventListener("abort", abortOnTurnCancel);
+      return true;
+    },
+
+    async settleForModelFallback(assistantCreatedAt: number) {
+      if (acceptedToolCalls.size === 0) {
+        abortController.abort();
+        state.turnAbortSignal.removeEventListener("abort", abortOnTurnCancel);
+        return false;
+      }
+      const settlement = await prepareAcceptedToolSettlement();
+      await commitAcceptedToolSettlement(
+        assistantCreatedAt,
+        { recoveredFromExecutionModelFallback: true },
+        settlement,
+      );
       return true;
     },
   };
@@ -225,24 +277,20 @@ async function executeDuringStream(
   options: {
     abortSignal: AbortSignal;
     assistantMessageId: MessageId;
-    declarationIndex: number;
     model: Model;
-    toolCall: ModelToolCall;
+    toolSearch?: ToolSearchExecutionContext;
+    toolCall: ToolCall;
     traceContext: TraceContext;
   },
 ): Promise<StreamedToolExecutionResult | undefined> {
   throwIfTurnAborted(state.turnAbortSignal);
-  const toolName = requireRuntimeToolCallName(options.toolCall, {
+  const toolCall = options.toolCall;
+  requireRuntimeToolCallName(toolCall, {
     logger: runtime.logger,
     model: options.model,
     source: "streamingToolCoordinator.executeDuringStream",
     traceContext: options.traceContext,
   });
-  const toolCall: ToolCall = {
-    id: options.toolCall.id as ToolCallId,
-    input: options.toolCall.input,
-    name: toolName,
-  };
   const partID = createPartId();
   const input = toRecordInput(toolCall.input);
   const metadata = mcpToolPartMetadata(
@@ -252,7 +300,6 @@ async function executeDuringStream(
   // turn-tools 的 metadata 写入，Stop 发生在 drain 前时冷恢复只能退化成通用工具卡。
   await persistPendingToolPart(runtime, {
     assistantMessageId: options.assistantMessageId,
-    declarationIndex: options.declarationIndex,
     input,
     metadata,
     model: options.model,
@@ -287,7 +334,10 @@ async function executeDuringStream(
   const execution = await runtime.executeTools([toolCall], schedule, {
     subagentModelOverride: state.subagentModelOverride,
     model: state.model,
+    toolSearch: options.toolSearch,
+    pluginDiscoveryUi: state.pluginDiscoveryUi,
     automationTurn: isAutomationMutationRestrictedTurn(state),
+    automationId: state.automationId,
     offPeakTurn: isOffPeakCreateRestrictedTurn(state),
     signal: options.abortSignal,
     traceContext: options.traceContext,
@@ -300,8 +350,18 @@ async function executeDuringStream(
           messageID: options.assistantMessageId,
           type: "tool",
           callID: toolCall.id,
-          declarationIndex: options.declarationIndex,
+          ...(toolCall.blockIndex !== undefined ? { blockIndex: toolCall.blockIndex } : {}),
           tool: toolCall.name,
+          // 没有 wrapper 和 Gemini 签名时保持 undefined，已有协议写入内容不变。
+          metadata:
+            toolCall.modelCallWrapper || toolCall.providerReplay
+              ? {
+                  ...(toolCall.modelCallWrapper
+                    ? { modelCallWrapper: toolCall.modelCallWrapper }
+                    : {}),
+                  ...providerReplayPartMetadata(toolCall.providerReplay),
+                }
+              : undefined,
           state: {
             status: "running",
             input,

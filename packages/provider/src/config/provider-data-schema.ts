@@ -5,6 +5,9 @@ export const providerApiTypeDataSchema = z.enum([
   "anthropic-messages",
   "openai-chat-completions",
   "openai-responses",
+  // 2026-12-01 新增 Google 原生协议，见 apps/zcode-cli/docs/design/v2/model/google-gemini-protocols.md
+  "google-interactions",
+  "google-generative-ai",
 ]);
 export const providerGroupDataSchema = z.enum([
   "standard-personal",
@@ -16,6 +19,8 @@ export const zhipuAccountModeDataSchema = z.enum([
   "individual-coding-plan",
   "team-coding-plan",
   "off-peak",
+  // 加速卡访问类别；与 zcodeProviderAccountAccessSchema.mode 同值，改动需同步两处。
+  "highspeed",
 ]);
 export const providerVisibilityDataSchema = z.enum(["visible", "hidden"]);
 export const providerLogoDataSchema = z
@@ -56,7 +61,7 @@ export const providerAccessDataSchema = z.discriminatedUnion("type", [
   apiKeyAccessDataSchema,
   zhipuAccountAccessDataSchema,
 ]);
-const completeProviderAccessDataSchema = z.discriminatedUnion("type", [
+export const completeProviderAccessDataSchema = z.discriminatedUnion("type", [
   completeApiKeyAccessDataSchema,
   completeZhipuAccountAccessDataSchema,
 ]);

@@ -24,6 +24,7 @@ import { readMappedAiSdkProviderBusinessError } from "./failure-ai-sdk-provider-
 import { isTlsFailure } from "./failure-tls.js";
 import {
   isProviderBusinessError,
+  isProviderCodeShaped,
   readProviderBusinessFailureFromBody,
   ProviderBusinessError,
 } from "./model-execution.js";
@@ -33,6 +34,8 @@ import {
   isRetryableProviderBusinessTimeoutFailure,
 } from "./failure-provider-business-codes.js";
 import { isModelStreamIdleTimeoutError } from "./stream-idle-timeout.js";
+import { findLocalProviderConfigurationError } from "./errors.js";
+import { RuntimeHeadersRefreshError } from "./runner-runtime-headers.js";
 
 const PROVIDER_BUSINESS_ERROR_WRAPPER_CODE = "PROVIDER_BUSINESS_ERROR";
 
@@ -46,7 +49,7 @@ export interface ClassifiedModelFailure {
   statusCode?: number;
 }
 
-interface ProviderFailureDetails {
+export interface ProviderFailureDetails {
   providerErrorCode?: string;
   providerErrorMessage?: string;
   providerRequestId?: string;
@@ -88,6 +91,19 @@ export function classifyModelFailure(
   const headers = getResponseHeaders(unwrapped);
   const retryAfterMs = parseRetryAfterMs(headers);
 
+  if (unwrapped instanceof RuntimeHeadersRefreshError && unwrapped.retryable) {
+    return {
+      // 界面按该码选择“重新读取请求校验配置”文案；项目 Token 传输失败只用通用网络重连。
+      code: unwrapped.configNetwork
+        ? ModelErrorCode.ModelRequestVerificationConfigNetwork
+        : ModelErrorCode.ModelRequestFailed,
+      message: unwrapped.message,
+      reason: ModelFailureReasonValue.NetworkError,
+      retryReason: ModelRetryReasonValue.NetworkError,
+      retryable: true,
+    };
+  }
+
   if (code === ModelErrorCode.InvalidModelResponse) {
     return {
       code: ModelErrorCode.InvalidModelResponse,
@@ -118,6 +134,23 @@ export function classifyModelFailure(
       message: "Model request was cancelled.",
       reason: ModelFailureReasonValue.Cancelled,
       retryReason: ModelRetryReasonValue.NetworkError,
+      retryable: false,
+      statusCode,
+    };
+  }
+
+  // 修复原因：请求发出前的本地凭据校验失败（如 API Key 为空或格式无法解析）没有 HTTP 状态，
+  // 以前一路落到末尾的 model_request_failed / unknown，界面和监控都看不出是没配好 Key。
+  // 只认 runtime 归因的本地配置错误（与业务错误检测同一判定），不能只看 code：401/403、业务码 1006
+  // 归一出的错误也是 provider_not_configured 码（reason=auth_failed），被包一层再分类时不能改写 reason。
+  // 放在 abort 之后：用户中断优先。retryReason 与 401/403 分支一致；不重试时不会被读取。
+  const localConfigurationError = findLocalProviderConfigurationError(unwrapped);
+  if (localConfigurationError) {
+    return {
+      code: ModelErrorCode.ProviderNotConfigured,
+      message: localConfigurationError.message,
+      reason: ModelFailureReasonValue.ProviderNotConfigured,
+      retryReason: ModelRetryReasonValue.AuthRefresh,
       retryable: false,
       statusCode,
     };
@@ -498,7 +531,8 @@ function normalizeProviderCode(value: ProviderBusinessError["providerCode"]): st
   }
 
   const normalized = value.trim();
-  if (normalized.length === 0) return undefined;
+  // 不像码值的字符串（如整段脚本）不能当 providerCode，原因见 model-execution.ts 的 isProviderCodeShaped。
+  if (!isProviderCodeShaped(normalized)) return undefined;
   return normalized.toUpperCase() === PROVIDER_BUSINESS_ERROR_WRAPPER_CODE ? undefined : normalized;
 }
 

@@ -13,11 +13,22 @@
 
 ZCode is an AI coding workspace with desktop, browser, and terminal interfaces. This repository contains the clients, backend services, shared UI, and Agent CLI and runtime source code.
 
-| Interface                    | Purpose                                                                                   | Development command            |
-| ---------------------------- | ----------------------------------------------------------------------------------------- | ------------------------------ |
-| Desktop                      | Electron desktop application                                                              | `pnpm dev:desktop`             |
-| Web / ZCode CLI distribution | Terminal and browser workspace; packages the TUI, Web client, backend, and Agent together | `pnpm dev:web`                 |
-| Agent CLI                    | The `zcode` terminal interface, which also provides the Agent runtime for Desktop and Web | `pnpm --filter @zcode/cli dev` |
+## Updates
+
+- **2026-12-07**: Updated to ZCode v4.2.0.
+- 2026-12-07: Updated to ZCode v4.1.2.
+- 2026-11-23: Updated to ZCode v4.0.0.
+- 2026-11-12: Updated to ZCode v3.18.2.
+- 2026-11-12: Updated to ZCode v3.18.1.
+- 2026-11-11: Updated to ZCode v3.18.0.
+- 2026-11-03: Updated to ZCode v3.17.2.
+- 2026-10-30: Updated to ZCode v3.17.1.
+- 2026-10-29: Updated to ZCode v3.17.0.
+- 2026-10-19: Updated to ZCode v3.16.2.
+- 2026-10-16: Updated to ZCode v3.16.1.
+- 2026-10-16: Updated to ZCode v3.15.4.
+- 2026-10-10: Updated to ZCode v3.15.1.
+- 2026-9-23: Updated to ZCode v3.14.3.
 
 ## Setup
 
@@ -104,6 +115,8 @@ See Packaging below for build instructions. `pnpm build:zcode` only creates the 
 
 ### CLI Source Development
 
+See the [CLI usage guide (Chinese)](apps/zcode-cli/docs/usage/README.md) for model configuration, non-interactive runs, tools and extensions, batch evaluation, and trajectory capture.
+
 Use the source entry when developing the TUI or Agent:
 
 ```bash
@@ -116,6 +129,12 @@ node apps/zcode-cli/packages/cli/dist/zcode.cjs --help
 ```
 
 This entry runs the Agent CLI directly and does not handle the distribution's `--web` switch. Use `pnpm dev:web` for Web development, or the extracted `bin/zcode.mjs` shown below to test the unified command.
+
+### UI Plugin development
+
+See the [UI Plugin guide](UI_PLUGIN.en.md) for the Excalidraw workflow, supported APIs, plugin installation and updates, and host debugging.
+
+**Plugin PRs in `zcode-plugins` must declare whether they affect a UI Plugin and list the plugin names in the PR template.** See the [required plugin-type declaration](UI_PLUGIN.en.md#declare-the-plugin-type-in-pull-requests).
 
 ## Configuration
 

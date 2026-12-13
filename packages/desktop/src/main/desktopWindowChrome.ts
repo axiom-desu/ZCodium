@@ -1,8 +1,11 @@
 /* eslint-disable max-lines -- 桌面窗口 chrome、webview 安全策略和 popup 路由共享同一 BrowserWindow 生命周期上下文。 */
 import { app, BrowserWindow, Menu, nativeImage, nativeTheme, screen, shell } from "electron";
 import { join } from "node:path";
+import { pathToFileURL } from "node:url";
 import type {
   ContextMenuParams,
+  DownloadItem,
+  Event,
   Input,
   MenuItemConstructorOptions,
   WebContents,
@@ -14,7 +17,7 @@ import {
   desktopMenuMessageIds,
   getDesktopMenuMessage,
   isTrustedCodingPlanWebviewOrigin,
-  resolveZaiBusinessBaseUrl,
+  isTrustedRewardsUrl,
   PlatformChannels,
 } from "@zcode/shared";
 import { loadWindow, type WindowBootstrapOptions } from "./desktopHostProcess.js";
@@ -31,12 +34,16 @@ import {
   resolveDesktopZoomLevelFromFactor,
 } from "./desktopZoom.js";
 import { resolveDesktopWindowChromeState } from "./desktopWindowChromeState.js";
+import { attachLinuxWindowTransformState, isWindowTransforming } from "./desktopWindowTransform.js";
 import {
   MIN_DESKTOP_WINDOW_HEIGHT,
   MIN_DESKTOP_WINDOW_WIDTH,
   resolveDesktopWindowSize,
   type DesktopWindowSize,
 } from "./desktopWindowSize.js";
+import { getPluginSandboxHost, isPluginSandboxSrc } from "./pluginSandbox/index.js";
+import { installEmbeddedBrowserBluetoothDeviceGuard } from "./embeddedBrowserBluetoothGuard.js";
+import { getEmbeddedBrowserDevicePicker } from "./embeddedBrowserPermissionUiBridge.js";
 // CDP-on-guest pivot：内置浏览器改回 `<webview>` 渲染，宿主 BrowserWindow 需重新开 webviewTag，
 // 并在 will/did-attach-webview 里做 guest 硬化 + URL 白名单 + popup 路由回内部 tab。
 const ALLOWED_EMBEDDED_BROWSER_PROTOCOLS = new Set([
@@ -45,10 +52,11 @@ const ALLOWED_EMBEDDED_BROWSER_PROTOCOLS = new Set([
   "http:",
   "https:",
   "zcode-browser-restore:",
+  "zcode-html:",
 ]);
 const ALLOWED_EMBEDDED_BROWSER_NEW_WINDOW_PROTOCOLS = new Set(["http:", "https:"]);
 const EXTERNAL_BROWSER_DISPOSITIONS = new Set(["background-tab"]);
-
+const CODING_PLAN_ZAI_PAYPAL_RELAY_HOSTS = new Set(["api.z.ai", "api.z.ai"]);
 const embeddedBrowserJavaScriptDialogPreloadPath = join(
   import.meta.dirname,
   "../preload/embeddedBrowserJavaScriptDialog.cjs",
@@ -73,7 +81,8 @@ function isCodingPlanEmbeddedWebviewSrc(src: string | undefined): boolean {
     ) {
       return false;
     }
-    if (url.pathname !== "/coding-plan") return false;
+    // 加油包是独立入口；此前只匹配套餐页，导致它未装载支付完成/关闭桥。
+    if (url.pathname !== "/coding-plan" && url.pathname !== "/coding-plan/credits") return false;
     const embedded = url.searchParams.get("embedded");
     return embedded === "app";
   } catch {
@@ -197,7 +206,12 @@ function syncDesktopWindowChromeState(targetWindow: BrowserWindow) {
 
   targetWindow.webContents.send(
     PlatformChannels.DesktopWindowChromeStateChanged,
-    resolveDesktopWindowChromeState(targetWindow.isMaximized()),
+    resolveDesktopWindowChromeState(
+      targetWindow.isMaximized(),
+      undefined,
+      undefined,
+      isWindowTransforming(targetWindow),
+    ),
   );
 }
 
@@ -260,6 +274,15 @@ function attachWindowsWindowRepaint(targetWindow: BrowserWindow) {
     // renderer 与 host 仍存活但窗口只剩宿主底色；复用 resize 的有界双帧重绘，不 reload renderer 或会话。
     scheduleRepaint();
   });
+  targetWindow.on("focus", () => {
+    // Bug 原因（ZCT-202610-E0C5B48D）：窗口被其他程序完全覆盖后，Chromium 的 Windows
+    // 遮挡检测（native window occlusion）把它标记为 occluded 并停止提交帧、暂停计时器；
+    // 部分 Intel 核显驱动组合下切回前台（Alt-Tab / 点通知 / 点击窗口）时遮挡状态不重算，
+    // 画面停留在最后一帧，像一张截图。该路径只触发 focus，不触发 show/resized，托盘恢复
+    // 与手动拉伸的补丁都盖不到。用户手动拖动窗口或点标题栏能恢复，说明强制重绘一帧即可
+    // 打破残留状态；focus 时补同样的有界双帧重绘，等价于把用户的手动恢复动作自动化。
+    scheduleRepaint();
+  });
 }
 
 function isAllowedEmbeddedBrowserUrl(url: string): boolean {
@@ -278,6 +301,36 @@ function isAllowedEmbeddedBrowserNewWindowUrl(url: string): boolean {
   }
 }
 
+// 挂载 window.zcode preload 的窗口（主窗口、更新状态窗口）顶层导航只能停留在应用自身的渲染入口。
+// Mermaid SVG 的 <a xlink:href> 不经过应用链接组件，点击即在窗口内顶层导航，因此在主进程导航边界统一拦截。
+// 子 frame 不注入 preload（未开启 nodeIntegrationInSubFrames），不在此范围内。
+export function guardWindowNavigation(
+  webContents: WebContents,
+  logger: { warn: (...args: unknown[]) => void },
+): void {
+  webContents.on("will-navigate", (event, url) => {
+    if (isAppOriginMainWindowUrl(url)) return;
+    event.preventDefault();
+    logger.warn("[desktop-window] blocked window top-level navigation");
+  });
+}
+
+// 主窗口顶层导航只能停留在应用自身的渲染入口。判定条件与 desktopHostProcess 的 loadWindow 保持一致：
+// 生产包忽略继承的 ELECTRON_RENDERER_URL，避免开发地址被当作可信来源。
+function isAppOriginMainWindowUrl(url: string): boolean {
+  try {
+    const target = new URL(url);
+    if (!app.isPackaged && process.env["ELECTRON_RENDERER_URL"]) {
+      return target.origin === new URL(process.env["ELECTRON_RENDERER_URL"]).origin;
+    }
+    // 目录前缀带尾部 "/"，避免同名前缀的兄弟目录被误判为应用目录。
+    const rendererPrefix = `${pathToFileURL(join(import.meta.dirname, "../renderer")).href}/`;
+    return target.href.startsWith(rendererPrefix);
+  } catch {
+    return false;
+  }
+}
+
 function isPaypalHostname(hostname: string): boolean {
   return hostname === "paypal.com" || hostname.endsWith(".paypal.com");
 }
@@ -290,7 +343,7 @@ function isCodingPlanPaypalNavigationUrl(url: string): boolean {
     // 后端下发的 PayPal approveUrl 可能先指向 Z.AI 支付 API 中转地址，
     // 由该地址再 302 到 PayPal。中转 URL 也必须留在当前 webview，否则会被系统浏览器接管。
     return (
-      ["https://api.z.ai", resolveZaiBusinessBaseUrl()].includes(parsed.origin) &&
+      CODING_PLAN_ZAI_PAYPAL_RELAY_HOSTS.has(parsed.hostname) &&
       parsed.pathname.startsWith("/api/pay/paypal/")
     );
   } catch {
@@ -345,6 +398,7 @@ function attachEmbeddedBrowserWindowOpenHandler(options: {
   hostWebContents: WebContents;
   guestWebContents: WebContents;
   isCodingPlanGuest: boolean;
+  isRewardsGuest: boolean;
   resolveBrowserViewOwner?: (webContentsId: number) =>
     | {
         workspaceKey: string;
@@ -357,6 +411,19 @@ function attachEmbeddedBrowserWindowOpenHandler(options: {
     | undefined;
   logger: { warn: (...args: unknown[]) => void };
 }) {
+  // 下载响应会让 loadURL 以 ERR_FAILED 拒绝；用真实下载事件区分网络失败。
+  const downloadSession = options.guestWebContents.session;
+  const onDownload = (_event: Event, item: DownloadItem, contents: WebContents) => {
+    if (contents !== options.guestWebContents || options.hostWebContents.isDestroyed()) return;
+    options.hostWebContents.send(PlatformChannels.BrowserViewDownloadStarted, {
+      webContentsId: contents.id,
+      urls: item.getURLChain(),
+    });
+  };
+  downloadSession.on("will-download", onDownload);
+  options.guestWebContents.once("destroyed", () => {
+    downloadSession.removeListener("will-download", onDownload);
+  });
   let externalBrowserModifierActive = false;
 
   options.guestWebContents.on("before-input-event", (_event, input) => {
@@ -447,6 +514,22 @@ function attachEmbeddedBrowserWindowOpenHandler(options: {
   });
 
   options.guestWebContents.on("will-navigate", (event, url) => {
+    if (options.isRewardsGuest) {
+      if (
+        isTrustedRewardsUrl(url, {
+          dev: !app.isPackaged,
+          e2e: process.env.VITE_ZCODE_E2E_STORE_BRIDGE === "1",
+        })
+      )
+        return;
+      // 邀请页离开受信任路径必须外开，不能让第三方页面使用已注入凭据的容器。
+      event.preventDefault();
+      if (isAllowedEmbeddedBrowserNewWindowUrl(url))
+        void shell
+          .openExternal(url)
+          .catch(() => options.logger.warn("[rewards] external navigation failed"));
+      return;
+    }
     const guestUrl =
       typeof options.guestWebContents.getURL === "function"
         ? options.guestWebContents.getURL()
@@ -593,6 +676,21 @@ export function createBrowserWindow(options: {
     },
   });
 
+  // 文档渲染库曾直接 window.open 绕过 DOM 链接检查；主窗口不创建未经管控的原生子窗口。
+  // 合法外链复用现有 Browser 路由，guest 仍由各自的策略管理。
+  win.webContents.setWindowOpenHandler(({ url, disposition }) => {
+    if (isAllowedEmbeddedBrowserNewWindowUrl(url)) {
+      win.webContents.send(PlatformChannels.OpenBrowserUrl, { url, disposition });
+    } else {
+      options.logger.warn("[desktop-window] blocked unsupported popup protocol");
+    }
+    return { action: "deny" };
+  });
+
+  // ZP-20261105-19 / ZP-20261110-03：挂载了 window.zcode preload 的窗口，导航到远程页面后
+  // 该页面会获得全部特权 IPC。远程链接只记录日志、不自动外开：守卫只负责拦截，链接如何打开由 UI 层决定。
+  guardWindowNavigation(win.webContents, options.logger);
+
   // 缩放命令原本只改当前运行窗口，没有在重启后恢复。
   // 创建窗口时由 main 进程先应用 setting.json 中的桌面缩放档位，同时覆盖 Chromium 可能残留的 per-host zoom。
   win.webContents.setZoomFactor(initialDesktopZoomFactor);
@@ -611,8 +709,14 @@ export function createBrowserWindow(options: {
   });
   win.on("maximize", () => syncDesktopWindowChromeState(win));
   win.on("unmaximize", () => syncDesktopWindowChromeState(win));
+  // Linux：拖动 / 缩放期间外壳临时加 clip-path 兜底圆角（见 desktopWindowTransform.ts）
+  attachLinuxWindowTransformState(win, () => syncDesktopWindowChromeState(win));
   attachWindowsWindowRepaint(win);
-  const pendingWebviewCodingPlanGuestFlags: boolean[] = [];
+  // will-attach 与 did-attach 按顺序配对；队列元素记录 guest 种类，did-attach 据此分派策略。
+  const pendingWebviewGuestKinds: Array<
+    | { kind: "browser" | "codingPlan"; isRewards: boolean }
+    | { kind: "pluginSandbox"; sandboxId: string }
+  > = [];
 
   win.webContents.once("did-finish-load", () => {
     // 生产包使用 loadFile(file://...) 导航时，Chromium 可能在页面加载完成后重放
@@ -645,10 +749,40 @@ export function createBrowserWindow(options: {
     // Coding Plan 官网页例外：它需要 window.zcodeBridge 回传购买完成信号，
     // 改用专用 preload（codingPlanWebview.ts），其余 webview 保持原生 Dialog 桥。
     const targetUrl = params.src ?? "about:blank";
+    // 插件 UI 沙箱 guest：独立分支，不走内置浏览器的 preload / allowpopups / 协议白名单。
+    if (isPluginSandboxSrc(targetUrl)) {
+      const host = getPluginSandboxHost();
+      const decision = host?.configureGuest({
+        webPreferences,
+        params,
+        ownerWebContentsId: win.webContents.id,
+      });
+      if (!decision?.ok) {
+        options.logger.warn(
+          `[plugin-sandbox] blocked webview attach: ${decision ? decision.reason : "host-not-installed"}`,
+        );
+        event.preventDefault();
+        return;
+      }
+      pendingWebviewGuestKinds.push({ kind: "pluginSandbox", sandboxId: decision.sandboxId });
+      return;
+    }
     const isCodingPlanWebview = isCodingPlanEmbeddedWebviewSrc(targetUrl);
     webPreferences.preload = isCodingPlanWebview
       ? codingPlanWebviewPreloadPath
       : embeddedBrowserJavaScriptDialogPreloadPath;
+    const isRewardsWebview = isTrustedRewardsUrl(targetUrl, {
+      dev: !app.isPackaged,
+      e2e: process.env.VITE_ZCODE_E2E_STORE_BRIDGE === "1",
+    });
+    if (isRewardsWebview) {
+      webPreferences.preload = join(import.meta.dirname, "../preload/rewardsWebview.cjs");
+      if (!app.isPackaged)
+        webPreferences.additionalArguments = [
+          ...(webPreferences.additionalArguments ?? []),
+          "--zcode-rewards-dev",
+        ];
+    }
     webPreferences.contextIsolation = true;
     webPreferences.nodeIntegration = false;
     webPreferences.nodeIntegrationInSubFrames = true;
@@ -675,19 +809,43 @@ export function createBrowserWindow(options: {
       return;
     }
 
-    pendingWebviewCodingPlanGuestFlags.push(isCodingPlanWebview);
+    pendingWebviewGuestKinds.push({
+      kind: isCodingPlanWebview ? "codingPlan" : "browser",
+      isRewards: isRewardsWebview,
+    });
   });
 
   win.webContents.on("did-attach-webview", (_event, guestWebContents) => {
+    const guestKind = pendingWebviewGuestKinds.shift() ?? {
+      kind: "browser" as const,
+      isRewards: false,
+    };
+    if (guestKind.kind === "pluginSandbox") {
+      getPluginSandboxHost()?.attachGuest({
+        guest: guestWebContents,
+        hostWebContents: win.webContents,
+        sandboxId: guestKind.sandboxId,
+      });
+      return;
+    }
     attachEmbeddedBrowserWindowOpenHandler({
       guestWebContents,
       hostWebContents: win.webContents,
       resolveBrowserViewOwner: options.resolveBrowserViewOwner,
       // PayPal/relay 的 30x 重定向不保证逐跳触发 will-navigate。
       // Coding Plan guest 身份必须按初始 src 粘住，不能由当前 URL 解防护。
-      isCodingPlanGuest: pendingWebviewCodingPlanGuestFlags.shift() ?? false,
+      isCodingPlanGuest: guestKind.kind === "codingPlan",
+      isRewardsGuest: guestKind.isRewards,
       logger: options.logger,
     });
+    // 蓝牙设备选择事件挂在 guest WebContents 上（Session 只覆盖 hid/usb/serial）；
+    // 仅内置浏览器 guest 安装守卫，阻断 Electron 未监听时静默授权第一个设备的默认行为。
+    if (guestKind.kind === "browser") {
+      installEmbeddedBrowserBluetoothDeviceGuard(guestWebContents, options.logger.warn, {
+        devicePicker: getEmbeddedBrowserDevicePicker(),
+        hostWebContentsId: win.webContents.id,
+      });
+    }
   });
 
   win.webContents.on("context-menu", (_event, params) => {

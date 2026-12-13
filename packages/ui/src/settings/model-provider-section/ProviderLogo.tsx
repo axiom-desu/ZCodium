@@ -12,6 +12,7 @@ import miniMaxLogo from "@/assets/provider-icons/model-provider-minimax.png";
 import moonshotKimiLogo from "@/assets/provider-icons/model-provider-moonshot-kimi.png";
 import openAiLogo from "@/assets/provider-icons/model-provider-openai.png";
 import xAiLogo from "@/assets/provider-icons/model-provider-xai.png";
+import googleLogo from "@/assets/provider-icons/model-provider-google.png";
 import xiaomiMimoLogo from "@/assets/provider-icons/model-provider-xiaomi-mimo.png";
 import startPlanLogo from "@/assets/provider-icons/model-provider-start-plan.png";
 import zaiLogo from "@/assets/provider-icons/model-provider-zai-app.png";
@@ -19,6 +20,10 @@ import openrouterLight from "@/assets/provider-icons/model-provider-openrouter-l
 import openrouterDark from "@/assets/provider-icons/model-provider-openrouter-dark.svg";
 import opencodeLight from "@/assets/provider-icons/model-provider-opencode-light.svg";
 import opencodeDark from "@/assets/provider-icons/model-provider-opencode-dark.svg";
+import volcengineLogo from "@/assets/provider-icons/model-provider-volcengine.png";
+import stepfunLogo from "@/assets/provider-icons/model-provider-stepfun.png";
+import siliconflowLogo from "@/assets/provider-icons/model-provider-siliconflow.png";
+import tencentCloudLogo from "@/assets/provider-icons/model-provider-tencent-cloud.png";
 
 type ProviderLogoRef = NonNullable<ProviderConfigObject["logo"]>;
 
@@ -41,11 +46,16 @@ const BUILTIN_PROVIDER_LOGO_ASSETS: Readonly<Record<string, BuiltinProviderLogoA
   openai: { light: openAiLogo },
   anthropic: { light: anthropicLogo },
   xai: { light: xAiLogo },
+  google: { light: googleLogo },
   openrouter: { light: openrouterLight, dark: openrouterDark },
   opencode: { light: opencodeLight, dark: opencodeDark },
+  "tencent-cloud": { light: tencentCloudLogo },
+  volcengine: { light: volcengineLogo },
+  stepfun: { light: stepfunLogo },
+  siliconflow: { light: siliconflowLogo },
 };
 
-function resolveBuiltinProviderLogoAsset(
+export function resolveBuiltinProviderLogoAsset(
   logo: ProviderLogoRef | null | undefined,
   theme: ResolvedTheme,
 ): string | null {

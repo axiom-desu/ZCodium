@@ -19,15 +19,14 @@ import { recordSlashCommandInHistory } from "./history.js";
 import { attachCurrentSessionMetadata, normalizeTuiPromptInput } from "./metadata.js";
 import { buildCheckpointSelection, buildSessionSelection } from "./selections.js";
 import {
-  AVAILABLE_COMMANDS,
   buildManualSkillPrompt,
   formatSlashCommandHelp,
+  listAvailableCommandNames,
   parseSlashCommand,
 } from "./slash-commands.js";
+import { isWorkflowModeEnabled, WORKFLOW_DISABLED_NOTICE } from "../workflow-mode.js";
 import {
   buildLoginSelection,
-  emitLoginAuthorizeMessage,
-  formatLoginResult,
   formatProviderSetupResult,
   loginSetupResponse,
   parseApiKeyLoginArgs,
@@ -69,7 +68,7 @@ export function createCommandCenter(deps: CommandCenterDeps): TuiSubmitPrompt {
       const customCommands = await listCustomCommandsForHelp(deps);
       return {
         mode: deps.getMode?.(),
-        response: `Unknown command: /${command.rawName}. Available commands: ${formatAvailableCommandNames(AVAILABLE_COMMANDS, customCommands)}.`,
+        response: `Unknown command: /${command.rawName}. Available commands: ${formatAvailableCommandNames(listAvailableCommandNames(deps), customCommands)}.`,
       };
     }
 
@@ -78,7 +77,7 @@ export function createCommandCenter(deps: CommandCenterDeps): TuiSubmitPrompt {
         const customCommands = await listCustomCommandsForHelp(deps);
         return {
           mode: deps.getMode?.(),
-          response: formatSlashCommandHelp(command.args, customCommands),
+          response: formatSlashCommandHelp(command.args, customCommands, deps),
         };
       }
 
@@ -91,59 +90,6 @@ export function createCommandCenter(deps: CommandCenterDeps): TuiSubmitPrompt {
             selection: buildLoginSelection(deps.getLocale?.()),
           };
         }
-        if (command.args === "zai-coding-plan") {
-          if (!deps.login) {
-            return {
-              mode: deps.getMode?.(),
-              response: "Z.AI Coding Plan login is not available in this client.",
-            };
-          }
-
-          return {
-            loginRequired: false,
-            mode: deps.getMode?.(),
-            response: formatLoginResult(
-              await deps.login({
-                abortSignal: options.abortSignal,
-                onAuthorizeUrl: async (data) => {
-                  await emitLoginAuthorizeMessage(
-                    options,
-                    data.authorize_url,
-                    "Z.AI",
-                    await deps.getApp(),
-                  );
-                },
-              }),
-            ),
-          };
-        }
-        if (command.args === "bigmodel-coding-plan") {
-          if (!deps.loginBigmodel) {
-            return {
-              mode: deps.getMode?.(),
-              response: "BigModel Coding Plan login is not available in this client.",
-            };
-          }
-
-          return {
-            loginRequired: false,
-            mode: deps.getMode?.(),
-            response: formatProviderSetupResult(
-              await deps.loginBigmodel({
-                abortSignal: options.abortSignal,
-                onAuthorizeUrl: async (data) => {
-                  await emitLoginAuthorizeMessage(
-                    options,
-                    data.authorize_url,
-                    "BigModel",
-                    await deps.getApp(),
-                  );
-                },
-              }),
-            ),
-          };
-        }
-
         const apiKeyCommand = parseApiKeyLoginArgs(command.args);
         if (apiKeyCommand) {
           if (!deps.configureApiKey) {
@@ -174,29 +120,12 @@ export function createCommandCenter(deps: CommandCenterDeps): TuiSubmitPrompt {
         return {
           mode: deps.getMode?.(),
           response:
-            "Usage: /login [zai-coding-plan|bigmodel-coding-plan|zai-coding-plan-api-key <api-key>|bigmodel-coding-plan-api-key <api-key>]",
+            "Official account login is not supported. Use /login only to enter your own API key.",
         };
       }
 
       if (command.name === "logout") {
-        if (command.args.length > 0) {
-          return {
-            mode: deps.getMode?.(),
-            response: "Usage: /logout",
-          };
-        }
-        if (!deps.logout) {
-          return {
-            mode: deps.getMode?.(),
-            response: "Logout is not available in this client.",
-          };
-        }
-
-        const result = await deps.logout();
-        return {
-          mode: deps.getMode?.(),
-          response: `Logged out from Coding Plan accounts. Credentials: ${result.credentialsPath}`,
-        };
+        return { mode: deps.getMode?.(), response: "ZCodium has no official account session." };
       }
 
       if (command.name === "compact") {
@@ -211,6 +140,19 @@ export function createCommandCenter(deps: CommandCenterDeps): TuiSubmitPrompt {
         // TUI 已知 slash command 若没有显式分支，会落到文件末尾的
         // resume 兜底。/init 是普通 prompt command，必须交给 app.submitPrompt
         // 进入 bootstrap resolver，才能和 app --stdio 复用同一套展开逻辑。
+        return attachCurrentSessionMetadata(await app.submitPrompt(prompt, options), deps, app);
+      }
+
+      if (command.name === "workflow") {
+        // disabled 下 builtin resolver 不展开 `/workflow`，照常提交会把原文当普通文本发给模型；
+        // 在本地拦下，不建 app、不发模型（launch.md「The standalone CLI: `--workflow-mode`」）。
+        if (!isWorkflowModeEnabled(deps.workflowMode)) {
+          return { mode: deps.getMode?.(), response: WORKFLOW_DISABLED_NOTICE };
+        }
+        const app = await deps.getApp();
+        const prompt = command.args ? `/workflow ${command.args}` : "/workflow";
+        // 与 /init 同款：原文交给 app.submitPrompt，由 bootstrap 的 builtin resolver 展开成
+        // 「先加载 dynamic-workflows 技能，再写脚本调 CreateWorkflow」的提示词。
         return attachCurrentSessionMetadata(await app.submitPrompt(prompt, options), deps, app);
       }
 

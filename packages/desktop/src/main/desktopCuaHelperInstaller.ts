@@ -2,7 +2,6 @@ import { join } from "node:path";
 import { app } from "electron";
 import { HELPER_APP_NAME } from "@zcode/zcode-cua/broker/helperConstants";
 import {
-  canonicalizeCuaHelperInstallerOptions,
   createCuaHelperInstaller,
   type CuaHelperInstaller,
   type CuaHelperInstallerOptions,
@@ -10,9 +9,7 @@ import {
 
 type InstallerFactory = (options: CuaHelperInstallerOptions) => CuaHelperInstaller;
 
-export { normalizeCuaHelperArch, normalizeCuaHelperArchs } from "@zcode/services/node";
-
-interface DesktopCuaHelperInstallerOptions extends Pick<
+export interface DesktopCuaHelperInstallerOptions extends Pick<
   CuaHelperInstallerOptions,
   "env" | "logger"
 > {
@@ -22,7 +19,7 @@ interface DesktopCuaHelperInstallerOptions extends Pick<
   resourcesPath?: string;
 }
 
-function resolvePackagedCuaHelperAppPath(
+export function resolvePackagedCuaHelperAppPath(
   options: Pick<DesktopCuaHelperInstallerOptions, "platform" | "isPackaged" | "resourcesPath"> = {},
 ): string | undefined {
   const platform = options.platform ?? process.platform;
@@ -47,11 +44,9 @@ export function createDesktopCuaHelperInstaller(
   if (bundledAppPath) {
     delete env.ZCODE_CUA_HELPER_ALLOW_UNSIGNED_LOCAL;
   }
-  return createInstaller(
-    canonicalizeCuaHelperInstallerOptions({
-      env,
-      logger: options.logger,
-      bundledAppPath,
-    }),
-  );
+  return createInstaller({
+    env,
+    logger: options.logger,
+    bundledAppPath,
+  });
 }

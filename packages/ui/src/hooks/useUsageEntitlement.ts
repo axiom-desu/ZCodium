@@ -1,13 +1,19 @@
 /* eslint-disable max-lines -- entitlement hook 集中处理缓存、共享 in-flight、轮询和 Team Plan 上下文，后续拆分需保持刷新策略一致。 */
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import {
+  isIndividualCodingPlanModelProviderId,
+  resolveModelProviderFamilyIdByProviderId,
+} from "@zcode/shared";
 import type {
   UsageEntitlementSnapshot,
+  CodingPlanCreditsSnapshot,
   ZCodeAccountAccess,
   ZCodeProviderAccountAccess,
 } from "@zcode/shared";
 import type { IUsageStatsService } from "@zcode/services";
 import { useOptionalBaseWorkspaceServices } from "@/hooks/useWorkspaceServices.js";
 import { useStableAccountAccess } from "@/hooks/useStableAccountAccess.js";
+import { useZCodeStoreWithDefault } from "@/store/StoreProvider.js";
 import { logger } from "@/logger.js";
 import {
   readCachedUsageEntitlementSnapshot,
@@ -42,7 +48,167 @@ const INITIAL_STATE: UsageEntitlementState = {
   error: null,
 };
 
-const USAGE_ENTITLEMENT_REFRESH_TIMEOUT_MS = 20_000;
+export interface CreditsPurchaseEligibility {
+  canPurchase: boolean;
+  unavailableReason:
+    | "purchaseUnavailable"
+    | "limit"
+    | "purchaseIneligible"
+    | "purchaseNoProducts"
+    | "purchaseUnsupportedVersion"
+    | null;
+}
+
+function resolveCreditsPurchaseReason(
+  purchase: CodingPlanCreditsSnapshot["purchase"] | undefined,
+): CreditsPurchaseEligibility["unavailableReason"] {
+  if (!purchase) return "purchaseUnavailable";
+  // 优先保留明确的月限额提示，避免其他资格条件同时不满足时两处入口给出不同解释。
+  if (purchase.maxPurchaseNum <= 0) return "limit";
+  if (!purchase.purchasable) return "purchaseIneligible";
+  if (!purchase.hasProducts) return "purchaseNoProducts";
+  if (!["V1", "V2", "V3"].includes(purchase.subscriptionVersion ?? "")) {
+    return "purchaseUnsupportedVersion";
+  }
+  return null;
+}
+
+/** 加油包独立于持久化权益快照；仅当前账号的内存请求可以更新卡片。 */
+export function useCodingPlanCredits(options: {
+  preferredProviderId: string;
+  scopeKey?: string;
+  accountAccess?: ZCodeProviderAccountAccess | ZCodeAccountAccess;
+  enabled: boolean;
+}) {
+  const services = useOptionalBaseWorkspaceServices();
+  const service = services?.usageStatsService;
+  const clientConfigService = services?.clientConfigService;
+  const accountAccess = useStableAccountAccess(options.accountAccess);
+  const authScope = useZCodeStoreWithDefault(
+    (store) => (store.user ? `${store.user.id}:${store.authSessionSeq}` : "signed-out"),
+    "unscoped",
+  );
+  const family = isIndividualCodingPlanModelProviderId(options.preferredProviderId)
+    ? resolveModelProviderFamilyIdByProviderId(options.preferredProviderId)
+    : null;
+  const rolloutScope = useMemo(
+    () => ({ clientConfigService, family, authScope, accountAccess }),
+    [clientConfigService, family, authScope, accountAccess],
+  );
+  const currentRollout = useRef<typeof rolloutScope | null>(rolloutScope);
+  currentRollout.current = rolloutScope;
+  const [rollout, setRollout] = useState<{ scope: typeof rolloutScope; enabled: boolean } | null>(
+    null,
+  );
+  const refreshRollout = useCallback(async (): Promise<boolean> => {
+    const { clientConfigService, family, authScope, accountAccess } = rolloutScope;
+    if (!clientConfigService || !family || !accountAccess || authScope === "signed-out")
+      return false;
+    // 国内登录关联到 BigModel 订阅后，仍以套餐家族为准。读取失败不能沿用旧的开启值下单。
+    const snapshot = await clientConfigService
+      .getSnapshot({ forceRefresh: true })
+      .catch(() => null);
+    if (currentRollout.current !== rolloutScope) return false;
+    const enabled = snapshot?.codingPlanBoosterPack?.[family] === true;
+    setRollout({ scope: rolloutScope, enabled });
+    return enabled;
+  }, [rolloutScope]);
+  useEffect(() => {
+    currentRollout.current = rolloutScope;
+    void refreshRollout();
+    return () => {
+      if (currentRollout.current === rolloutScope) currentRollout.current = null;
+    };
+  }, [refreshRollout, rolloutScope]);
+  const rolloutEnabled = rollout?.scope === rolloutScope && rollout.enabled;
+  const enabled =
+    rolloutEnabled &&
+    options.enabled &&
+    Boolean(service && accountAccess) &&
+    authScope !== "signed-out";
+  const scope = useMemo(
+    () => ({
+      service,
+      accountAccess,
+      authScope,
+      enabled,
+      preferredProviderId: options.preferredProviderId,
+      scopeKey: options.scopeKey,
+    }),
+    [service, accountAccess, authScope, enabled, options.preferredProviderId, options.scopeKey],
+  );
+  const currentScope = useRef<object | null>(scope);
+  currentScope.current = scope;
+  const [state, setState] = useState<{
+    scope: object;
+    snapshot: CodingPlanCreditsSnapshot | null;
+    loading: boolean;
+  } | null>(null);
+  const inFlight = useRef<{ scope: object; promise: Promise<void> } | null>(null);
+  const refresh = useCallback((): Promise<void> => {
+    if (!enabled || !service || !accountAccess || currentScope.current !== scope)
+      return Promise.resolve();
+    if (inFlight.current?.scope === scope) return inFlight.current.promise;
+    setState((previous) => ({
+      scope,
+      snapshot: previous?.scope === scope ? previous.snapshot : null,
+      loading: true,
+    }));
+    const promise = service
+      .getCodingPlanCredits({
+        preferredProviderId: options.preferredProviderId,
+        accountAccess,
+      })
+      .then((snapshot) => {
+        if (currentScope.current === scope) setState({ scope, snapshot, loading: false });
+      })
+      .catch(() => {
+        if (currentScope.current === scope) {
+          // 查询失败不能沿用旧余额冒充当前状态，也不能退回 0% 已用。
+          setState({ scope, snapshot: null, loading: false });
+          logger.warn("[CodingPlanCredits] 读取加油包失败", {
+            providerId: options.preferredProviderId,
+          });
+        }
+      })
+      .finally(() => {
+        if (inFlight.current?.promise === promise) inFlight.current = null;
+      });
+    inFlight.current = { scope, promise };
+    return promise;
+  }, [enabled, service, accountAccess, scope, options.preferredProviderId]);
+  useEffect(() => {
+    currentScope.current = scope;
+    if (enabled) void refresh();
+    const onFocus = () => {
+      void refreshRollout().then((open) => {
+        if (open) void refresh();
+      });
+    };
+    window.addEventListener("focus", onFocus);
+    return () => {
+      if (currentScope.current === scope) currentScope.current = null;
+      window.removeEventListener("focus", onFocus);
+    };
+  }, [enabled, refresh, refreshRollout, scope]);
+  const visible = enabled && state?.scope === scope ? state : null;
+  const loading = enabled && (!visible || visible.loading);
+  const unavailableReason = resolveCreditsPurchaseReason(visible?.snapshot?.purchase);
+  const purchaseEligibility: CreditsPurchaseEligibility = {
+    canPurchase: enabled && unavailableReason === null,
+    unavailableReason: enabled && !loading ? unavailableReason : null,
+  };
+  return {
+    snapshot: visible?.snapshot ?? null,
+    loading,
+    refresh,
+    rolloutEnabled,
+    canOpenPurchase: refreshRollout,
+    purchaseEligibility,
+  };
+}
+
+export const USAGE_ENTITLEMENT_REFRESH_TIMEOUT_MS = 20_000;
 
 export interface UsageEntitlementRefreshOptions {
   silent?: boolean;
@@ -114,7 +280,7 @@ function createUsageEntitlementTimeoutError(timeoutMs: number): Error {
   return new Error(`usage_entitlement_request_timeout:${timeoutMs}`);
 }
 
-function withUsageEntitlementTimeout<T>(
+export function withUsageEntitlementTimeout<T>(
   request: Promise<T>,
   timeoutMs = USAGE_ENTITLEMENT_REFRESH_TIMEOUT_MS,
 ): Promise<T> {
@@ -141,6 +307,8 @@ export interface UseUsageEntitlementOptions {
   requirePreferredProvider?: boolean;
   allowEnvApiKey?: boolean;
   cacheKey?: string;
+  /** 仅内存请求身份；不会创建或更改持久缓存。 */
+  requestScopeKey?: string;
   refreshOnMount?: boolean;
   mountRefreshReason?: "initial" | "access";
 }
@@ -160,7 +328,6 @@ export function useUsageEntitlementWithService(
   const latestSnapshotRef = useRef<UsageEntitlementSnapshot | null>(null);
   // Web/SSR 场景可能只渲染侧栏或设置入口，没有挂载 ServiceProvider。
   // 这里降级为空快照，避免 Usage banner 因服务上下文缺失阻断整棵 UI。
-  const enabled = (options.enabled ?? true) && Boolean(usageStatsService);
   const includeSubscription = options.includeSubscription ?? false;
   const preferredProviderId = options.preferredProviderId;
   // Provider Settings schema 每次解析会产生等值新对象，不能因引用变化重启权益请求。
@@ -168,7 +335,16 @@ export function useUsageEntitlementWithService(
   const allowDisabledPreferredProvider = options.allowDisabledPreferredProvider === true;
   const requirePreferredProvider = options.requirePreferredProvider === true;
   const allowEnvApiKey = options.allowEnvApiKey;
-  const cacheKey = options.cacheKey?.trim() ?? "";
+  const authScope = useZCodeStoreWithDefault(
+    (store) => (store.user ? `${store.user.id}:${store.authSessionSeq}` : "signed-out"),
+    "unscoped",
+  );
+  const enabled =
+    (options.enabled ?? true) && Boolean(usageStatsService) && authScope !== "signed-out";
+  const suppliedCacheKey = options.cacheKey?.trim() ?? "";
+  const freshnessCacheKey = `${authScope === "unscoped" ? suppliedCacheKey : `${suppliedCacheKey}:auth:${authScope}`}${options.requestScopeKey ? `:scope:${options.requestScopeKey}` : ""}`;
+  // 保留空 cacheKey 的不落盘合同；账号隔离仍适用于共享请求和快照。
+  const cacheKey = suppliedCacheKey ? freshnessCacheKey : "";
   const refreshOnMount = options.refreshOnMount ?? false;
   const mountRefreshReason = options.mountRefreshReason ?? "initial";
   const requestOptions = useMemo(
@@ -193,15 +369,29 @@ export function useUsageEntitlementWithService(
   const freshnessKey = useMemo(
     () =>
       buildEntitlementFreshnessKey({
-        cacheKey,
+        cacheKey: freshnessCacheKey,
         options: requestOptions,
       }),
-    [cacheKey, requestOptions],
+    [freshnessCacheKey, requestOptions],
   );
+
+  // 原因：effect 清理之前也可能收到旧回包；请求归属必须跟随渲染时的服务、身份和 enabled。
+  const requestScope = useMemo(
+    () => ({ usageStatsService, enabled, freshnessKey }),
+    [usageStatsService, enabled, freshnessKey],
+  );
+  const currentRequestScope = useRef<object | null>(requestScope);
+  currentRequestScope.current = requestScope;
+  useEffect(() => {
+    currentRequestScope.current = requestScope;
+    return () => {
+      if (currentRequestScope.current === requestScope) currentRequestScope.current = null;
+    };
+  }, [requestScope]);
 
   const refresh = useCallback(
     async (refreshOptions: UsageEntitlementRefreshOptions = {}) => {
-      if (!enabled || !usageStatsService) {
+      if (!enabled || !usageStatsService || currentRequestScope.current !== requestScope) {
         return;
       }
       const reason = refreshOptions.reason ?? "manual";
@@ -278,9 +468,9 @@ export function useUsageEntitlementWithService(
       }
       logger.debug("[useUsageEntitlement] 开始读取权益信息", {
         reason,
-        includeSubscription,
-        preferredProviderId,
-        accountAccess,
+        includeSubscription: requestOptions.includeSubscription,
+        preferredProviderId: requestOptions.preferredProviderId,
+        accountAccess: requestOptions.accountAccess,
         cacheKey,
         freshnessKey,
       });
@@ -301,7 +491,11 @@ export function useUsageEntitlementWithService(
               ? { ...requestOptions, invalidateBalanceCache: true }
               : requestOptions,
         });
-        if (requestVersionRef.current !== requestVersion || !sharedRequest.isCurrent()) {
+        if (
+          currentRequestScope.current !== requestScope ||
+          requestVersionRef.current !== requestVersion ||
+          !sharedRequest.isCurrent()
+        ) {
           return;
         }
         publishSharedEntitlementSnapshot({
@@ -326,7 +520,11 @@ export function useUsageEntitlementWithService(
         });
         writeCachedUsageEntitlementSnapshot({ cacheKey, snapshot });
       } catch (error) {
-        if (requestVersionRef.current !== requestVersion || !sharedRequest.isCurrent()) {
+        if (
+          currentRequestScope.current !== requestScope ||
+          requestVersionRef.current !== requestVersion ||
+          !sharedRequest.isCurrent()
+        ) {
           return;
         }
         recordSharedEntitlementFailure({
@@ -335,7 +533,7 @@ export function useUsageEntitlementWithService(
         });
         const message = getErrorMessage(error);
         logger.warn("[useUsageEntitlement] 读取权益信息失败", {
-          includeSubscription,
+          includeSubscription: requestOptions.includeSubscription,
           error: message,
         });
         if (
@@ -367,7 +565,7 @@ export function useUsageEntitlementWithService(
         });
       }
     },
-    [cacheKey, enabled, freshnessKey, requestOptions, usageStatsService],
+    [cacheKey, enabled, freshnessKey, requestOptions, usageStatsService, requestScope],
   );
 
   useEffect(() => {
@@ -378,6 +576,7 @@ export function useUsageEntitlementWithService(
       usageStatsService,
       freshnessKey,
       listener: (snapshot, error) => {
+        if (currentRequestScope.current !== requestScope) return;
         latestSnapshotRef.current = snapshot;
         setState({
           snapshot,
@@ -386,7 +585,7 @@ export function useUsageEntitlementWithService(
         });
       },
     });
-  }, [enabled, freshnessKey, usageStatsService]);
+  }, [enabled, freshnessKey, usageStatsService, requestScope]);
 
   useEffect(() => {
     if (!enabled) {
@@ -450,9 +649,9 @@ export function useUsageEntitlementWithService(
   ]);
 
   return {
-    snapshot: state.snapshot,
-    loading: state.loading,
-    error: state.error,
+    snapshot: enabled && activeFreshnessKeyRef.current === freshnessKey ? state.snapshot : null,
+    loading: enabled && state.loading,
+    error: enabled && activeFreshnessKeyRef.current === freshnessKey ? state.error : null,
     refresh,
   };
 }

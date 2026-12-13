@@ -13,6 +13,7 @@ import {
   type TaskOutputResult,
   type TaskOutputTask,
 } from "@zcode/contracts";
+import { escapeXml } from "../../runtime-task/notification.js";
 import type { RuntimeTaskSnapshot } from "../../runtime-task/registry.js";
 import { formatPersistedOutputEnvelope } from "../result-persistence-format.js";
 import type {
@@ -24,7 +25,11 @@ import type {
   ToolInputValidationResult,
   ToolPersistedModelContentInput,
 } from "../types.js";
-import { formatCompactFileSize, projectTask, throwIfAborted } from "./task-output-projection.js";
+import {
+  formatCompactFileSize,
+  projectTask,
+  throwIfAborted,
+} from "./task-output-projection.js";
 
 const TASK_OUTPUT_DEFAULT_LENGTH = 32_000;
 const TASK_OUTPUT_MAX_LENGTH = 160_000;
@@ -84,7 +89,9 @@ export const taskOutputToolEntry: ToolEntry = {
   capability: "read output/logs from a background task",
   maxModelChars: TASK_OUTPUT_PERSIST_THRESHOLD_CHARS,
   metadata: {
+    shouldDefer: true,
     name: TASK_OUTPUT_TOOL_NAME,
+    searchHint: "read output/logs from a background task",
     description: TASK_OUTPUT_PROVIDER_DESCRIPTION,
     readOnly: true,
     destructive: false,
@@ -170,7 +177,7 @@ function getTaskOutputInputFailure(
   return undefined;
 }
 
-function formatTaskOutputModelContent(output: unknown): string {
+export function formatTaskOutputModelContent(output: unknown): string {
   const parsed = TaskOutputResultSchema.parse(output);
   const blocks = [`<retrieval_status>${parsed.retrieval_status}</retrieval_status>`];
   const task = parsed.task;
@@ -192,11 +199,38 @@ function formatTaskOutputModelContent(output: unknown): string {
     if (task.error) {
       blocks.push(`<error>${task.error}</error>`);
     }
+    if (task.activity) {
+      blocks.push(formatTaskActivity(task.activity));
+    }
   }
   return blocks.join("\n\n");
 }
 
-function truncateTaskOutput(
+/** 运行中后台 Agent 的进展（与无进展提醒同一份事实），让模型判断是否卡住。 */
+function formatTaskActivity(activity: NonNullable<TaskOutputTask["activity"]>): string {
+  const lines = [
+    "<activity>",
+    `<last_progress_at>${activity.last_progress_at}</last_progress_at>`,
+    `<no_progress_for_ms>${Math.floor(activity.no_progress_for_ms)}</no_progress_for_ms>`,
+  ];
+  // parked 时无进展时长照常增长，这一行说明它在等自己的后台工作、不是卡住（07-subagent.md「子代理自己的后台工作」）。
+  if (activity.parked) {
+    lines.push("<parked>true</parked>");
+  }
+  if (activity.waiting_for_permission) {
+    lines.push("<waiting_for_permission>true</waiting_for_permission>");
+  }
+  for (const tool of activity.running_tools) {
+    lines.push(
+      // 工具名和摘要来自 child 模型生成的工具入参，转义后才不会打乱父模型看到的块结构（!3563 评审 SG-04）。
+      `<running_tool name="${escapeXml(tool.tool_name)}" running_for_ms="${Math.floor(tool.running_for_ms)}">${escapeXml(tool.summary ?? "")}</running_tool>`,
+    );
+  }
+  lines.push("</activity>");
+  return lines.join("\n");
+}
+
+export function truncateTaskOutput(
   output: string,
   outputPath: string,
   configuredValue = process.env.TASK_MAX_OUTPUT_LENGTH,
@@ -209,7 +243,9 @@ function truncateTaskOutput(
   return prefix + output.slice(-tailLength);
 }
 
-function resolveTaskOutputLength(configuredValue = process.env.TASK_MAX_OUTPUT_LENGTH): number {
+export function resolveTaskOutputLength(
+  configuredValue = process.env.TASK_MAX_OUTPUT_LENGTH,
+): number {
   if (!configuredValue) return TASK_OUTPUT_DEFAULT_LENGTH;
   const parsed = Number.parseInt(configuredValue, 10);
   if (Number.isNaN(parsed) || parsed <= 0) return TASK_OUTPUT_DEFAULT_LENGTH;

@@ -3,6 +3,7 @@ import {
   type FeedbackTicketModule,
   type FeedbackTicketSeverity,
   type FeedbackTicketType,
+  type Locale,
 } from "@zcode/shared";
 import type { IFeedbackService } from "@zcode/services";
 import { persistFeedbackContactPreference } from "@/feedback/feedbackContactPreference.js";
@@ -12,7 +13,7 @@ import {
   buildDeveloperFacingDescription,
   buildFeedbackTitle,
 } from "@/feedback/feedbackSubmitDescription.js";
-import type { FeedbackAgentModelContext } from "@/feedback/feedbackSubmitModelContext.js";
+import { resolveFeedbackModelContext } from "@/feedback/feedbackSubmitModelContext.js";
 import {
   startFeedbackSubmissionJob,
   type FeedbackSubmissionCopy,
@@ -35,7 +36,7 @@ export async function startSimplifiedFeedbackSubmission({
   ticketType,
   ticketSeverity,
   ticketModule,
-  modelContext,
+  targetSessionId,
   locale,
   copy,
   formatMessage,
@@ -52,14 +53,18 @@ export async function startSimplifiedFeedbackSubmission({
   ticketType: FeedbackTicketType;
   ticketSeverity: FeedbackTicketSeverity;
   ticketModule: FeedbackTicketModule;
-  modelContext: FeedbackAgentModelContext;
-  locale: "zh-CN" | "en-US";
+  /** 反馈针对某条具体任务时（任务右键菜单等入口）传入；不传则取用户提交时所在的会话。 */
+  targetSessionId?: string;
+  locale: Locale;
   copy: FeedbackSubmissionCopy;
   formatMessage: (descriptor: { id: string }, values?: Record<string, string>) => string;
   onTicketCreated?: (ticketId: string) => void;
   onCompleted: (ticketId: string) => void;
   onError: (message: string) => void;
 }): Promise<FeedbackSubmissionJob> {
+  // 模型上下文必须在任何 await 之前读取：它代表用户点击提交这一刻所在会话正在用的模型，
+  // 等设备快照返回后再读，用户可能已经切到别的会话或改选了模型。
+  const modelContext = resolveFeedbackModelContext(targetSessionId);
   const device = await feedbackService.getDeviceSnapshot();
   const framework = DEFAULT_FEEDBACK_TICKET_FRAMEWORK;
   const normalizedDescription = description.trim();
@@ -75,6 +80,7 @@ export async function startSimplifiedFeedbackSubmission({
     type: ticketType,
     severity: ticketSeverity,
     module: ticketModule,
+    ...(targetSessionId ? { sessionId: targetSessionId } : {}),
   };
   return startFeedbackSubmissionJob({
     feedbackService,
@@ -86,7 +92,6 @@ export async function startSimplifiedFeedbackSubmission({
         ticketType,
         ticketModule,
         ticketSeverity,
-        formatMessage,
       }),
       type: ticketType,
       severity: ticketSeverity,

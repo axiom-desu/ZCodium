@@ -8,8 +8,8 @@ import type { TraceContext } from "../tracing/tracer.js";
  * interaction/browserExecute 反向请求，由 app（host→main WebContentsView/CDP）执行。
  *
  * 类型说明：BrowserCommand/BrowserCommandResult 与 @zcode/shared 的 browser-use 契约同构。
- * 此处定义结构镜像（不 import @zcode/shared，避免 agent contracts 的 zod v3 与 shared zod v4
- * 跨包耦合）；协议边界用 shared 的 zod schema 做运行时校验，两侧一致性由 round-trip 测保证。
+ * 此处定义结构镜像（历史原因：contracts 曾使用 zod 3，不能复用 shared 的 zod 4 契约；两边现在是同一个
+ * zod 4，改为直接复用留作后续）；协议边界用 shared 的 zod schema 做运行时校验，两侧一致性由 round-trip 测保证。
  */
 
 /** Playwright 是 Tab API 层，不是 backend family。 */
@@ -35,6 +35,15 @@ export interface BrowserBackendDescriptor {
   apiSupportOverrides?: Record<string, boolean>;
   metadata?: Record<string, string>;
 }
+
+/** 扩展 backend 在 descriptor metadata 里上报的浏览器名键（如 "Google Chrome"、"Microsoft Edge"）。 */
+export const BROWSER_NAME_METADATA_KEY = "browserName";
+
+/**
+ * Desktop 按用户「默认浏览器」设置写入每个 descriptor 的 metadata 键，值对应扩展的
+ * `metadata[BROWSER_NAME_METADATA_KEY]`；与 @zcode/shared 同名常量一致。
+ */
+export const BROWSER_DEFAULT_BROWSER_NAME_METADATA_KEY = "defaultBrowserName";
 
 /** ZCode Protocol 使用包装结果；BrowserControlPort.list 会解包并直接返回 browsers。 */
 export interface BrowserBackendListResult {
@@ -121,6 +130,8 @@ export type BrowserCommandMethod =
   | "markDeliverable"
   | "markHandoff"
   | "nameSession"
+  | "openScope"
+  | "releaseScope"
   | "turnEnded"
   | "closeSession"
   | "cancelRequest"
@@ -368,8 +379,11 @@ export type BrowserCommand =
   | { method: "markHandoff"; tabId: string }
   | { method: "nameSession"; name: string }
   | { method: "finalize"; tabId?: string; deliverable?: boolean }
+  | { method: "openScope" }
+  | { method: "releaseScope"; closeTabs?: boolean }
   | { method: "turnEnded"; turnId?: string }
-  | { method: "closeSession" }
+  // closeTabs：连 tab 一起关（含已释放回该 session 的）。只给永不回来认领的 session（dwf 子代理）。
+  | { method: "closeSession"; closeTabs?: boolean }
   | { method: "cancelRequest"; requestId: string }
   // close：关闭指定受控 tab；manager 层处理。
   | { method: "close"; tabId?: string }
@@ -496,6 +510,7 @@ export interface BrowserRecordingJob {
 }
 
 export interface BrowserCommandResult {
+  scope?: { id: string; state: "open" | "released" | "absent" | "rejected" };
   ok: boolean;
   state?: BrowserPageState;
   snapshot?: BrowserSnapshot;
@@ -534,6 +549,9 @@ export interface BrowserControlListInput {
   signal?: AbortSignal;
 }
 
+/** 子会话 Browser 请求的 tab 归属：子会话自己（dwf 子代理）或父会话（core Agent 子代理）。 */
+export type BrowserChildSessionTabOwner = "child" | "parent";
+
 export interface BrowserControlPort {
   /** 只返回完成握手且当前 context 可达的 backend，不允许伪造 stub。 */
   list(input: BrowserControlListInput): Promise<BrowserBackendDescriptor[]>;
@@ -542,4 +560,23 @@ export interface BrowserControlPort {
   turnEnded?(input: BrowserControlListInput): Promise<void>;
   /** session 关闭时释放 browser guest、pending request 与 lease。 */
   closeSession?(input: BrowserControlListInput): Promise<void>;
+  /**
+   * 为一个客户端不认识的子会话派生端口：workspace / clientMode 按 parentSessionId 的会话解析。
+   *
+   * - `tabOwner: "child"`（默认，dwf 子代理）：tab 归属是子会话自己的 sessionId；派生端口的
+   *   closeSession 连 tab 一起关，并结束这份登记。
+   * - `tabOwner: "parent"`（core Agent 子代理）：下发的 sessionId 换成父会话，子代理与当前对话共用同一组
+   *   tab（桌面据此展开面板、tabs.list 列出对话全部 tab）；派生端口的 turnEnded / closeSession 不向
+   *   桌面发生命周期，tab 交给父会话自己的生命周期管理，closeSession 只结束登记。
+   *
+   * 登记结束后该子会话的请求与从未登记的一样被拒。
+   *
+   * 缺席表示实现不按客户端会话校验 sessionId（如 CLI headless CDP），子会话直接用本端口。
+   * 见 apps/zcode-cli/packages/dynamic-workflow/docs/execution-engine.md「Subagent sessions」。
+   */
+  forChildSession?(input: {
+    childSessionId: string;
+    parentSessionId: string;
+    tabOwner?: BrowserChildSessionTabOwner;
+  }): BrowserControlPort;
 }

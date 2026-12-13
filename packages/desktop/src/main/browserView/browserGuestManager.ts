@@ -4,6 +4,7 @@ import { rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { webContents, type WebFrameMain } from "electron";
 import {
+  BROWSER_VIEW_DRAFT_SESSION_ID,
   BROWSER_VIEWPORT_LIMITS,
   DEFAULT_AGENT_BROWSER_VIEWPORT,
   type BrowserClientMode,
@@ -19,12 +20,15 @@ import {
   type BrowserTabSummary,
   type BrowserUserTabInfo,
   type BrowserViewCloseTabRequest,
+  type BrowserViewPromoteDraftTabsRequest,
   type BrowserViewResidencyReportPayload,
   type BrowserViewResidencyTransitionPayload,
   type BrowserViewRestoredTabShell,
   type BrowserViewportSize,
 } from "@zcode/shared";
 import { executeBrowserCommandOnView, type ControlledView } from "./browserCommandExecutor.js";
+import { sanitizeBrowserMetaUrl } from "./browserCommandState.js";
+import type { ControlledViewKeyInputEvent } from "./browserCommandTypes.js";
 import { executeIabPlaywrightLocator } from "./browserPlaywrightLocatorExecutor.js";
 import { recordBrowserVideo, type BrowserWebmRecorderFactory } from "./browserVideoRecorder.js";
 import { normalizePlaywrightTimeout } from "./browserPlaywrightTimeout.js";
@@ -63,6 +67,7 @@ interface GuestWebContents {
   stop(): void;
   capturePage(): Promise<{ toPNG(): Buffer }>;
   executeJavaScript(script: string, userGesture?: boolean): Promise<unknown>;
+  sendInputEvent(event: ControlledViewKeyInputEvent): void;
   navigationHistory: {
     canGoBack(): boolean;
     canGoForward(): boolean;
@@ -77,6 +82,7 @@ interface GuestWebContents {
   };
   close(options?: { waitForBeforeUnload?: boolean }): void;
   isCurrentlyAudible?(): boolean;
+  setAudioMuted?(muted: boolean): void;
   isBeingCaptured?(): boolean;
   on?(event: string, listener: (...args: unknown[]) => void): void;
   removeListener?(event: string, listener: (...args: unknown[]) => void): void;
@@ -110,6 +116,7 @@ interface GuestDownloadItem {
 }
 
 export interface BrowserGuestExecutionContext {
+  controlScopeId?: string;
   requestId: string;
   browserId: string;
   browserGeneration: number;
@@ -167,10 +174,6 @@ interface ManagedTab {
   active: boolean;
   /** Agent/UI 设置的单 tab CSS viewport；undefined 表示跟随宿主自然尺寸。 */
   viewportOverride?: BrowserViewportSize;
-  /** Desktop page zoom 放大时专用于校正 guest native raster；不改变 CSS viewport。 */
-  desktopZoomFactor?: number;
-  /** 已成功下发给 Chromium 的倍率；输入不得使用尚在 viewport 队列中的目标倍率。 */
-  appliedViewportScale?: number;
   /** pane 隐藏为 0×0 时仅供后台执行使用；重新前台可见后必须清除。 */
   backgroundViewportFallback?: BrowserViewportSize;
   /** 串行化 transient clear 与显式 set/reset，保证最后一次用户/Agent 设置胜出。 */
@@ -190,6 +193,8 @@ interface ManagedTab {
   crashGuardCleanup?: () => void;
   loading: boolean;
   mediaActive: boolean;
+  /** 最近一次 renderer 上报的「属于当前对话」；未上报前不静音。 */
+  currentTask?: boolean;
   cachedUrl: string;
   cachedTitle: string;
   cachedFaviconUrl: string | null;
@@ -230,6 +235,7 @@ interface BrowserRecordingEntry {
   artifact?: BrowserRecordingJob["artifact"];
   error?: string;
   cleanupTimer?: ReturnType<typeof setTimeout>;
+  completion?: Promise<void>;
 }
 
 interface DownloadRecord {
@@ -271,7 +277,7 @@ type BrowserTabRecoveryStorePort = Pick<
 > &
   Partial<Pick<BrowserTabRecoveryStore, "whenIdle">>;
 
-interface BrowserGuestManagerResidencyOptions {
+export interface BrowserGuestManagerResidencyOptions {
   tabLimit?: number;
   suspendAckTimeoutMs?: number;
   now?: () => number;
@@ -287,17 +293,9 @@ interface BrowserGuestManagerResidencyOptions {
     now?: () => number;
   };
 }
-function normalizeDesktopZoomMetricsScale(desktopZoomFactor: number | undefined): number {
-  return Number.isFinite(desktopZoomFactor) && (desktopZoomFactor ?? 1) > 1
-    ? (desktopZoomFactor ?? 1)
-    : 1;
-}
-
-function buildViewportMetricsOverride(
-  viewport: BrowserViewportSize,
-  desktopZoomFactor?: number,
-): Record<string, unknown> {
-  const metricsScale = normalizeDesktopZoomMetricsScale(desktopZoomFactor);
+// Desktop zoom 的布局补偿只在 renderer 完成；metrics 是 per-session 状态，命令空闲 detach
+// 后会被清掉，若在这里带 scale，空闲时页面会退回另一套布局，操作期间变大、空闲变回。
+function buildViewportMetricsOverride(viewport: BrowserViewportSize): Record<string, unknown> {
   return {
     width: viewport.width,
     height: viewport.height,
@@ -307,14 +305,10 @@ function buildViewportMetricsOverride(
     deviceScaleFactor: 1,
     mobile: false,
     dontSetVisibleSize: true,
-    // Desktop page zoom > 1 时，Electron 的 guest target 截图本身已只有
-    // frame 的 1 / zoom 内容，外层 CSS transform 无法补齐 native raster。CDP scale
-    // 只在放大档位校正可见面；缩小保持默认 1，避免再次缩小内容。
-    ...(metricsScale > 1 ? { scale: metricsScale } : {}),
   };
 }
 
-function scopeKey(context: InternalExecutionContext): string {
+function sessionScopeKey(context: InternalExecutionContext): string {
   if (context.legacy) return "legacy";
   return [
     context.browserId,
@@ -325,6 +319,26 @@ function scopeKey(context: InternalExecutionContext): string {
     context.sessionId,
     context.clientMode,
   ].join("\u0000");
+}
+
+// 会话只读视图与实例控制权是两个边界；不能放宽 sameScope 来让 Host 读取 ambient。
+function scopeKey(context: InternalExecutionContext): string {
+  return context.legacy
+    ? "legacy"
+    : `${sessionScopeKey(context)}\u0000${context.controlScopeId ?? ""}`;
+}
+
+/** tab 归属的 session 身份：不含 browserId / generation，释放回 user-tab 集合的 tab 仍然匹配。 */
+function ownedBySession(
+  owner: InternalExecutionContext,
+  context: InternalExecutionContext,
+): boolean {
+  return (
+    owner.windowId === context.windowId &&
+    owner.workspaceKey === context.workspaceKey &&
+    (owner.remoteSessionId ?? "") === (context.remoteSessionId ?? "") &&
+    owner.sessionId === context.sessionId
+  );
 }
 
 function sameScope(left: InternalExecutionContext, right: InternalExecutionContext): boolean {
@@ -429,6 +443,87 @@ function safeNumber(read: () => number | undefined): number | undefined {
 }
 
 export class BrowserGuestManager {
+  // 资源身份属于窗口内的 Main owner，不能随 Host 的转发桥重建。
+  private readonly backendIdentities = new Map<number, { id: string; generation: number }>();
+  private readonly controlScopes = new Map<
+    string,
+    {
+      context: InternalExecutionContext;
+      closed: boolean;
+      released: boolean;
+      pending: Set<Promise<void>>;
+      closing?: Promise<BrowserCommandResult>;
+    }
+  >();
+
+  getBackendIdentity(windowId: number): { id: string; generation: number } {
+    let identity = this.backendIdentities.get(windowId);
+    if (!identity) {
+      identity = { id: `iab:${randomUUID()}`, generation: 1 };
+      this.backendIdentities.set(windowId, identity);
+    }
+    return { ...identity };
+  }
+
+  private async releaseControlScope(
+    context: InternalExecutionContext,
+    closeTabs: boolean,
+  ): Promise<BrowserCommandResult> {
+    const id = context.controlScopeId!;
+    let scope = this.controlScopes.get(id);
+    const result = (state: "released" | "absent"): BrowserCommandResult => ({
+      ok: true,
+      elapsedMs: 0,
+      scope: { id, state },
+    });
+    if (!scope) {
+      // 即使 open 的请求还在路上，也先留下关闭屏障，禁止迟到 open 复活资源。
+      this.controlScopes.set(id, { context, closed: true, released: true, pending: new Set() });
+      return result("absent");
+    }
+    if (!sameScope(scope.context, context))
+      return {
+        ok: false,
+        elapsedMs: 0,
+        error: {
+          code: "execution_error",
+          message: "Browser scope identity mismatch",
+          sideEffect: "none",
+        },
+      };
+    if (scope.released) return result("released");
+    scope.closed = true;
+    const current = scope;
+    current.closing ??= (async () => {
+      this.abortRecordings((entry) => sameScope(entry.context, context), "scope released");
+      for (const request of this.runningRequests.values()) {
+        if (sameScope(request.context, context))
+          request.controller.abort(new DOMException("scope released", "AbortError"));
+      }
+      await Promise.all(current.pending);
+      // recordingStart 返回的是后台 job；命令完成不能代表录制 surface 已释放。
+      await Promise.all(
+        [...this.recordings.values()]
+          .filter((entry) => sameScope(entry.context, context))
+          .map((entry) => entry.completion),
+      );
+      // 等已准入命令真正落地后再释放 tab，避免它们在关闭后创建或重新绑定资源。
+      await Promise.all(
+        [...this.tabs.values()]
+          .filter((tab) => tab.owner.controlScopeId === id && ownedBySession(tab.owner, context))
+          .map((tab) => this.releaseGuestCdpAfterIdle(tab, "scope released", true)),
+      );
+      this.closeSession(context);
+      if (closeTabs) await this.closeSessionTabs(context);
+      current.released = true;
+      return result("released");
+    })().catch((error) => {
+      current.closing = undefined;
+      throw error;
+    });
+    return current.closing;
+  }
+
   private readonly tabs = new Map<string, ManagedTab>();
 
   /** 资源管理器：当前仍活着的浏览器 guest webContents id，用于把其 renderer 归到内置插件 browser-use */
@@ -558,6 +653,14 @@ export class BrowserGuestManager {
 
     if (this.closedTabIds.has(tabId)) {
       this.log?.(`[browser-use] attachGuest rejected tabId=${tabId} reason=closed`);
+      // Bug 根因：别的 workspace 里残留的同 tabId 壳重新挂载时，<webview> 会新建 guest 并按恢复 URL 加载。
+      // 旧实现只拒绝不清理，这个 guest 不受 main 管理（不静音、不关闭），页面会一直在后台播放。
+      // 与 rejectGuestAttach 相同，被拒绝的 incoming guest 必须关闭。
+      try {
+        guest.close({ waitForBeforeUnload: false });
+      } catch (error) {
+        this.warn(`browser guest close failed tabId=${tabId}`, error);
+      }
       return { ok: false, reason: "closed", recoveryRequested: false };
     }
     // 兼容旧 renderer：未经历 create request 的 key 只进入 legacy scope。
@@ -572,7 +675,7 @@ export class BrowserGuestManager {
             // human tab 原来只按 workspace 登记为全局 unclaimed，任意新对话都能
             // 从 user.openTabs() 枚举并接管。ownerTaskId 现在随 attach 冻结；旧 renderer
             // 未传 sessionId 时保留不可认领哨兵，宁可隐藏也不能跨对话泄漏。
-            sessionId: options.sessionId?.trim() || "unscoped",
+            sessionId: options.sessionId?.trim() || BROWSER_VIEW_DRAFT_SESSION_ID,
             ...(options.remoteSessionId ? { remoteSessionId: options.remoteSessionId } : {}),
             clientMode: "desktop-continuous" as const,
           }
@@ -699,6 +802,7 @@ export class BrowserGuestManager {
       cdpAttached = safeBool(() => guest.debugger.isAttached(), false);
     }
     tab.guest = guest;
+    this.applyGuestAudioMuted(tab);
     tab.cdpAttached = cdpAttached;
     tab.guestLifecycle = "attached";
     tab.guestTeardownFlight = undefined;
@@ -783,7 +887,6 @@ export class BrowserGuestManager {
     tabId: string,
     viewport: BrowserViewportSize | null,
     windowId: number,
-    desktopZoomFactor = 1,
   ): Promise<void> {
     const tab = this.tabs.get(tabId);
     if (!tab || tab.lifecycle === "closed" || tab.owner.windowId !== windowId) {
@@ -791,7 +894,6 @@ export class BrowserGuestManager {
     }
     if (viewport) {
       assertViewportOverride(viewport);
-      tab.desktopZoomFactor = normalizeDesktopZoomMetricsScale(desktopZoomFactor);
       await this.setTabViewport(tab, viewport);
       return;
     }
@@ -823,6 +925,8 @@ export class BrowserGuestManager {
     if (payload.title !== undefined) tab.cachedTitle = payload.title ?? "";
     if (payload.faviconUrl !== undefined) tab.cachedFaviconUrl = payload.faviconUrl;
     tab.loading = payload.loading;
+    tab.currentTask = payload.currentTask;
+    this.applyGuestAudioMuted(tab);
     this.residencyCoordinator.report(tab.tabId, {
       selected: payload.selected,
       visible: payload.visible,
@@ -847,6 +951,61 @@ export class BrowserGuestManager {
     }
     await this.persistShell(tab);
     await this.residencyCoordinator.whenIdle();
+  }
+
+  /** 只有当前对话的 tab 出声；后台保活的 guest 静音。新 guest（含 rebind）沿用最近上报值。 */
+  private applyGuestAudioMuted(tab: ManagedTab): void {
+    if (tab.currentTask === undefined) return;
+    const muted = !tab.currentTask;
+    try {
+      tab.guest?.setAudioMuted?.(muted);
+    } catch {
+      // guest 已销毁时下一次 attach 会重新应用。
+    }
+  }
+
+  /**
+   * 草稿首发升级：草稿 human tab 的 owner 在 attach 时冻结为 unscoped，renderer 迁移归属后
+   * 若不同步升级，后续 attach/residency/close 都会 session-mismatch，tab 关不掉、AI 也认领不到。
+   * 只接受同窗口、同工作区、同远端连接、仍属草稿的用户 tab；改写同步完成，保证同一 frame
+   * 随后的 IPC 看到新 owner。
+   */
+  promoteDraftTabs(payload: BrowserViewPromoteDraftTabsRequest & { windowId: number }): string[] {
+    const promoted: string[] = [];
+    for (const tabId of payload.tabIds) {
+      const tab = this.tabs.get(tabId);
+      if (
+        !tab ||
+        tab.lifecycle === "closed" ||
+        !this.isUserOwnedTab(tab) ||
+        tab.owner.sessionId !== BROWSER_VIEW_DRAFT_SESSION_ID ||
+        tab.owner.windowId !== payload.windowId ||
+        tab.owner.workspaceKey !== payload.workspaceKey ||
+        (tab.owner.remoteSessionId ?? "") !== (payload.remoteSessionId ?? "")
+      ) {
+        continue;
+      }
+      const previousKey = scopeKey(tab.owner);
+      const owner = { ...tab.owner, sessionId: payload.sessionId };
+      tab.owner = owner;
+      tab.userOwner = { ...owner };
+      const nextKey = scopeKey(owner);
+      if (this.activeTabByScope.get(previousKey) === tabId) {
+        this.activeTabByScope.delete(previousKey);
+        this.activeTabByScope.set(nextKey, tabId);
+      }
+      if (this.defaultTabByScope.get(previousKey) === tabId) {
+        this.defaultTabByScope.delete(previousKey);
+        this.defaultTabByScope.set(nextKey, tabId);
+      }
+      this.residencyCoordinator.rekeySession(tabId, payload.sessionId);
+      void this.persistShell(tab);
+      promoted.push(tabId);
+      this.log?.(
+        `[browser-use] promote draft tab tabId=${tabId} windowId=${payload.windowId} sessionId=${payload.sessionId}`,
+      );
+    }
+    return promoted;
   }
 
   acknowledgeSuspend(payload: { tabId: string; generation: number; windowId: number }): void {
@@ -963,11 +1122,59 @@ export class BrowserGuestManager {
     command: BrowserCommand,
     signal?: AbortSignal,
   ): Promise<BrowserCommandResult> {
-    const context =
+    const context: InternalExecutionContext =
       typeof contextOrKey === "string" ? normalizeLegacyContext(contextOrKey) : contextOrKey;
     this.log?.(
       `[browser-use] execute requestId=${context.requestId} browserId=${context.browserId} generation=${context.browserGeneration} windowId=${context.windowId} sessionId=${context.sessionId} method=${command.method}`,
     );
+
+    if (
+      command.method === "openScope" ||
+      command.method === "releaseScope" ||
+      context.controlScopeId
+    ) {
+      const id = context.controlScopeId;
+      const reject = (message: string): BrowserCommandResult => ({
+        ok: false,
+        elapsedMs: 0,
+        ...(command.method === "openScope" && id
+          ? { scope: { id, state: "rejected" as const } }
+          : {}),
+        error: { code: "backend_unavailable", message, sideEffect: "none" },
+      });
+      if (!id) return reject("Browser control scope is required");
+      if (command.method === "releaseScope")
+        return this.releaseControlScope(context, command.closeTabs === true);
+      const scope = this.controlScopes.get(id);
+      if (scope && (!sameScope(scope.context, context) || scope.closed))
+        return reject("Browser control scope is closed or belongs to another owner");
+      if (command.method === "openScope") {
+        const owner = this.getBackendIdentity(context.windowId);
+        if (context.browserId !== owner.id || context.browserGeneration !== owner.generation)
+          return reject("Browser resource owner is no longer available");
+        this.controlScopes.set(
+          id,
+          scope ?? { context, closed: false, released: false, pending: new Set() },
+        );
+        return { ok: true, elapsedMs: 0, scope: { id, state: "open" } };
+      }
+      if (!scope) return reject("Browser control scope was not opened");
+    }
+
+    if (!context.controlScopeId && !context.legacy && context.browserId !== "legacy-iab") {
+      // 身份校验从 Host 移到资源 owner，兼容请求也不能因桥重连而绕过代次校验。
+      const owner = this.getBackendIdentity(context.windowId);
+      if (context.browserId !== owner.id || context.browserGeneration !== owner.generation)
+        return {
+          ok: false,
+          elapsedMs: 0,
+          error: {
+            code: "backend_unavailable",
+            message: "Browser resource owner is no longer available",
+            sideEffect: "none",
+          },
+        };
+    }
 
     if (this.runningRequests.has(context.requestId)) {
       // requestId 是取消与 lifecycle cleanup 的 correlation key。同 key 覆盖会让
@@ -996,6 +1203,7 @@ export class BrowserGuestManager {
     }
     if (command.method === "closeSession") {
       this.closeSession(context);
+      if (command.closeTabs === true) await this.closeSessionTabs(context);
       return this.withMeta({ ok: true, elapsedMs: 0 }, context);
     }
 
@@ -1003,10 +1211,17 @@ export class BrowserGuestManager {
     const unlink = linkAbortSignal(signal, controller);
     const running: RunningRequest = { context, controller, dispatched: false };
     this.runningRequests.set(context.requestId, running);
+    const scope = context.controlScopeId
+      ? this.controlScopes.get(context.controlScopeId)
+      : undefined;
+    const settled = Promise.withResolvers<void>();
+    scope?.pending.add(settled.promise);
     try {
       return await this.executeInScope(context, command, running);
     } finally {
       unlink();
+      scope?.pending.delete(settled.promise);
+      settled.resolve();
       // 清理必须绑定 entry identity；即使未来其它入口误写同 key，旧请求也不能删除新状态。
       if (this.runningRequests.get(context.requestId) === running) {
         this.runningRequests.delete(context.requestId);
@@ -1026,7 +1241,10 @@ export class BrowserGuestManager {
     }
 
     if (command.method === "list") {
-      const tabs = await Promise.all(this.ownedTabs(context).map((tab) => this.summary(tab)));
+      // Host 的 ambient 查询没有实例 ID，只读汇总同一会话路由；业务操作仍使用严格实例匹配。
+      const tabs = await Promise.all(
+        this.ownedTabs(context, !context.controlScopeId).map((tab) => this.summary(tab)),
+      );
       return this.withMeta({ ok: true, tabs, elapsedMs: Date.now() - startedAt }, context);
     }
 
@@ -1284,7 +1502,7 @@ export class BrowserGuestManager {
       const entry = this.createRecordingEntry(context, tab);
       this.recordings.set(entry.id, entry);
       this.refreshRuntimeProtection(tab.tabId);
-      void this.runRecording(entry, tab, command.options).catch((error: unknown) => {
+      entry.completion = this.runRecording(entry, tab, command.options).catch((error: unknown) => {
         if (entry.status !== "running") return;
         if (
           entry.controller.signal.aborted &&
@@ -1712,33 +1930,27 @@ export class BrowserGuestManager {
         }
         const invalidationError = readScreenshotSurfaceInvalidation(lease.invalidated);
         if (invalidationError) throw invalidationError;
-        // 普通 fallback 也使用临时 responsive surface，必须补偿宿主放大后的 native raster。
-        // 普通模式不会回写 viewport；热态 zoom 改变时在同一 mutation 内同步，不能只等 idle 重连。
-        if (tab.backgroundViewportFallback) {
-          const desktopZoom = guest.hostWebContents?.getZoomFactor();
-          if (
-            !guest.debugger.isAttached() ||
-            tab.guestCdpRestoreFlight ||
-            (tab.appliedViewportScale ?? 1) !== normalizeDesktopZoomMetricsScale(desktopZoom)
-          ) {
-            await this.sendGuestCdpCommand(
-              tab,
-              guest,
-              "Emulation.setDeviceMetricsOverride",
-              buildViewportMetricsOverride(tab.backgroundViewportFallback, desktopZoom),
-            );
-          }
+        // 普通 fallback 也使用临时 responsive surface；idle detach 后先在同一 mutation 内重装 metrics。
+        if (
+          tab.backgroundViewportFallback &&
+          (!guest.debugger.isAttached() || tab.guestCdpRestoreFlight)
+        ) {
+          await this.sendGuestCdpCommand(
+            tab,
+            guest,
+            "Emulation.setDeviceMetricsOverride",
+            buildViewportMetricsOverride(tab.backgroundViewportFallback),
+          );
         }
         const normalizedScreenshot = Boolean(
           tab.viewportOverride || tab.backgroundViewportFallback,
         );
         // Windows 125% 显示缩放 + Desktop 110% 时，renderer 即使上报
         // surfaceScale=1，CDP 仍会把较小的 native raster 周期平铺成目标尺寸。
-        // 放大补偿后的 viewport 截图也必须读取实际 surface，再统一归一为 CSS px。
+        // Desktop 放大时的 viewport 截图也读取实际 surface，再统一归一为 CSS px。
         const captureViewportScreenshot =
           normalizedScreenshot &&
-          (lease.surfaceScale < 0.999 ||
-            (tab.appliedViewportScale ?? tab.desktopZoomFactor ?? 1) > 1)
+          (lease.surfaceScale < 0.999 || (guest.hostWebContents?.getZoomFactor() ?? 1) > 1)
             ? async (): Promise<string | undefined> => {
                 if (!this.resizeScreenshotToCssPixels) {
                   throw new Error("browser screenshot CSS pixel normalizer is unavailable");
@@ -1950,7 +2162,7 @@ export class BrowserGuestManager {
    */
   private isInFlightScreenshotAlive(tracked: InFlightScreenshot): boolean {
     const running = this.runningRequests.get(tracked.requestId);
-    return Boolean(running) && !running.controller.signal.aborted;
+    return running !== undefined && !running.controller.signal.aborted;
   }
 
   private createRecordingEntry(
@@ -2218,6 +2430,9 @@ export class BrowserGuestManager {
         if (result.kind === "timeout")
           throw new Error(`recording action timed out: ${result.reason}`);
         return;
+      }
+      if (action.type !== "click") {
+        throw new Error(`recording ${action.type} requires a selector`);
       }
       if (typeof action.x !== "number" || typeof action.y !== "number") {
         throw new Error("recording click requires selector or (x,y)");
@@ -2625,7 +2840,12 @@ export class BrowserGuestManager {
       // 如果 destroyed/mismatch 已经发起过重绑，沿用该请求，避免同一 tab 重复创建 webview。
       if (!tab.rebindRequested) this.onOpenTabRequested?.(tab.tabId, tab.owner);
       // 某些测试/旧 renderer 会在 Ready 回调内同步 attach；不能在 attach 已成功后再注册 waiter。
-      if (tab.guest && !safeBool(() => tab.guest.isDestroyed(), true)) return tab.guest;
+      // Bug 原因：guest 是可变字段，进入回调后 TypeScript 会撤销属性收窄；固定本轮引用，
+      // 同时保证销毁检查与返回的是同一个 guest。
+      const attachedGuest = tab.guest;
+      if (attachedGuest && !safeBool(() => attachedGuest.isDestroyed(), true)) {
+        return attachedGuest;
+      }
       const guest = await this.waitForGuest(tab.tabId);
       if (guest && !safeBool(() => guest.isDestroyed(), true)) return guest;
       if (attempt === 0 && !tab.hasAttachedGuest && !tab.attachFailure) return null;
@@ -2635,9 +2855,13 @@ export class BrowserGuestManager {
     return null;
   }
 
-  private ownedTabs(context: InternalExecutionContext): ManagedTab[] {
+  private ownedTabs(context: InternalExecutionContext, sessionView = false): ManagedTab[] {
     return [...this.tabs.values()].filter(
-      (tab) => tab.lifecycle !== "closed" && sameScope(tab.owner, context),
+      (tab) =>
+        tab.lifecycle !== "closed" &&
+        (sessionView
+          ? sessionScopeKey(tab.owner) === sessionScopeKey(context)
+          : sameScope(tab.owner, context)),
     );
   }
 
@@ -2646,10 +2870,7 @@ export class BrowserGuestManager {
       tab.origin === "user" &&
       tab.claimable &&
       tab.lifecycle !== "closed" &&
-      tab.owner.windowId === context.windowId &&
-      tab.owner.workspaceKey === context.workspaceKey &&
-      (tab.owner.remoteSessionId ?? "") === (context.remoteSessionId ?? "") &&
-      tab.owner.sessionId === context.sessionId
+      ownedBySession(tab.owner, context)
     );
   }
 
@@ -2723,7 +2944,8 @@ export class BrowserGuestManager {
     if (this.defaultTabByScope.get(claimedScope) === tab.tabId) {
       this.defaultTabByScope.delete(claimedScope);
     }
-    tab.owner = { ...tab.userOwner };
+    // 同一用户 tab 可被后续 runtime 再认领；释放归属必须跟随当前使用者，不能回到首次 claim 的 scope。
+    tab.owner = { ...tab.userOwner, controlScopeId: tab.owner.controlScopeId };
     tab.origin = "user";
     tab.claimable = true;
     tab.lifecycle = "active";
@@ -2782,7 +3004,9 @@ export class BrowserGuestManager {
       title: tab.cachedTitle,
       viewport: await this.readTabViewport(tab),
       ...(this.effectiveActiveTabId(tab.owner) === tab.tabId ? { active: true } : {}),
-      ...(tab.lifecycle !== "active" ? { lifecycle: tab.lifecycle } : {}),
+      ...(tab.lifecycle === "deliverable" || tab.lifecycle === "handoff"
+        ? { lifecycle: tab.lifecycle }
+        : {}),
     };
   }
 
@@ -2840,7 +3064,8 @@ export class BrowserGuestManager {
     tab?: ManagedTab,
     lifecycleOverride?: BrowserResponseMeta["lifecycle"],
   ): BrowserCommandResult {
-    const openTabs = this.ownedTabs(context);
+    // list 的只读视图可能跨实例，meta 必须描述实际返回列表，不能再次按控制作用域缩小。
+    const openTabs = result.tabs ?? this.ownedTabs(context);
     const currentUrl = tab
       ? sanitizeBrowserMetaUrl(
           tab.guest ? safeStr(() => tab.guest!.getURL(), tab.cachedUrl) : tab.cachedUrl,
@@ -2969,10 +3194,14 @@ export class BrowserGuestManager {
     }
   }
 
-  private releaseGuestCdpAfterIdle(tab: ManagedTab, reason: string): void {
+  private async releaseGuestCdpAfterIdle(
+    tab: ManagedTab,
+    reason: string,
+    requireReleased = false,
+  ): Promise<void> {
     const guest = tab.guest;
     if (!guest || tab.guestLifecycle !== "attached") return;
-    void (async () => {
+    await (async () => {
       // 在途 CDP 命令（playwright cdp.send / viewport override / dialog 处理）结束后再断开，
       // 避免中途拆掉正在使用的管线；超时兜底与 runGuestTeardown 共用同一预算。
       const settled = await this.waitForGuestCdpIdle(tab, DEFAULT_GUEST_CDP_TEARDOWN_TIMEOUT_MS);
@@ -2985,7 +3214,10 @@ export class BrowserGuestManager {
       // 等待期间 tab 可能已换代/关闭/再次进入命令期，此时放弃本轮释放。
       if (this.tabs.get(tab.tabId) !== tab || tab.guest !== guest) return;
       if (tab.guestLifecycle !== "attached") return;
-      if (tab.pendingCdpCommands > 0) return;
+      if (tab.pendingCdpCommands > 0) {
+        if (requireReleased) throw new Error("Browser CDP commands are still running");
+        return;
+      }
       if (safeBool(() => guest.isDestroyed(), true)) return;
       try {
         if (!guest.debugger.isAttached()) {
@@ -2993,10 +3225,13 @@ export class BrowserGuestManager {
           return;
         }
         guest.debugger.detach();
+        if (requireReleased && guest.debugger.isAttached())
+          throw new Error("Browser CDP is still attached");
         tab.cdpAttached = false;
         this.log?.(`[browser-use] cdp released after ${reason} tabId=${tab.tabId}`);
       } catch (error) {
         this.warn(`browser guest cdp release failed tabId=${tab.tabId} reason=${reason}`, error);
+        if (requireReleased) throw error;
       }
     })();
   }
@@ -3043,7 +3278,31 @@ export class BrowserGuestManager {
     this.visibilityByScope.delete(scopeKey(context));
   }
 
+  /**
+   * `closeSession({ closeTabs: true })`：真正关闭该 session 名下的全部 tab。按 session 归属而非完整
+   * browser scope 匹配——finalize / deliverable 已释放回该 session 的 tab 换到了 `unclaimed-iab` scope，
+   * 仍归它。只给永不回来认领的 session 用（dwf 子代理，
+   * docs/browser-use/2026-07-14-browser-tab-conversation-isolation-spec.md §2.3）：它的 sessionId 不是任何
+   * 对话，closeSession 保留的 view 无人可见、无人可认领，只会一直挂着 guest。
+   */
+  private async closeSessionTabs(context: InternalExecutionContext): Promise<void> {
+    const owned = [...this.tabs.values()].filter(
+      (tab) =>
+        tab.lifecycle !== "closed" &&
+        ownedBySession(tab.owner, context) &&
+        (!context.controlScopeId || tab.owner.controlScopeId === context.controlScopeId),
+    );
+    for (const tab of owned) await this.closeTabDurably(tab);
+  }
+
   closeWindow(windowId: number): void {
+    this.backendIdentities.delete(windowId);
+    for (const [id, scope] of this.controlScopes) {
+      if (scope.context.windowId === windowId) {
+        scope.closed = true;
+        this.controlScopes.delete(id);
+      }
+    }
     this.abortRecordings((entry) => entry.context.windowId === windowId, "window closed");
     for (const request of this.runningRequests.values()) {
       if (request.context.windowId === windowId) {
@@ -3218,7 +3477,7 @@ export class BrowserGuestManager {
         tab,
         guest,
         "Emulation.setDeviceMetricsOverride",
-        buildViewportMetricsOverride(viewport, tab.desktopZoomFactor),
+        buildViewportMetricsOverride(viewport),
       );
     });
   }
@@ -3226,7 +3485,6 @@ export class BrowserGuestManager {
   private async resetTabViewport(tab: ManagedTab): Promise<void> {
     if (tab.lifecycle === "closed") return;
     tab.viewportOverride = undefined;
-    tab.desktopZoomFactor = undefined;
     tab.backgroundViewportFallback = undefined;
     if (!tab.guest) return;
     const guest = tab.guest;
@@ -3260,7 +3518,7 @@ export class BrowserGuestManager {
           tab,
           guest,
           "Emulation.setDeviceMetricsOverride",
-          buildViewportMetricsOverride(fallback, guest.hostWebContents?.getZoomFactor()),
+          buildViewportMetricsOverride(fallback),
         );
       });
     } catch (error) {
@@ -3313,7 +3571,7 @@ export class BrowserGuestManager {
         tab,
         guest,
         "Emulation.setDeviceMetricsOverride",
-        buildViewportMetricsOverride(fallback, guest.hostWebContents?.getZoomFactor()),
+        buildViewportMetricsOverride(fallback),
       );
     }).catch((error: unknown) => {
       this.log?.(
@@ -3469,10 +3727,7 @@ export class BrowserGuestManager {
             tab,
             guest,
             "Emulation.setDeviceMetricsOverride",
-            buildViewportMetricsOverride(
-              viewport,
-              tab.viewportOverride ? tab.desktopZoomFactor : guest.hostWebContents?.getZoomFactor(),
-            ),
+            buildViewportMetricsOverride(viewport),
           );
         };
         // 截图也占用 viewport 队列，但并不重设 metrics。若把队列内 re-attach
@@ -3511,15 +3766,10 @@ export class BrowserGuestManager {
     try {
       const result = await guest.debugger.sendCommand(method, params, sessionId);
       if (!sessionId && tab.guest === guest) {
-        if (method === "Emulation.setDeviceMetricsOverride") {
-          tab.appliedViewportScale = normalizeDesktopZoomMetricsScale(
-            (params as { scale?: number }).scale,
-          );
-          // renderer 的归一化回调可能被 Electron 后续 page zoom 传播覆盖。
-          // 固定 viewport 的设置和 CDP 重连都必须在同一执行边界恢复 guest zoom。
-          if (guest.getZoomFactor() !== 1) guest.setZoomFactor(1);
-        } else if (method === "Emulation.clearDeviceMetricsOverride") {
-          tab.appliedViewportScale = undefined;
+        // renderer 的归一化回调可能被 Electron 后续 page zoom 传播覆盖。
+        // 固定 viewport 的设置和 CDP 重连都必须在同一执行边界恢复 guest zoom。
+        if (method === "Emulation.setDeviceMetricsOverride" && guest.getZoomFactor() !== 1) {
+          guest.setZoomFactor(1);
         }
       }
       return result;
@@ -3546,16 +3796,6 @@ export class BrowserGuestManager {
     // 串行屏障：Page.enable / viewport override 先于本命令被 Chromium 处理）。
     if (!safeBool(() => guest.debugger.isAttached(), false) || tab.guestCdpRestoreFlight) {
       await this.ensureGuestCdpAttached(tab, guest);
-    }
-    // native raster 的 metrics scale 同时影响 CDP 鼠标输入。工具、locator
-    // 和截图仍以 CSS px 表达，在唯一 guest 发送边界补偿位置和滚轮距离，避免各 API 重复换算。
-    const scale = tab.appliedViewportScale ?? 1;
-    if (!sessionId && method === "Input.dispatchMouseEvent" && scale !== 1 && params) {
-      const event = { ...(params as Record<string, unknown>) };
-      for (const key of ["x", "y", "deltaX", "deltaY"]) {
-        if (typeof event[key] === "number") event[key] *= scale;
-      }
-      params = event;
     }
     return this.sendGuestCdpCommandRaw(tab, guest, method, params, sessionId);
   }
@@ -3605,6 +3845,10 @@ export class BrowserGuestManager {
         executeJavaScript: (script) => {
           assertCurrent();
           return guest.executeJavaScript(script, true);
+        },
+        sendInputEvent: (event) => {
+          assertCurrent();
+          guest.sendInputEvent(event);
         },
       },
       cdp: {
@@ -3852,8 +4096,16 @@ export class BrowserGuestManager {
   ): Promise<GuestWebContents | null> {
     if (tab.lifecycle === "closed" || tab.guest !== guest) return null;
     const restored = await this.restoreGuestState(tab, guest);
-    if (!restored || tab.lifecycle === "closed" || tab.guest !== guest) {
-      if (tab.lifecycle !== "closed" && tab.guest === guest) {
+    if (tab.guest === guest) {
+      // 附件 URL 会开始下载但不提交页面（ERR_ABORTED/ERR_FAILED，或 loadURL 直接 resolve）。
+      // cachedUrl 曾保留这个未提交的 URL，每次 rebind 都再下载一次；这里回落为已提交 URL。
+      const committedUrl = safeStr(() => guest.getURL(), tab.cachedUrl).trim();
+      tab.cachedUrl = committedUrl === "about:blank" ? "" : committedUrl;
+    }
+    // await 期间 tab 可能被关闭；lifecycle 是可变字段，重新读取以撤销上面的收窄。
+    const lifecycleAfterRestore = tab.lifecycle as TabLifecycle;
+    if (!restored || lifecycleAfterRestore === "closed" || tab.guest !== guest) {
+      if (lifecycleAfterRestore !== "closed" && tab.guest === guest) {
         this.warn(`browser tab guest rebind restore failed tabId=${tab.tabId}`);
       }
       return null;
@@ -4044,11 +4296,19 @@ export class BrowserGuestManager {
 
   private requestGuestRebind(tab: ManagedTab, reason: GuestRecoveryReason): boolean {
     tab.attachFailure = reason;
+    // human tab 的 guest 只能由所属 workspace 里已有的 Browser shell 创建。Ready 是 Browser Use
+    // 事件，renderer 会在当前 workspace 为同一 tabId 新建隐藏的 browser-use shell 并恢复页面，
+    // 曾导致切走 workspace 后在后台反复请求附件 URL。shell 重新挂载 attach 时由 attachFailure 恢复。
+    if (this.isUserOwnedTab(tab)) return false;
     if (tab.lifecycle === "closed" || tab.rebindRequested || !this.onOpenTabRequested) return false;
     tab.rebindRequested = true;
     this.log?.(`[browser-use] request guest rebind tabId=${tab.tabId} reason=${reason}`);
     this.onOpenTabRequested?.(tab.tabId, tab.owner);
     return true;
+  }
+
+  private isUserOwnedTab(tab: ManagedTab): boolean {
+    return tab.userOwner !== undefined && tab.owner.requestId === tab.userOwner.requestId;
   }
 
   private closeGuestWebContents(tab: ManagedTab, guest = tab.guest): void {
@@ -4313,8 +4573,6 @@ export class BrowserGuestManager {
     tab.cdpAttached = false;
     tab.guestLifecycle = guestDestroyed ? "destroyed" : "detached";
     tab.backgroundViewportFallback = undefined;
-    // 倍率属于旧 guest 的 CDP session，换代后的自然 viewport 不会重放 metrics。
-    tab.appliedViewportScale = undefined;
     tab.viewportMutation = undefined;
     this.residencyCoordinator.markDetached(tab.tabId);
     this.refreshRuntimeProtection(tab.tabId);
@@ -4326,6 +4584,9 @@ export class BrowserGuestManager {
   }
 
   disposeAll(): void {
+    for (const scope of this.controlScopes.values()) scope.closed = true;
+    this.controlScopes.clear();
+    this.backendIdentities.clear();
     for (const request of this.runningRequests.values()) {
       request.controller.abort(new DOMException("browser manager disposed", "AbortError"));
     }
@@ -4618,22 +4879,5 @@ function normalizeDialogType(type: string | undefined): BrowserDialog["type"] {
       return type;
     default:
       return "alert";
-  }
-}
-
-/** Browser response meta 会进入模型轨迹和调试日志；只保留 origin/path，绝不携带 credential/query/hash。 */
-function sanitizeBrowserMetaUrl(value: string): string | undefined {
-  if (!value) return undefined;
-  try {
-    const url = new URL(value);
-    url.username = "";
-    url.password = "";
-    url.search = "";
-    url.hash = "";
-    const sanitized = url.toString();
-    return url.pathname === "/" ? sanitized.slice(0, -1) : sanitized;
-  } catch {
-    // about:blank 等合法 opaque URL 也可由 URL 解析；无法解析的页面内部串不应进入 meta。
-    return undefined;
   }
 }

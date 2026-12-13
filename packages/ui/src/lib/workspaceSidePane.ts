@@ -1,6 +1,21 @@
 /* eslint-disable max-lines -- Side pane tab 状态集中维护 Browser/Git/CodeViewer/Treemapping/Whiteboard 的打开、复用、关闭和排序规则；拆分需要同步迁移现有内存恢复逻辑。 */
-import { createUuid, type BrowserTabResidencyState } from "@zcode/shared";
-import { inferMediaPreview, isPptxPreviewPath, type CodeViewerSource } from "@/lib/codeViewer.js";
+import {
+  createUuid,
+  type BrowserTabResidencyState,
+  type BrowserViewRestoredTabShell,
+} from "@zcode/shared";
+import type { PluginUiSidePaneTab } from "@/plugin-ui/contract.js";
+import type {
+  ExtensionLogsSidePaneTab,
+  ExtensionViewSidePaneTab,
+} from "@/extension-slots/contract.js";
+import {
+  inferMediaPreview,
+  isPptxPreviewPath,
+  type CodeViewerSource,
+  type AgentTurnReviewSource,
+  type RepositoryReviewSource,
+} from "@/lib/codeViewer.js";
 import { normalizeCodeViewerSource } from "@/lib/codeViewerSource.js";
 
 export interface BrowserSidePaneTab {
@@ -25,12 +40,42 @@ export type BrowserSidePaneMetadata = Partial<Pick<BrowserSidePaneTab, "faviconU
 
 export const BROWSER_USE_OPERATION_INDICATOR_DURATION_MS = 5_000;
 
+export interface BrowserPermissionsSidePaneTab {
+  id: string;
+  type: "browser-permissions";
+  origin: string;
+  ownerTaskId?: string | null;
+  workspaceKey?: string | null;
+  openedAt?: number;
+}
+
 export interface GitSidePaneTab {
-  id: "git";
+  id: string;
+  reviewSource?: AgentTurnReviewSource;
+  repositorySource?: RepositoryReviewSource;
   type: "git";
   ownerTaskId?: string | null;
   workspaceKey?: string | null;
   openedAt?: number;
+}
+
+export interface FileManagerTarget {
+  workspacePath: string;
+  workspaceName?: string;
+  workspaceIdentity?: string;
+  workspaceRemoteSessionId?: string;
+  revealPath?: string;
+  temporaryExternalDirectory?: boolean;
+}
+
+export interface FileManagerSidePaneTab {
+  id: string;
+  type: "file-manager";
+  ownerTaskId?: string | null;
+  workspaceKey?: string | null;
+  openedAt?: number;
+  target: FileManagerTarget;
+  source: CodeViewerSource | null;
 }
 
 export interface CodeViewerSidePaneTab {
@@ -41,6 +86,12 @@ export interface CodeViewerSidePaneTab {
   openedAt?: number;
   source: CodeViewerSource;
   sourceKey: string | null;
+  /**
+   * 已执行过的文件链接定位请求（source.focusRequestId）。Bugfix：focusRequestId 常驻 source，
+   * CodeViewer 重新挂载或内容刷新时定位 effect 会再跑一次，把用户滚到的位置冲回链接行。
+   * 记在 tab 上而不是改写 source：改 source 会让预览重新读文件、重置视图模式。只在内存，不落盘。
+   */
+  appliedFocusRequestId?: string;
 }
 
 export type TreemappingSidePaneSource =
@@ -75,6 +126,14 @@ export interface ModelTrajectorySidePaneTab {
   /** 目标 task/session id；model-io 按该 id 匹配。 */
   taskId: string;
   title?: string | null;
+}
+
+export interface PluginMarketSidePaneTab {
+  id: "plugin-market";
+  type: "plugin-market";
+  ownerTaskId?: string | null;
+  workspaceKey?: string | null;
+  openedAt?: number;
 }
 
 export interface DeveloperToolsSidePaneTab {
@@ -113,6 +172,8 @@ export interface BrowserUseSidePaneTab {
   faviconUrl?: string | null;
   residency?: BrowserTabResidencyState;
   residencyGeneration?: number;
+  /** main 恢复 shell 的 URL，仅用于识别自动恢复提交，不触发 renderer 导航。 */
+  restoreUrl?: string | null;
   /** 最近一次 agent browser-use 操作的 UI 指示截止时间。 */
   browserUseOperationUntil?: number;
   /** 模型布局命令对应的单调版本；目标 view 据此重建 ResizeObserver 基线。 */
@@ -513,14 +574,74 @@ export interface OpenScopedSubagentSideTabRequest extends OpenSubagentSideTabReq
   remoteSessionId?: string;
 }
 
+/**
+ * 附件预览 tab（docs/ui/chat-file-attachments.md「附件预览落点」）：右侧文件预览（PreviewPane）
+ * 能显示的附件（文本、PDF、视频、Office/PPTX）在输入框或已发送消息里点击后的落点。
+ *
+ * - 已发送附件只记读取定位（session + ref + row target），字节由 tab 组件经 `attachment/read`
+ *   读取，沿用该会话现有授权。
+ * - 输入框附件在点击时把 `Blob` 交给 tab。side pane 状态只在 renderer 内存
+ *   （taskSidePaneMemory），不落盘、不过 IPC，所以 tab 可以直接持有 Blob，与输入框附件的
+ *   objectUrl 生命周期脱钩（发送或删除附件会 revoke 输入框自己的 URL）。
+ * - 桌面文件选择器加入的附件只有本机路径、没有内容，tab 按本机路径读取。
+ */
+export type AttachmentPreviewSource =
+  | {
+      kind: "sent";
+      sessionId: string;
+      /** previewRef ?? ref，与原来的 PDF/视频预览取法一致。 */
+      ref: string;
+      target?: { rowId: number; entityId: string };
+      attachmentIndex?: number;
+    }
+  | { kind: "composer"; attachmentId: string; blob: Blob }
+  /** 编辑态 session-owned 的 Desktop 本地视频：已授权的 zcode-media URL，不是 Blob，不会被输入框 revoke。 */
+  | { kind: "composer"; attachmentId: string; url: string }
+  /** 只有本机路径的输入框附件（桌面文件选择器）：经本机 host 的文件服务读取。 */
+  | { kind: "composer"; attachmentId: string; localPath: string };
+
+export interface OpenAttachmentPreviewSideTabRequest {
+  filename: string;
+  mediaType: string;
+  /** 附件的本机路径，只用于预览顶部显示；粘贴等没有路径的附件只显示文件名。 */
+  localPath?: string;
+  source: AttachmentPreviewSource;
+}
+
+export interface OpenScopedAttachmentPreviewSideTabRequest extends OpenAttachmentPreviewSideTabRequest {
+  workspacePath: string;
+  workspaceIdentity?: string;
+  remoteSessionId?: string;
+}
+
+export interface AttachmentPreviewSidePaneTab extends OpenScopedAttachmentPreviewSideTabRequest {
+  id: string;
+  type: "attachment-preview";
+  ownerTaskId?: string | null;
+  openedAt?: number;
+  workspaceKey: string;
+}
+
+export interface NewTabSidePaneTab {
+  id: string;
+  type: "new-tab";
+  ownerTaskId?: string | null;
+  workspaceKey?: string | null;
+  openedAt?: number;
+}
+
 export type WorkspaceSidePaneTab =
+  | FileManagerSidePaneTab
+  | NewTabSidePaneTab
   | BackgroundBashSidePaneTab
   | BrowserSidePaneTab
+  | BrowserPermissionsSidePaneTab
   | GitSidePaneTab
   | CodeViewerSidePaneTab
   | TreemappingSidePaneTab
   | WhiteboardSidePaneTab
   | ModelTrajectorySidePaneTab
+  | PluginMarketSidePaneTab
   | DeveloperToolsSidePaneTab
   | TerminalSidePaneTab
   | BrowserUseSidePaneTab
@@ -528,11 +649,15 @@ export type WorkspaceSidePaneTab =
   | SubagentDirectorySidePaneTab
   | SelectionSideChatPaneTab
   | PlanDetailSidePaneTab
+  | PluginUiSidePaneTab
+  | ExtensionViewSidePaneTab
+  | ExtensionLogsSidePaneTab
   | WorkflowRunSidePaneTab
   | WorkflowRunDirectorySidePaneTab
   | WorkflowActorSessionSidePaneTab
   | WorkflowWorkspaceSidePaneTab
-  | WorkflowArtifactSidePaneTab;
+  | WorkflowArtifactSidePaneTab
+  | AttachmentPreviewSidePaneTab;
 
 /**
  * Browser/browser-use 的页面与 CDP 生命周期依赖 `<webview>` 持续连接 DOM。
@@ -650,6 +775,17 @@ function createGitSidePaneTab(): GitSidePaneTab {
   return { id: "git", type: "git", openedAt: Date.now() };
 }
 
+function createTreemappingSidePaneTab(
+  source: TreemappingSidePaneSource = { kind: "current" },
+): TreemappingSidePaneTab {
+  return {
+    id: "treemapping",
+    type: "treemapping",
+    openedAt: Date.now(),
+    source,
+  };
+}
+
 function createModelTrajectorySidePaneTab(options: {
   taskId: string;
   title?: string | null;
@@ -687,11 +823,11 @@ function createTerminalSidePaneTab(options: {
   };
 }
 
-function encodeSidePaneTabIdPart(value: string): string {
+export function encodeSidePaneTabIdPart(value: string): string {
   return encodeURIComponent(value);
 }
 
-function createSubagentSessionSidePaneTab(options: {
+export function createSubagentSessionSidePaneTab(options: {
   workspaceKey: string;
   workspacePath: string;
   workspaceIdentity?: string;
@@ -724,7 +860,7 @@ function createSubagentSessionSidePaneTab(options: {
   };
 }
 
-function createSubagentDirectorySidePaneTab(options: {
+export function createSubagentDirectorySidePaneTab(options: {
   workspaceKey: string;
   workspacePath: string;
   workspaceIdentity?: string;
@@ -751,7 +887,7 @@ function createSubagentDirectorySidePaneTab(options: {
   };
 }
 
-function createSelectionSideChatPaneTab(
+export function createSelectionSideChatPaneTab(
   options: OpenSelectionSideChatRequest & {
     workspaceKey: string;
     ordinal: number;
@@ -776,7 +912,7 @@ function createSelectionSideChatPaneTab(
   };
 }
 
-function createPlanDetailSidePaneTab(
+export function createPlanDetailSidePaneTab(
   options: OpenScopedPlanDetailSideTabRequest & { workspaceKey: string },
 ): PlanDetailSidePaneTab {
   return {
@@ -1009,7 +1145,7 @@ function findTabIndexById(tabs: WorkspaceSidePaneTab[], tabId: string): number {
   return tabs.findIndex((tab) => tab.id === tabId);
 }
 
-function activateSidePaneTab(
+export function activateSidePaneTab(
   current: WorkspaceSidePaneState | null,
   tab: WorkspaceSidePaneTab,
 ): WorkspaceSidePaneState {
@@ -1051,19 +1187,11 @@ export function sidePaneOwnerKey(taskId: string | null | undefined): string {
   return taskId ?? "__draft__";
 }
 
-const WORKSPACE_GLOBAL_SIDE_PANE_TAB_TYPES = new Set<WorkspaceSidePaneTab["type"]>([
-  "git",
-  "developer-tools",
-  "treemapping",
-]);
-
-function isWorkspaceGlobalSidePaneTab(tab: WorkspaceSidePaneTab): boolean {
-  return WORKSPACE_GLOBAL_SIDE_PANE_TAB_TYPES.has(tab.type);
-}
-
-interface SidePaneVisibilityScope {
+export interface SidePaneVisibilityScope {
   workspaceKey: string | null;
   ownerTaskId: string | null;
+  pluginUiSessionId?: string | null;
+  pluginUiWorkspaceKey?: string | null;
 }
 
 function sidePaneTabMatchesWorkspace(
@@ -1088,13 +1216,16 @@ export function stampSidePaneTabsOwnership(
   if (!state) return state;
   let changed = false;
   const tabs = state.tabs.map((tab) => {
-    if (tab.ownerTaskId !== undefined) return tab;
+    if (tab.ownerTaskId !== undefined && tab.workspaceKey != null) return tab;
     changed = true;
     return {
       ...tab,
-      ownerTaskId: ownership.ownerTaskId,
+      // 快捷入口可能已写 owner 但未写 workspace；两者独立补齐，否则最近关闭会跨工作区泄漏。
+      ownerTaskId: tab.ownerTaskId === undefined ? ownership.ownerTaskId : tab.ownerTaskId,
       workspaceKey: tab.workspaceKey ?? ownership.workspaceKey,
-      ...((tab.type === "browser" || tab.type === "browser-use") && ownership.remoteSessionId
+      ...(tab.ownerTaskId === undefined &&
+      (tab.type === "browser" || tab.type === "browser-use") &&
+      ownership.remoteSessionId
         ? { remoteSessionId: ownership.remoteSessionId }
         : {}),
     } as WorkspaceSidePaneTab;
@@ -1102,43 +1233,121 @@ export function stampSidePaneTabsOwnership(
   return changed ? { ...state, tabs } : state;
 }
 
-function getVisibleSidePaneTabsByScope(
-  tabs: WorkspaceSidePaneTab[],
+/** 显示与操作必须共用归属判断；旧 parent-only 分支会把新类型误当成公共 tab。 */
+export function isSidePaneTabVisibleInScope(
+  tab: WorkspaceSidePaneTab,
   scope: SidePaneVisibilityScope,
-): WorkspaceSidePaneTab[] {
-  const ownerKey = sidePaneOwnerKey(scope.ownerTaskId);
-  return tabs.filter((tab) => {
-    if (!sidePaneTabMatchesWorkspace(tab, scope.workspaceKey)) return false;
-    if (isWorkspaceGlobalSidePaneTab(tab)) return true;
-    if (tab.type === "browser-use") return tab.sessionId === scope.ownerTaskId;
-    if (
-      tab.type === "subagent-session" ||
-      tab.type === "subagent-directory" ||
-      tab.type === "bash-output"
-    ) {
+): boolean {
+  if (tab.type === "plugin-ui") {
+    return (
+      sidePaneTabMatchesWorkspace(tab, scope.pluginUiWorkspaceKey ?? scope.workspaceKey) &&
+      tab.parentSessionId ===
+        (scope.pluginUiSessionId === undefined ? scope.ownerTaskId : scope.pluginUiSessionId)
+    );
+  }
+  if (!sidePaneTabMatchesWorkspace(tab, scope.workspaceKey)) return false;
+  switch (tab.type) {
+    case "git":
+      return (
+        (!tab.reviewSource && !tab.repositorySource) ||
+        sidePaneOwnerKey(tab.ownerTaskId) === sidePaneOwnerKey(scope.ownerTaskId)
+      );
+    case "developer-tools":
+    // 扩展视图是工作区级（docs/plugins/extension-host.md §8）：草稿首发、切换会话后保留。
+    case "extension-view":
+    // 扩展日志同样是工作区级（§16.8）。
+    case "extension-logs":
+    case "plugin-market":
+    case "treemapping":
+      return true;
+    case "browser-use":
+      return tab.sessionId === scope.ownerTaskId;
+    case "subagent-session":
+    case "subagent-directory":
+    case "bash-output":
       return tab.rootSessionId === scope.ownerTaskId;
-    }
-    if (
-      tab.type === "selection-side-chat" ||
-      tab.type === "plan-detail" ||
-      tab.type === "workflow-run" ||
-      tab.type === "workflow-actor-session" ||
-      tab.type === "workflow-workspace" ||
-      tab.type === "workflow-artifact"
-    ) {
+    case "selection-side-chat":
+    case "plan-detail":
+    case "workflow-run":
+    case "workflow-directory":
+    case "workflow-actor-session":
+    case "workflow-workspace":
+    case "workflow-artifact":
       return tab.parentSessionId === scope.ownerTaskId;
-    }
-    return sidePaneOwnerKey(tab.ownerTaskId) === ownerKey;
-  });
+    case "browser":
+    case "browser-permissions":
+    case "file-manager":
+    case "code-viewer":
+    case "whiteboard":
+    case "model-trajectory":
+    case "new-tab":
+    case "terminal":
+    case "attachment-preview":
+      return sidePaneOwnerKey(tab.ownerTaskId) === sidePaneOwnerKey(scope.ownerTaskId);
+  }
 }
 
-function resolveActiveTabForOwner(
+/** 任务专属 tab：在该任务的 scope 可见、在无任务 scope 不可见；工作区级 tab 与未归属 tab 都不算。 */
+export function isSidePaneTabOwnedByTask(
+  tab: WorkspaceSidePaneTab,
+  workspaceKey: string,
+  taskId: string,
+): boolean {
+  return (
+    isSidePaneTabVisibleInScope(tab, { workspaceKey, ownerTaskId: taskId }) &&
+    !isSidePaneTabVisibleInScope(tab, { workspaceKey, ownerTaskId: null })
+  );
+}
+
+// 新标签页只是空入口，不迁移：之前草稿只开了新标签页，首发后新任务也会带上它并展开侧栏。
+const DRAFT_ADOPTABLE_TAB_TYPES = new Set<WorkspaceSidePaneTab["type"]>([
+  "browser",
+  "browser-permissions",
+  "file-manager",
+  "code-viewer",
+  "whiteboard",
+  "model-trajectory",
+  "terminal",
+  // 草稿里点开的输入框附件，首发后跟随新任务，避免面板在首发瞬间收起。
+  "attachment-preview",
+]);
+
+/** 草稿首发升级为正式任务时，把草稿 scope 中按 ownerTaskId 归属的可见 tab 迁到新任务。 */
+export function adoptDraftSidePaneTabs(
+  state: WorkspaceSidePaneState | null,
+  scope: { workspaceKey: string | null; ownerTaskId: string },
+): { sidePaneState: WorkspaceSidePaneState | null; adoptedTabs: WorkspaceSidePaneTab[] } {
+  if (!state) return { sidePaneState: state, adoptedTabs: [] };
+  const draftScope = { workspaceKey: scope.workspaceKey, ownerTaskId: null };
+  const adoptedTabs: WorkspaceSidePaneTab[] = [];
+  const tabs = state.tabs.map((tab) => {
+    if (!DRAFT_ADOPTABLE_TAB_TYPES.has(tab.type) || !isSidePaneTabVisibleInScope(tab, draftScope)) {
+      return tab;
+    }
+    const adopted = { ...tab, ownerTaskId: scope.ownerTaskId } as WorkspaceSidePaneTab;
+    adoptedTabs.push(adopted);
+    return adopted;
+  });
+  return {
+    sidePaneState: adoptedTabs.length > 0 ? { ...state, tabs } : state,
+    adoptedTabs,
+  };
+}
+
+export function getVisibleSidePaneTabs(
+  tabs: readonly WorkspaceSidePaneTab[],
+  scope: SidePaneVisibilityScope,
+): WorkspaceSidePaneTab[] {
+  return tabs.filter((tab) => isSidePaneTabVisibleInScope(tab, scope));
+}
+
+export function resolveActiveTabForOwner(
   state: WorkspaceSidePaneState | null,
   scope: SidePaneVisibilityScope,
   preferredTabId?: string | null,
 ): string | null {
   if (!state) return null;
-  const visibleTabs = getVisibleSidePaneTabsByScope(state.tabs, scope);
+  const visibleTabs = getVisibleSidePaneTabs(state.tabs, scope);
   if (visibleTabs.length === 0) return null;
   if (preferredTabId && visibleTabs.some((tab) => tab.id === preferredTabId)) {
     return preferredTabId;
@@ -1171,7 +1380,13 @@ export function resolveSidePaneScopeState(
       state && state.activeTabId !== (activeTabId ?? "")
         ? { ...state, activeTabId: activeTabId ?? "" }
         : state,
-    isSidePaneCollapsed: activeTabId === null ? true : (collapsedPreference ?? false),
+    // 草稿重新进入时默认收起；空 scope 的历史展开偏好不能生成新标签页。
+    isSidePaneCollapsed:
+      activeTabId === null ||
+      (scope.ownerTaskId === null &&
+        !state?.tabs.some((tab) => tab.id === activeTabId && tab.type === "plugin-ui"))
+        ? true
+        : (collapsedPreference ?? false),
   };
 }
 
@@ -1185,7 +1400,7 @@ export function restoreSidePaneTab(
   });
 }
 
-function activateBrowserSidePane(
+export function activateBrowserSidePane(
   current: WorkspaceSidePaneState | null,
   options?: {
     tabId?: string;
@@ -1209,6 +1424,29 @@ function activateBrowserSidePane(
   }
 
   return activateSidePaneTab(current, createBrowserSidePaneTab(options));
+}
+
+/** 打开/复用站点权限设置标签：同站点 + 同工作区 + 同对话只保留一个标签。 */
+export function openBrowserPermissionsSidePane(
+  current: WorkspaceSidePaneState | null,
+  options: Pick<BrowserPermissionsSidePaneTab, "origin" | "ownerTaskId" | "workspaceKey">,
+): WorkspaceSidePaneState {
+  const existing = current?.tabs.find(
+    (tab) =>
+      tab.type === "browser-permissions" &&
+      tab.origin === options.origin &&
+      tab.workspaceKey === options.workspaceKey &&
+      sidePaneOwnerKey(tab.ownerTaskId) === sidePaneOwnerKey(options.ownerTaskId),
+  );
+  return activateSidePaneTab(
+    current,
+    existing ?? {
+      ...options,
+      id: `browser-permissions:${createUuid()}`,
+      type: "browser-permissions",
+      openedAt: Date.now(),
+    },
+  );
 }
 
 export function openBrowserSidePane(
@@ -1286,7 +1524,7 @@ export function openOrActivateBrowserSidePaneByUrl(
 }
 
 /** 打开或更新一个受控 browser-use tab；ready 重放按 tabId 幂等。 */
-function openBrowserUseSidePane(
+export function openBrowserUseSidePane(
   current: WorkspaceSidePaneState | null,
   options: {
     workspaceKey: string;
@@ -1350,7 +1588,7 @@ function openBrowserUseSidePane(
   return { ...current, tabs: [...current.tabs, tab] };
 }
 
-interface BrowserUseSidePaneScope {
+export interface BrowserUseSidePaneScope {
   workspaceKey: string;
   remoteSessionId?: string;
   ownerTaskId: string | null;
@@ -1482,11 +1720,195 @@ export function applyBrowserTabResidencyEvent(
   return { ...current, tabs };
 }
 
+export function restoreBrowserTabShells(
+  current: WorkspaceSidePaneState | null,
+  shells: readonly BrowserViewRestoredTabShell[],
+  scope?: {
+    workspaceKey: string;
+    remoteSessionId?: string;
+    sessionId: string;
+  },
+): WorkspaceSidePaneState {
+  let next: WorkspaceSidePaneState = current ?? { tabs: [], activeTabId: "" };
+  const hadActiveTabInScope = Boolean(
+    scope &&
+    current?.tabs.some(
+      (tab) =>
+        tab.id === current.activeTabId &&
+        (tab.type === "browser" || tab.type === "browser-use") &&
+        tab.workspaceKey === scope.workspaceKey &&
+        (tab.remoteSessionId ?? "") === (scope.remoteSessionId ?? "") &&
+        (tab.type === "browser-use"
+          ? tab.sessionId === scope.sessionId
+          : (tab.ownerTaskId ?? "unscoped") === scope.sessionId),
+    ),
+  );
+  for (const shell of shells) {
+    const existing = next.tabs.find(
+      (tab) =>
+        (tab.type === "browser" && tab.id === shell.tabId) ||
+        (tab.type === "browser-use" && tab.tabId === shell.tabId),
+    );
+    if (existing) continue;
+    const tab: BrowserSidePaneTab | BrowserUseSidePaneTab =
+      shell.origin === "agent"
+        ? {
+            id: `browser-use:${shell.tabId}`,
+            type: "browser-use",
+            ownerTaskId: shell.sessionId,
+            workspaceKey: shell.workspaceKey,
+            ...(shell.remoteSessionId ? { remoteSessionId: shell.remoteSessionId } : {}),
+            sessionId: shell.sessionId,
+            tabId: shell.tabId,
+            browserId: shell.browserId,
+            browserGeneration: shell.browserGeneration,
+            openedAt: shell.openedAt,
+            title: shell.title,
+            faviconUrl: shell.faviconUrl,
+            restoreUrl: shell.restoreUrl,
+            residency: "suspended",
+            residencyGeneration: 0,
+          }
+        : {
+            id: shell.tabId,
+            type: "browser",
+            // Bug 原因：草稿态内存 owner 是 null，但 IPC/持久层编码为 "unscoped"；
+            // 冷恢复必须对称解码，否则 tab 虽已恢复到状态中，却会被草稿 scope 永久隐藏。
+            ownerTaskId: shell.sessionId === "unscoped" ? null : shell.sessionId,
+            workspaceKey: shell.workspaceKey,
+            ...(shell.remoteSessionId ? { remoteSessionId: shell.remoteSessionId } : {}),
+            initialUrl: shell.restoreUrl,
+            title: shell.title,
+            faviconUrl: shell.faviconUrl,
+            openedAt: shell.openedAt,
+            residency: "suspended",
+            residencyGeneration: 0,
+          };
+    next = {
+      tabs: [...next.tabs, tab],
+      activeTabId: next.activeTabId || tab.id,
+    };
+  }
+  if (scope && !hadActiveTabInScope) {
+    const preferred = shells
+      .filter(
+        (shell) =>
+          shell.workspaceKey === scope.workspaceKey &&
+          (shell.remoteSessionId ?? "") === (scope.remoteSessionId ?? "") &&
+          shell.sessionId === scope.sessionId,
+      )
+      .sort(
+        (left, right) =>
+          (right.lastSelectedAt ?? Number.NEGATIVE_INFINITY) -
+            (left.lastSelectedAt ?? Number.NEGATIVE_INFINITY) ||
+          left.openedAt - right.openedAt ||
+          left.tabId.localeCompare(right.tabId),
+      )[0];
+    if (preferred) {
+      // Bug 原因：旧恢复直接激活 openedAt 第一条，持久化的 lastSelectedAt 完全未消费。
+      // tab strip 仍按 openedAt 保持原顺序，只单独选择当前 scope 的最近使用项。
+      next = {
+        ...next,
+        activeTabId:
+          preferred.origin === "agent" ? `browser-use:${preferred.tabId}` : preferred.tabId,
+      };
+    }
+  }
+  return next;
+}
+
+export function openFileManagerSidePane(
+  current: WorkspaceSidePaneState | null,
+  target: FileManagerTarget,
+): WorkspaceSidePaneState {
+  return activateSidePaneTab(current, {
+    id: `file-manager:${createUuid()}`,
+    type: "file-manager",
+    target,
+    source: null,
+    openedAt: Date.now(),
+  });
+}
+
+/**
+ * 记下预览 tab 的文件链接定位请求已经执行。之后同一请求不再触发滚动，只保留高亮；
+ * 新的点击会带新的 focusRequestId，与这里记录的不同，照常定位。
+ * 请求已被新点击替换（source 上的 id 不同）时不记录，避免旧回报吞掉新请求。
+ */
+export function markCodeViewerFocusRequestApplied(
+  current: WorkspaceSidePaneState | null,
+  tabId: string,
+  requestId: string,
+): WorkspaceSidePaneState | null {
+  if (!current) return current;
+  const target = current.tabs.find((tab) => tab.id === tabId);
+  if (
+    target?.type !== "code-viewer" ||
+    target.source.type !== "file" ||
+    target.source.focusRequestId !== requestId ||
+    target.appliedFocusRequestId === requestId
+  ) {
+    return current;
+  }
+  return {
+    ...current,
+    tabs: current.tabs.map((tab) =>
+      tab.id === tabId ? { ...target, appliedFocusRequestId: requestId } : tab,
+    ),
+  };
+}
+
+export function navigateFileManagerSidePane(
+  current: WorkspaceSidePaneState | null,
+  tabId: string,
+  source: CodeViewerSource,
+): WorkspaceSidePaneState | null {
+  if (!current) return current;
+  const normalizedSource = normalizeCodeViewerSource(source);
+  return {
+    ...current,
+    // 导航只更新目标实例，不激活其他 Tab，也不改变实例 id 和任务归属。
+    tabs: current.tabs.map((tab) => {
+      if (tab.id !== tabId) return tab;
+      if (tab.type === "file-manager") return { ...tab, source: normalizedSource };
+      if (tab.type === "code-viewer") {
+        return {
+          ...tab,
+          source: normalizedSource,
+          sourceKey: getCodeViewerTabSourceKey(normalizedSource),
+        };
+      }
+      return tab;
+    }),
+  };
+}
+
 export function openCodeViewerSidePane(
   current: WorkspaceSidePaneState | null,
   source: CodeViewerSource,
   ownerTaskId?: string | null,
 ): WorkspaceSidePaneState {
+  if (source.type === "repository-review") {
+    return activateSidePaneTab(current, {
+      id: `git-repository:${JSON.stringify([ownerTaskId, source.workspaceIdentity, source.workspaceRemoteSessionId, source.workspacePath])}`,
+      type: "git",
+      repositorySource: source,
+      ownerTaskId,
+      openedAt: Date.now(),
+    });
+  }
+  // 轮次变更应进入 Review，不能拼接成普通 patch，也不能回落到仓库 dirty list。
+  if (source.type === "agent-turn-review") {
+    return activateSidePaneTab(current, {
+      // View all changes 是现有 Git Review 的 Last turn 入口，不按每轮另开标签。
+      id: "git",
+      type: "git",
+      reviewSource: source,
+      ownerTaskId,
+      // 标签归属由 shell 统一打标，工具 cwd 可能是工作区子目录。
+      openedAt: Date.now(),
+    });
+  }
   // 同一个文件/图片在消息里被重复点击时，不能把右侧面板整块替换，
   // 用户刚在别的 pane 里看的内容会直接丢掉。这里按稳定 sourceKey 复用已有 code viewer tab，
   // 既避免重复开一排同名 tab，也能在再次打开时刷新到最新 source。
@@ -1502,6 +1924,10 @@ export function openCodeViewerSidePane(
       tab.sourceKey === nextTab.sourceKey &&
       sidePaneOwnerKey(tab.ownerTaskId) === ownerKey,
   );
+  // 文件导航后旧实例仍持有原 id；重新打开原路径时必须分配新 id，避免覆盖正在看的文件。
+  if (!matchedTab && current.tabs.some((tab) => tab.id === nextTab.id)) {
+    nextTab.id = `code-viewer:${createUuid()}`;
+  }
   return activateSidePaneTab(
     current,
     matchedTab ? { ...matchedTab, source: nextTab.source } : nextTab,
@@ -1560,6 +1986,13 @@ export function activateGitSidePane(
   return activateSidePaneTab(current, createGitSidePaneTab());
 }
 
+export function activateTreemappingSidePane(
+  current: WorkspaceSidePaneState | null,
+  source?: TreemappingSidePaneSource,
+): WorkspaceSidePaneState {
+  return activateSidePaneTab(current, createTreemappingSidePaneTab(source));
+}
+
 export function openWhiteboardSidePane(
   current: WorkspaceSidePaneState | null,
   options: {
@@ -1580,10 +2013,66 @@ export function openModelTrajectorySidePane(
   return activateSidePaneTab(current, createModelTrajectorySidePaneTab(options));
 }
 
+export function activatePluginMarketSidePane(
+  current: WorkspaceSidePaneState | null,
+): WorkspaceSidePaneState {
+  return activateSidePaneTab(current, { id: "plugin-market", type: "plugin-market" });
+}
+
 export function activateDeveloperToolsSidePane(
   current: WorkspaceSidePaneState | null,
 ): WorkspaceSidePaneState {
   return activateSidePaneTab(current, createDeveloperToolsSidePaneTab());
+}
+
+/** 打开或聚焦扩展日志标签（§16.8）：固定 id，每个侧栏一个。 */
+export function activateExtensionLogsSidePane(
+  current: WorkspaceSidePaneState | null,
+): WorkspaceSidePaneState {
+  return activateSidePaneTab(current, {
+    id: "extension-logs",
+    type: "extension-logs",
+    openedAt: Date.now(),
+  });
+}
+
+/** 打开或聚焦扩展视图标签：id 由视图全局 id 派生，同一视图只开一个。 */
+export function activateExtensionViewSidePane(
+  current: WorkspaceSidePaneState | null,
+  tab: ExtensionViewSidePaneTab,
+): WorkspaceSidePaneState {
+  return activateSidePaneTab(current, { ...tab, openedAt: tab.openedAt ?? Date.now() });
+}
+
+function isAppScopedExtensionViewTab(tab: WorkspaceSidePaneTab): tab is ExtensionViewSidePaneTab {
+  return tab.type === "extension-view" && tab.appScoped === true && !tab.input;
+}
+
+/**
+ * 切换工作区时移动 app 作用域的扩展视图标签（docs/plugins/extension-host.md §18.1 H5）。
+ * 这些标签任一时刻只在当前工作区的侧栏记录里：从旧记录移走（previous），接到新记录末尾并改记归属（next）。
+ * 只移动不复制，所以在任一工作区关掉它就是关掉了，回到旧工作区不会再出现。
+ * 标签对象与 id 不变，内容不卸载，实例 id 不变。新记录原来的当前标签不变；新记录为空时移来的第一个标签是当前标签。
+ * 没有要移动的标签时返回 null。
+ */
+export function moveAppScopedExtensionViewTabs(
+  previous: WorkspaceSidePaneState | null,
+  next: WorkspaceSidePaneState | null,
+  workspaceKey: string | null,
+): { previous: WorkspaceSidePaneState | null; next: WorkspaceSidePaneState | null } | null {
+  const moving = (previous?.tabs ?? []).filter(isAppScopedExtensionViewTab);
+  if (moving.length === 0) return null;
+  const remaining = moving.reduce<WorkspaceSidePaneState | null>(
+    (state, tab) => closeSidePaneTab(state, tab.id),
+    previous,
+  );
+  const existing = new Set((next?.tabs ?? []).map((tab) => tab.id));
+  const added = moving
+    .filter((tab) => !existing.has(tab.id))
+    .map((tab): WorkspaceSidePaneTab => ({ ...tab, workspaceKey }));
+  const tabs = [...(next?.tabs ?? []), ...added];
+  if (tabs.length === 0) return { previous: remaining, next: null };
+  return { previous: remaining, next: { tabs, activeTabId: next?.activeTabId || tabs[0]!.id } };
 }
 
 export function openTerminalSidePane(
@@ -1770,7 +2259,8 @@ export function openWorkflowRunSidePane(
 /**
  * 「配置」被接受后的原地替换：旧 run 的 tab 换成新 run 的 tab，位置、名字、归属照旧；它原来是活动
  * tab 才让新 tab 成为活动 tab。新 run 的 tab 已经开着时，关掉旧的、聚焦已有的那一个（不出两个）。
- * 旧 tab 不在（用户已关掉）即原样返回——替换不是打开。
+ * 旧 tab 不在（用户已关掉）即原样返回——替换不是打开；结果里的 run 就是被替换的那一个（就地生效的
+ * 修订没有后继）时同理，这个 tab 已经是它了。
  */
 export function replaceWorkflowRunSidePane(
   current: WorkspaceSidePaneState | null,
@@ -1788,6 +2278,10 @@ export function replaceWorkflowRunSidePane(
   );
   const previous = current.tabs[index];
   if (index < 0 || previous?.type !== "workflow-run") return current;
+  // 就地生效的修订（只改并发上限、run 又在飞：docs/dynamic-workflow/concurrency.md）没有后继，
+  // 结果里的 runId 就是被替换的这一个。tab 的 id 只由 runId 铸，所以不挡在这里的话，下面那支
+  // 「新 tab 已经开着」会认出它自己、把这个 tab 关掉，只留一个指向已不存在 tab 的 activeTabId。
+  if (nextTab.id === previous.id) return current;
   const wasActive = current.activeTabId === previous.id;
   const existingIndex = findTabIndexById(current.tabs, nextTab.id);
   if (existingIndex >= 0) {
@@ -1892,61 +2386,38 @@ export function openWorkflowArtifactSidePane(
   return activateSidePaneTab(current, merged);
 }
 
-export function isSidePaneTabVisibleForParent(
-  tab: WorkspaceSidePaneTab,
-  parentSessionId: string | null,
-): boolean {
-  if (tab.type === "browser-use") {
-    return tab.sessionId === parentSessionId;
-  }
-  // 归属于某条对话（而非 workspace 全局）的 tab 按 parentSessionId 收窄。
-  if (
-    tab.type === "selection-side-chat" ||
-    tab.type === "plan-detail" ||
-    tab.type === "workflow-run" ||
-    tab.type === "workflow-directory" ||
-    tab.type === "workflow-actor-session" ||
-    tab.type === "workflow-workspace" ||
-    tab.type === "workflow-artifact"
-  ) {
-    return tab.parentSessionId === parentSessionId;
-  }
-  if (
-    tab.type === "subagent-session" ||
-    tab.type === "subagent-directory" ||
-    tab.type === "bash-output"
-  ) {
-    return tab.rootSessionId === parentSessionId;
-  }
-  return true;
+/**
+ * 打开或激活附件预览 tab。身份：已发送附件 = 会话 + ref，输入框附件 = 输入框附件 id；
+ * 同身份再点只激活已打开的 tab（保留原 tab 持有的 Blob 与读取结果），不重复打开。
+ */
+export function openAttachmentPreviewSidePane(
+  current: WorkspaceSidePaneState | null,
+  options: OpenScopedAttachmentPreviewSideTabRequest & { workspaceKey: string },
+): WorkspaceSidePaneState {
+  const identity =
+    options.source.kind === "sent"
+      ? ["sent", options.source.sessionId, options.source.ref]
+      : ["composer", options.source.attachmentId];
+  const id = ["attachment-preview", options.workspaceKey, ...identity]
+    .map(encodeSidePaneTabIdPart)
+    .join(":");
+  const existing = current?.tabs.find((tab) => tab.id === id);
+  if (existing) return activateSidePaneTab(current, existing);
+  return activateSidePaneTab(current, {
+    ...options,
+    id,
+    type: "attachment-preview",
+    openedAt: Date.now(),
+  });
 }
 
-export function getVisibleSidePaneTabs(
-  tabs: WorkspaceSidePaneTab[],
+export function selectSidePaneTabsForScope(
+  current: WorkspaceSidePaneState | null,
   scope: SidePaneVisibilityScope,
-): WorkspaceSidePaneTab[];
-export function getVisibleSidePaneTabs(
-  current: WorkspaceSidePaneState | null,
-  parentSessionId: string | null,
-): WorkspaceSidePaneTab[];
-export function getVisibleSidePaneTabs(
-  input: WorkspaceSidePaneTab[] | WorkspaceSidePaneState | null,
-  scopeOrParent: SidePaneVisibilityScope | string | null,
-): WorkspaceSidePaneTab[] {
-  if (Array.isArray(input)) {
-    return getVisibleSidePaneTabsByScope(input, scopeOrParent as SidePaneVisibilityScope);
-  }
-  const parentSessionId = scopeOrParent as string | null;
-  return input?.tabs.filter((tab) => isSidePaneTabVisibleForParent(tab, parentSessionId)) ?? [];
-}
-
-function selectSidePaneTabsForParent(
-  current: WorkspaceSidePaneState | null,
-  parentSessionId: string | null,
   preferredTabId?: string | null,
 ): WorkspaceSidePaneState | null {
   if (!current) return null;
-  const visibleTabs = getVisibleSidePaneTabs(current, parentSessionId);
+  const visibleTabs = getVisibleSidePaneTabs(current.tabs, scope);
   if (visibleTabs.length === 0) {
     return current.activeTabId === "" ? current : { ...current, activeTabId: "" };
   }
@@ -1974,40 +2445,24 @@ function selectSidePaneTabsForParent(
     : current;
 }
 
-export function closeVisibleOtherSidePaneTabs(
+/** 关闭时只处理已选中的 id，避免异步 authority 返回后误关新打开的标签。 */
+export function closeSidePaneTabs(
   current: WorkspaceSidePaneState | null,
-  tabId: string,
-  parentSessionId: string | null,
-): WorkspaceSidePaneState | null {
-  if (!current) return null;
-  const visibleTabs = getVisibleSidePaneTabs(current, parentSessionId);
-  const target = visibleTabs.find((tab) => tab.id === tabId);
-  if (!target) return current;
-  const closingIds = new Set(visibleTabs.filter((tab) => tab.id !== tabId).map((tab) => tab.id));
-  return {
-    tabs: current.tabs.filter((tab) => !closingIds.has(tab.id)),
-    activeTabId: target.id,
-  };
-}
-
-export function closeVisibleSidePaneTabs(
-  current: WorkspaceSidePaneState | null,
-  parentSessionId: string | null,
-): WorkspaceSidePaneState | null {
-  if (!current) return null;
-  const closingIds = new Set(getVisibleSidePaneTabs(current, parentSessionId).map((tab) => tab.id));
-  const tabs = current.tabs.filter((tab) => !closingIds.has(tab.id));
-  return tabs.length === 0 ? null : { tabs, activeTabId: "" };
-}
-
-export function closeSidePaneTabForParent(
-  current: WorkspaceSidePaneState | null,
-  tabId: string,
-  parentSessionId: string | null,
+  tabIds: readonly string[],
+  scope: SidePaneVisibilityScope,
   preferredTabId?: string | null,
 ): WorkspaceSidePaneState | null {
-  const next = closeSidePaneTab(current, tabId);
-  return selectSidePaneTabsForParent(next, parentSessionId, preferredTabId);
+  const next = tabIds.reduce(closeSidePaneTab, current);
+  return selectSidePaneTabsForScope(next, scope, preferredTabId);
+}
+
+export function closeSidePaneTabForScope(
+  current: WorkspaceSidePaneState | null,
+  tabId: string,
+  scope: SidePaneVisibilityScope,
+  preferredTabId?: string | null,
+): WorkspaceSidePaneState | null {
+  return closeSidePaneTabs(current, [tabId], scope, preferredTabId);
 }
 
 export function closeSidePaneTab(
@@ -2040,6 +2495,31 @@ export function closeSidePaneTab(
     tabs: nextTabs,
     activeTabId: nextTabs[fallbackIndex]!.id,
   };
+}
+
+export function closeOtherSidePaneTabs(
+  current: WorkspaceSidePaneState | null,
+  tabId: string,
+): WorkspaceSidePaneState | null {
+  if (!current) {
+    return null;
+  }
+
+  const targetTab = current.tabs.find((tab) => tab.id === tabId);
+  if (!targetTab || current.tabs.length <= 1) {
+    return current;
+  }
+
+  return {
+    // 交互说明：右键“关闭其他标签”以当前被操作的 tab 为保留对象，
+    // 即使它原本不是激活项，也要同步激活，避免内容区指向一个已被移除的 activeTabId。
+    tabs: [targetTab],
+    activeTabId: targetTab.id,
+  };
+}
+
+export function closeAllSidePaneTabs(): WorkspaceSidePaneState | null {
+  return null;
 }
 
 export function setActiveSidePaneTab(
@@ -2171,11 +2651,17 @@ export function toggleBrowserSidePane(
   });
 }
 
+/** 普通 Git 与显式轮次 Review 共用关闭语义，目录 Review 仍走激活普通 Git。 */
+export function shouldCloseGitSidePaneOnToggle(current: WorkspaceSidePaneState | null): boolean {
+  const activeTab = getActiveSidePaneTab(current);
+  return activeTab?.type === "git" && !activeTab.repositorySource;
+}
+
 export function toggleGitSidePane(
   current: WorkspaceSidePaneState | null,
 ): WorkspaceSidePaneState | null {
   const activeTab = getActiveSidePaneTab(current);
-  if (activeTab?.type === "git") {
+  if (activeTab && shouldCloseGitSidePaneOnToggle(current)) {
     return closeSidePaneTab(current, activeTab.id);
   }
 
@@ -2223,4 +2709,24 @@ export function openBackgroundBashSidePane(
       openedAt: Date.now(),
     },
   );
+}
+
+export function activateNewTabSidePane(
+  current: WorkspaceSidePaneState | null,
+): WorkspaceSidePaneState {
+  return activateSidePaneTab(current, { id: createUuid(), type: "new-tab", openedAt: Date.now() });
+}
+
+/** 展开面板始终有真实标签；只为当前对话补入口，不改变其他对话的标签。 */
+export function ensureSidePaneTab(
+  current: WorkspaceSidePaneState | null,
+  scope: SidePaneVisibilityScope,
+): WorkspaceSidePaneState {
+  if (current && getVisibleSidePaneTabs(current.tabs, scope).length > 0) return current;
+  return activateSidePaneTab(current, {
+    id: createUuid(),
+    type: "new-tab",
+    openedAt: Date.now(),
+    ...scope,
+  });
 }

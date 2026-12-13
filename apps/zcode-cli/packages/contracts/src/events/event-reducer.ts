@@ -52,6 +52,7 @@ import {
   applyBackgroundTaskStarted,
   applyBackgroundTaskUpdated,
   applyCompactBoundary,
+  applyResumedSubagentSpawned,
   applyStreamRecoveryAnchorCreated,
   applyStreamingToolLedgerUpdate,
   initialSessionProjection,
@@ -352,6 +353,8 @@ export class EventReducer {
         source: payload.source ?? existing?.source,
         inputPresentation: payload.inputPresentation ?? existing?.inputPresentation,
         intent: payload.intent ?? existing?.intent,
+        // 编辑事件不是重新准入；未携带身份时保留原 automation attribution。
+        automationId: payload.automationId ?? existing?.automationId,
         toolDisallowlist: payload.toolDisallowlist ?? existing?.toolDisallowlist,
         // editQueueItem 会以同 id 重发 queued 事件；编辑不是重新 admission，
         // 必须保留原排队时间和数组位置，否则 runtime 冷重建会把它移到队尾。
@@ -514,6 +517,9 @@ export class EventReducer {
       return applyBackgroundTaskCompleted(p, payload, e.timestamp);
     },
 
+    // SendMessage 恢复的后台子代理以它开始这次运行（07-subagent.md「SendMessage 当前范围」）。
+    [EventTypes.SubagentSpawned]: (p, e) => applyResumedSubagentSpawned(p, e.payload, e.timestamp),
+
     [EventTypes.PermissionRequested]: (p, e) => {
       const payload = e.payload as PermissionRequestedPayload;
       const newPending: PendingPermission = {
@@ -522,6 +528,7 @@ export class EventReducer {
         requestId: payload.requestId,
         toolCallId: payload.toolCallId,
         toolName: payload.toolName,
+        ...(payload.approvalMode ? { approvalMode: payload.approvalMode } : {}),
         ...(payload.suggestedPermissionUpdates
           ? { suggestedPermissionUpdates: payload.suggestedPermissionUpdates }
           : {}),

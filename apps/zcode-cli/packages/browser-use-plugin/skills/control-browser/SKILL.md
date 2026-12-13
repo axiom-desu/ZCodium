@@ -15,12 +15,13 @@ The browser registry is driven from the Node REPL MCP `js` tool. In this environ
 
 ## Bootstrap every JavaScript call
 
-The `browser-client` module is the browser entry point and is available at `scripts/browser-client.mjs` under this plugin's root. Resolve that root only from `process.env.ZCODE_PLUGIN_ROOT`, then convert the joined path with `pathToFileURL`. Never derive the plugin root from this skill's base directory or leave a synthetic root placeholder for the model to resolve. If the host root is unavailable or the resolved module cannot be imported, stop and report the exact setup error.
+The `browser-client` module is the browser entry point and is available at `scripts/browser-client.mjs` under this plugin's root. Resolve that root only from `process.env.ZCODE_PLUGIN_ROOT` (with `CLAUDE_PLUGIN_ROOT` as a compatibility fallback), then convert the joined path with `pathToFileURL`. Never derive the plugin root from this skill's base directory or leave a synthetic root placeholder for the model to resolve. If the host root is unavailable or the resolved module cannot be imported, stop and report the exact setup error.
 
 Initialize at the start of every `mcp__node_repl__js` call that uses the browser. The bootstrap deliberately does not select a backend; apply the user's existing backend choice or the selection rules below after setup.
 
 ```js
-const browserPluginRoot = process.env.ZCODE_PLUGIN_ROOT;
+const browserPluginRoot =
+  process.env.ZCODE_PLUGIN_ROOT ?? process.env.CLAUDE_PLUGIN_ROOT;
 if (!browserPluginRoot) {
   throw new Error("Browser plugin root is unavailable in the node_repl host");
 }
@@ -35,7 +36,7 @@ await setupBrowserRuntime({ globals: globalThis });
 
 Run setup and all later browser calls through `mcp__node_repl__js`, passing JavaScript as the `code` argument. The tool has no `command` parameter.
 
-Backend types are `iab`, `extension`, and `cdp`; Playwright is a tab API surface, not a backend. Always use `await agent.browsers.list()` as the availability source. Desktop normally reports IAB; a CLI explicitly started with `--browser-use=headless` reports managed Chromium as `cdp`. Headless is a CDP launch mode, not a backend type. Never claim Chrome extension or CDP support when that descriptor is absent, and never silently substitute IAB after the user explicitly selected another backend.
+Backend types are `iab`, `extension`, and `cdp`; Playwright is a tab API surface, not a backend. Always use `await agent.browsers.list()` as the availability source. Desktop normally reports IAB, and also reports one `extension` browser for each of the user's own Chrome or Edge profiles connected through the ZCode Browser Bridge extension; its `metadata.browserName` (`Google Chrome`, `Microsoft Edge`) says which browser it is, and it uses that browser's profile and sign-ins. A CLI explicitly started with `--browser-use=headless` reports managed Chromium as `cdp`. Headless is a CDP launch mode, not a backend type. Never claim Chrome extension or CDP support when that descriptor is absent, and never silently substitute IAB after the user explicitly selected another backend.
 
 User-facing progress should stay non-technical: describe it as "opening the browser" / "checking the page", not "Node REPL", "CDP", or "webview".
 
@@ -54,6 +55,19 @@ If the user explicitly asks for ZCode's in-app browser:
 const browser = await agent.browsers.get("iab");
 nodeRepl.write(await browser.documentation());
 ```
+
+If the user explicitly asks to use their own Chrome or Edge (or a task needs a site they are signed in to there and they agreed) and discovery advertises a matching `extension` browser, select it by browser name (`Google Chrome` or `Microsoft Edge`):
+
+```js
+const infos = await agent.browsers.list();
+const target = infos.find(
+  (info) => info.type === "extension" && info.metadata?.browserName === "Google Chrome",
+);
+const browser = await agent.browsers.get(target.id);
+nodeRepl.write(await browser.documentation());
+```
+
+If the user asks for their Chrome or Edge but discovery has no matching `extension` browser, say that it is not connected and point them to Settings → Browser Use → Default browser (Chinese UI: 设置 → 浏览器控制 → 默认浏览器). Do not open the in-app browser or the other browser instead.
 
 If the user explicitly asks for the CLI-managed headless browser and discovery advertises `cdp`:
 
@@ -76,11 +90,13 @@ const browser = await agent.browsers.getDefault();
 nodeRepl.write(await browser.documentation());
 ```
 
-Do not slice, truncate, or summarize it. Only if the tool output itself reports truncation may you read it in smaller chunks. It documents every default method, the Playwright DOM snapshot→locator workflow, the snapshot-ref, `cua`, and `dom_cua` escape-hatch paths, and safety rules. Screenshot instructions are intentionally lookup-only and must not be loaded unless the visual branch below applies.
+Do not slice, truncate, or summarize it. Only if the tool output itself reports truncation may you read it in smaller chunks. It documents every default method, the Playwright DOM snapshot→locator workflow, the ref/cua/dom_cua compatibility paths, and safety rules. Screenshot instructions are intentionally lookup-only and must not be loaded unless the visual branch below applies.
+
+`getForUrl()` and `getDefault()` follow the user's "Default browser" setting. When it is Chrome or Edge, they select only that browser's `extension` (local URLs too), and throw `backend_unavailable` if it is not connected. Then tell the user to connect it as described above and stop; do not switch to the in-app browser or the other browser unless the user explicitly asks for it.
 
 ## Core workflow
 
-1. Start every browser `js` call with the bootstrap, then assign the selected backend to a local `browser` binding. If the user explicitly asks for ZCode's in-app browser, use `const browser = await agent.browsers.get("iab")`. If they explicitly ask for Chrome, use `await agent.browsers.get("extension")` only when the runtime advertises it. For an unspecified target URL use `await agent.browsers.getForUrl(url)`; with no URL/backend preference use `await agent.browsers.getDefault()`.
+1. Start every browser `js` call with the bootstrap, then assign the selected backend to a local `browser` binding. If the user explicitly asks for ZCode's in-app browser, use `const browser = await agent.browsers.get("iab")`. If they explicitly ask for Chrome or Edge, use `await agent.browsers.get(id)` with the matching `extension` browser's id only when the runtime advertises it. For an unspecified target URL use `await agent.browsers.getForUrl(url)`; with no URL/backend preference use `await agent.browsers.getDefault()`.
 2. `browser.tabs.new()` automatically opens and activates the IAB pane so the user can see browser use. Use the advertised visibility capability only when the task explicitly needs to hide the pane or show it again.
 3. At the start of every logical tab operation batch, make a dedicated JS call whose result is the complete
    `await browser.tabs.list()` array, so the model sees all current ids, URLs, titles, and the active marker. Only in
@@ -94,7 +110,7 @@ Do not slice, truncate, or summarize it. Only if the tool output itself reports 
 4. If the task names a new URL, prefer the reuse-aware entry: `await agent.browsers.open(url)` reuses an existing
    same-site controlled tab (same hostname), activates it so the user sees it, and navigates in place, instead of
    stacking a new tab on every navigation. Only when the task genuinely needs a parallel independent tab, create one
-   explicitly and follow this navigation sequence:
+   explicitly and use this navigation sequence:
 
    ```js
    const tab = await browser.tabs.new();
@@ -149,9 +165,10 @@ string id, recover the same verified tab before every status/cancel batch, and p
 - `tab.dom_cua.*` — node path (`node_id` comes from `get_visible_dom()`): `click({node_id})`, `double_click({node_id})`, `scroll({node_id?,x,y})`, `keypress({keys})`, and `type({text})` after focusing the target.
 - `tab.playwright.waitForTimeout(timeoutMs)` — fixed wait for the rare case where no concrete
   page state can be observed yet. `timeoutMs` must be a non-negative integer. Do not call
-  `tab.waitForTimeout(...)`; that root-level API does not exist in this runtime. Prefer a targeted wait or fresh `domSnapshot()`
+  `tab.waitForTimeout(...)`; that root-level API does not exist. Prefer a targeted wait or fresh `domSnapshot()`
   over routine sleeps.
-- `tab.playwright.getByRole/getByText/getByLabel/getByPlaceholder/getByTestId/locator` — lazy locator builders. Prefer these when a targeted state wait or a strict DOM action is clearer than a
+- `tab.playwright.getByRole/getByText/getByLabel/getByPlaceholder/getByTestId/locator` — lazy
+  locator builders. Prefer these when a targeted state wait or a strict DOM action is clearer than a
   snapshot ref. Common terminal methods include `click`, `dblclick`, `fill`, `type`, `press`, `check`,
   `uncheck`, `selectOption`, `waitFor`, `count`, `allTextContents`, `textContent`, `innerText`,
   `getAttribute`, `isVisible`, `isEnabled`, `evaluate`, and `downloadMedia`.
@@ -161,7 +178,7 @@ string id, recover the same verified tab before every status/cancel batch, and p
 - `goto()` accepts `http:`, `https:`, and exact `about:blank`. `file:`, other `about:*`, `data:`, and
   `javascript:` targets are not navigable. A `file:` URL may still be used only as a `getForUrl()` backend-selection
   hint when multiple backends exist.
-- `networkidle` is present in the shared type but is rejected by every ZCode browser backend. For
+- `networkidle` is present in the shared type but is rejected by the IAB backend. For
   `expectNavigation(...)`, pass an expected `url` when the action must prove a new navigation; without `url`, an
   already-loaded old page can satisfy the load-state waiter.
 

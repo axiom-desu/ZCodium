@@ -1,6 +1,8 @@
 /* oxlint-disable eslint(max-lines) -- Coding Plan webview 容器集中维护凭据注入、购买完成回传、三方支付导航和错误兜底。 */
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { createPortal } from "react-dom";
 import { ExternalLinkIcon, RefreshCwIcon } from "lucide-react";
+import { useServices } from "@/hooks/useServices.js";
 import { usePlatform } from "@/hooks/usePlatform.js";
 import { RENDERER_ZCODE_ENDPOINT_URLS } from "@/lib/rendererZCodeEndpoint.js";
 import { logger } from "@/logger.js";
@@ -19,7 +21,6 @@ import {
   createCodingPlanCredentialClearScript,
   createCodingPlanLangInjectionScript,
   createCodingPlanScrollbarHideScript,
-  getCodingPlanCredentialKeys,
   isTrustedCodingPlanEmbeddedWebviewUrl,
   resolveCodingPlanEmbeddedOrigin,
   resolveCodingPlanWebsiteProvider,
@@ -31,13 +32,12 @@ import {
 import {
   CodingPlanWebviewChannels,
   type CodingPlanPurchaseCompletePayload,
+  ZCODE_ENV,
   ZCODE_VERSION,
+  toZhOrEnLocale,
 } from "@zcode/shared";
 
 interface CodingPlanEmbeddedWebviewDialogProps {
-  credentialService: {
-    load(key: string): Promise<string | null>;
-  };
   onOpenChange: (open: boolean) => void;
   open: boolean;
   onOpenResult?: (opened: boolean) => void;
@@ -45,6 +45,8 @@ interface CodingPlanEmbeddedWebviewDialogProps {
   funnelContext?: CodingPlanFunnelContext | null;
   audience?: CodingPlanPurchaseAudience;
   teamPlanKey?: string | null;
+  /** 加油包与套餐共用官网支付壳，只切换业务入口。 */
+  creditsTab?: "purchase" | "history";
   /**
    * 官网页购买成功后的回调。
    *
@@ -57,6 +59,7 @@ interface CodingPlanEmbeddedWebviewDialogProps {
 }
 
 interface CodingPlanWebviewImportMetaEnv {
+  DEV?: boolean;
   VITE_CODING_PLAN_WEBVIEW_ORIGIN?: string;
   VITE_ZCODE_E2E_STORE_BRIDGE?: string;
 }
@@ -73,25 +76,31 @@ function readCodingPlanWebviewImportMetaEnv(): CodingPlanWebviewImportMetaEnv {
 }
 
 export function CodingPlanEmbeddedWebviewDialog({
-  credentialService,
   onOpenChange,
   open,
   providerId,
   funnelContext,
   audience,
   teamPlanKey,
+  creditsTab,
   onPurchaseComplete,
   onOpenResult,
 }: CodingPlanEmbeddedWebviewDialogProps) {
   const { intl, locale } = useZCodeIntl();
+  const { oauthService } = useServices();
+  const authGeneration = useRef(0);
   const platform = usePlatform();
   const theme = useZCodeStoreWithDefault((state) => state.theme, "zai-dark");
   const userId = useZCodeStoreWithDefault((state) => state.user?.id ?? null, null);
   const webviewRef = useRef<ElectronWebviewTag | null>(null);
+  const onOpenChangeRef = useRef(onOpenChange);
+  onOpenChangeRef.current = onOpenChange;
+  const expectedProviderRef = useRef(resolveCodingPlanWebsiteProvider(providerId));
+  expectedProviderRef.current = resolveCodingPlanWebsiteProvider(providerId);
   const onOpenResultRef = useRef(onOpenResult);
   onOpenResultRef.current = onOpenResult;
-  // 当前 locale 作为 webview 语言 hint / 注入值；Locale 与 CodingPlanWebviewLocale 同构。
-  const webviewLocale = locale;
+  // 当前 locale 作为 webview 语言 hint / 注入值。官网只有中英两套，非中文界面语言走英文。
+  const webviewLocale = toZhOrEnLocale(locale);
   const webviewCleanupRef = useRef<(() => void) | null>(null);
   // webview 是否已 dom-ready：executeJavaScript 只在 ready 后调用，
   // 否则会抛 "WebView must be attached to the DOM and dom-ready emitted"。
@@ -123,9 +132,11 @@ export function CodingPlanEmbeddedWebviewDialog({
   const computedWebviewUrl = useMemo(() => {
     const env = readCodingPlanWebviewImportMetaEnv();
     const origin = resolveCodingPlanEmbeddedOrigin({
+      dev: env.DEV === true,
       endpointOrigin: RENDERER_ZCODE_ENDPOINT_URLS.origin,
       e2eStoreBridgeEnabled: env.VITE_ZCODE_E2E_STORE_BRIDGE === "1",
       overrideOrigin: env.VITE_CODING_PLAN_WEBVIEW_ORIGIN,
+      zcodeEnv: ZCODE_ENV,
     });
     // URL 带 ?lang= hint 让官网首屏就有正确语言，避免注入前的英文闪烁。
     // 同步带 ?theme= hint，避免官网 SSR 默认 dark 在 App 浅色主题下首帧闪烁。
@@ -136,8 +147,9 @@ export function CodingPlanEmbeddedWebviewDialog({
       theme: embeddedTheme,
       audience,
       teamPlanKey,
+      creditsTab,
     });
-  }, [audience, embeddedTheme, provider, teamPlanKey, webviewLocale]);
+  }, [audience, creditsTab, embeddedTheme, provider, teamPlanKey, webviewLocale]);
   if (open && frozenWebviewUrlRef.current === null) {
     // theme=system 会随 OS 自动切换，若 src 跟着变化会重载正在授权的 PayPal 页面。
     // Dialog 一次打开生命周期只固定首帧 hint，运行时 theme 仍通过 auth 注入脚本同步给官网。
@@ -152,6 +164,7 @@ export function CodingPlanEmbeddedWebviewDialog({
       if (!webview) {
         return;
       }
+      const generation = ++authGeneration.current;
       setAuthError(null);
       try {
         const env = readCodingPlanWebviewImportMetaEnv();
@@ -166,29 +179,45 @@ export function CodingPlanEmbeddedWebviewDialog({
           await webview.executeJavaScript(createCodingPlanCredentialClearScript(), true);
           return;
         }
-        const keys = getCodingPlanCredentialKeys(provider);
-        const [values, deviceMid] = await Promise.all([
-          Promise.all(keys.map((key) => credentialService.load(key))),
+        // 持久分区先撤销旧会话，再等待 Host 的原子快照，避免多个单键读取拼接账号。
+        await webview.executeJavaScript(createCodingPlanCredentialClearScript(), true);
+        const [session, deviceMid] = await Promise.all([
+          oauthService.getWebsiteSession(),
           Promise.resolve()
             .then(() => platform.getDeviceId())
             .catch(() => null),
         ]);
-        const credentials: CodingPlanEmbeddedCredentials =
-          provider === "zai"
-            ? {
-                zaiAccessToken: values[0],
-                zcodeJwtToken: values[1],
-              }
-            : {
-                bigmodelAccessToken: values[0],
-                // BigModel OAuth callback 同样会落盘 zcode JWT；官网用它在
-                // zcode-plan 域查 billing/balance 判定 Start Plan 状态。
-                zcodeJwtToken: values[1],
-              };
+        const current = await oauthService.getAccountAvailability();
+        if (
+          generation !== authGeneration.current ||
+          webviewRef.current !== webview ||
+          webview.getURL() !== currentUrl ||
+          !webviewReadyRef.current
+        )
+          return;
+        if (
+          current.userId !== (session?.userId ?? null) ||
+          current.loginProvider !== (session?.loginProvider ?? null) ||
+          (session && current.sessionRevision !== session.sessionRevision)
+        ) {
+          // 资料补全也可能推进代次；拒绝旧材料后显示已有重试入口，不能静默停在空白页。
+          throw new Error("OAuth session changed during website handoff");
+        }
+        const credentials: CodingPlanEmbeddedCredentials = {
+          zcodeJwtToken: session?.zcodeJwtToken,
+          zaiAccessToken:
+            session?.loginProvider === "zai" && provider === "zai"
+              ? session.legacyOAuthToken
+              : null,
+          bigmodelAccessToken:
+            session?.loginProvider === "bigmodel" && provider === "bigmodel"
+              ? session.legacyOAuthToken
+              : null,
+        };
         const reportContext = buildCodingPlanEmbeddedReportContext({
           funnelContext,
           deviceMid,
-          userId,
+          userId: session?.userId,
           appVersion: ZCODE_VERSION,
         });
         const script = createCodingPlanAuthInjectionScript({
@@ -197,6 +226,8 @@ export function CodingPlanEmbeddedWebviewDialog({
           theme: embeddedTheme,
           locale: webviewLocale,
           reportContext,
+          loginProvider: session?.loginProvider ?? null,
+          expectedUrl: currentUrl,
         });
         // webview 使用持久 partition，provider/account 切换时不能让旧 token
         // 短暂残留在 localStorage 里被官网首屏逻辑读到。注入前先清敏感 key，再写当前凭据。
@@ -207,6 +238,7 @@ export function CodingPlanEmbeddedWebviewDialog({
       } catch (error) {
         // WebView 和 App renderer 是不同存储分区，官网页不能直接读 App credentialService。
         // 注入失败时必须给出可重试状态，否则页面会停留在未登录/骨架态且用户无法恢复。
+        if (generation !== authGeneration.current) return;
         setAuthError(error instanceof Error ? error.message : String(error));
         logger.warn("[CodingPlanEmbeddedWebviewDialog] 注入购买凭据失败", {
           provider,
@@ -214,7 +246,7 @@ export function CodingPlanEmbeddedWebviewDialog({
         });
       }
     },
-    [credentialService, embeddedTheme, funnelContext, platform, provider, userId, webviewLocale],
+    [oauthService, embeddedTheme, funnelContext, platform, provider, webviewLocale],
   );
 
   // App locale 运行时变化时，对已 dom-ready 的 webview 注入 lang 更新脚本，
@@ -232,9 +264,18 @@ export function CodingPlanEmbeddedWebviewDialog({
     });
   }, [open, webviewLocale]);
 
+  injectAuthRef.current = injectAuth;
   useEffect(() => {
-    injectAuthRef.current = injectAuth;
-  }, [injectAuth]);
+    const subscription = oauthService.onDidChangeSession(() => {
+      ++authGeneration.current;
+      if (webviewReadyRef.current) void injectAuthRef.current(webviewRef.current);
+    });
+    return () => subscription.dispose();
+  }, [oauthService]);
+  useEffect(() => {
+    if (open && webviewReadyRef.current) void injectAuthRef.current(webviewRef.current);
+    // 用户变化应触发重新注入，放在 effect 依赖而非没有读取 userId 的 callback 中。
+  }, [open, injectAuth, userId]);
 
   const syncNavigationState = useCallback((webview: ElectronWebviewTag | null) => {
     if (!webview) {
@@ -308,11 +349,16 @@ export function CodingPlanEmbeddedWebviewDialog({
         void injectAuthRef.current(element);
         onOpenResultRef.current?.(true);
       };
-      const handleDidStartLoading = () => {
-        // 新导航开始：重置 ready，避免在未 ready 的页面上 executeJavaScript。
+      const handleDocumentNavigation = () => {
+        // 页内 history 导航也触发 did-start-loading，却没有新的 dom-ready。
+        // 只在主文档真正替换时作废注入，否则清完旧凭据后会永远等不到新凭据。
+        ++authGeneration.current;
         webviewReadyRef.current = false;
         setAuthError(null);
         setLoadError(null);
+        syncNavigationState(element);
+      };
+      const handleDidStartLoading = () => {
         setNavigationState((current) => ({ ...current, isLoading: true }));
       };
       const handleDidStopLoading = () => {
@@ -353,15 +399,26 @@ export function CodingPlanEmbeddedWebviewDialog({
       // 发回购买完成信号（zcode:coding-plan-purchase-complete）。
       // 参照 useEmbeddedBrowserWheelChain.ts 的 ipc-message handler 模式。
       const handleIpcMessage = (event: ElectronWebviewIpcMessageEvent) => {
+        if (
+          !isTrustedCodingPlanEmbeddedWebviewUrl(element.getURL(), {
+            e2eStoreBridgeEnabled:
+              readCodingPlanWebviewImportMetaEnv().VITE_ZCODE_E2E_STORE_BRIDGE === "1",
+          })
+        )
+          return;
+        if (event.channel === CodingPlanWebviewChannels.Close) {
+          onOpenChangeRef.current(false);
+          return;
+        }
         if (event.channel !== CodingPlanWebviewChannels.PurchaseComplete) {
           return;
         }
         const raw = event.args[0] as CodingPlanPurchaseCompletePayload | undefined;
-        if (raw?.provider !== "zai" && raw?.provider !== "bigmodel") {
+        if (raw?.provider !== expectedProviderRef.current) {
           // payload 不合法，忽略，避免伪造或脏数据触发刷新。
           logger.warn("[CodingPlanEmbeddedWebviewDialog] 收到非法的购买完成 payload", {
             channel: event.channel,
-            args: event.args,
+            providerMatches: raw?.provider === expectedProviderRef.current,
           });
           return;
         }
@@ -375,7 +432,7 @@ export function CodingPlanEmbeddedWebviewDialog({
       element.addEventListener("dom-ready", handleDomReady);
       element.addEventListener("did-start-loading", handleDidStartLoading);
       element.addEventListener("did-stop-loading", handleDidStopLoading);
-      element.addEventListener("did-navigate", handleNavigation);
+      element.addEventListener("did-navigate", handleDocumentNavigation);
       element.addEventListener("did-navigate-in-page", handleNavigation);
       element.addEventListener("did-fail-load", handleDidFailLoad);
       element.addEventListener("render-process-gone", handleRenderProcessGone);
@@ -383,18 +440,19 @@ export function CodingPlanEmbeddedWebviewDialog({
       // React effect 绑定可能晚于 <webview> 首轮 dom-ready。
       // ref 挂载时立即绑定 Electron 事件，确保 executeJavaScript 只在 dom-ready 之后发生。
       webviewCleanupRef.current = () => {
+        ++authGeneration.current;
         webviewReadyRef.current = false;
         element.removeEventListener("dom-ready", handleDomReady);
         element.removeEventListener("did-start-loading", handleDidStartLoading);
         element.removeEventListener("did-stop-loading", handleDidStopLoading);
-        element.removeEventListener("did-navigate", handleNavigation);
+        element.removeEventListener("did-navigate", handleDocumentNavigation);
         element.removeEventListener("did-navigate-in-page", handleNavigation);
         element.removeEventListener("did-fail-load", handleDidFailLoad);
         element.removeEventListener("render-process-gone", handleRenderProcessGone);
         element.removeEventListener("ipc-message", handleIpcMessage);
       };
     },
-    [syncNavigationState],
+    [provider, syncNavigationState],
   );
 
   useEffect(() => {
@@ -434,14 +492,20 @@ export function CodingPlanEmbeddedWebviewDialog({
 
   const pageContentWidthClass = "max-w-5xl";
 
-  return (
+  // Bugfix：对话额度横幅渲染在输入区的动画层里，该层带 transform / will-change，
+  // 会成为 fixed 子元素的包含块，购买页只铺满输入区。挂到 body 后各入口都按窗口定位。
+  return createPortal(
     <section
       data-testid="coding-plan-upgrade-surface"
       className="fixed inset-0 z-50 flex flex-col overflow-hidden bg-background pt-12 text-foreground"
     >
       <div className="flex min-h-0 flex-1 flex-col overflow-y-auto [scrollbar-width:none] [&::-webkit-scrollbar]:hidden">
         <EmbeddedWebsiteHeader
-          title={intl.formatMessage({ id: "settings.modelProvider.codingPlan.webview.title" })}
+          title={intl.formatMessage({
+            id: creditsTab
+              ? "codingPlan.credits.title"
+              : "settings.modelProvider.codingPlan.webview.title",
+          })}
           loading={navigationState.isLoading}
           canGoBack={navigationState.canGoBack}
           canGoForward={navigationState.canGoForward}
@@ -512,7 +576,8 @@ export function CodingPlanEmbeddedWebviewDialog({
           />
         </main>
       </div>
-    </section>
+    </section>,
+    document.body,
   );
 }
 

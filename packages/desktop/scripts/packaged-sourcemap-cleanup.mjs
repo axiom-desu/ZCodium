@@ -5,7 +5,6 @@ import {
   readdirSync,
   readFileSync,
   rmSync,
-  statSync,
   unlinkSync,
   writeFileSync,
 } from "node:fs";
@@ -29,14 +28,14 @@ function walkFiles(rootDir, visitor) {
     return;
   }
 
-  for (const entry of readdirSync(rootDir)) {
-    const entryPath = resolve(rootDir, entry);
-    const stat = statSync(entryPath);
-    if (stat.isDirectory()) {
+  // ASAR 解包可能带依赖自引用等符号链接。只处理真实条目，避免循环，也不改写包外目标。
+  for (const entry of readdirSync(rootDir, { withFileTypes: true })) {
+    const entryPath = resolve(rootDir, entry.name);
+    if (entry.isDirectory()) {
       walkFiles(entryPath, visitor);
       continue;
     }
-    if (stat.isFile()) {
+    if (entry.isFile()) {
       visitor(entryPath);
     }
   }
@@ -83,6 +82,7 @@ export async function cleanupPackagedSourcemaps({
   runTimedSync,
   runTimedAsync,
   replaceAppAsarFromStaging,
+  pruneStagingDirectory = null,
   logger = console,
 }) {
   if (existsSync(appAsarPath)) {
@@ -94,7 +94,17 @@ export async function cleanupPackagedSourcemaps({
       );
       const stripSummary = stripSourceMappingUrlCommentsInDirectory(stagingDir);
       const mapSummary = removeSourceMapFilesInDirectory(stagingDir);
-      if (stripSummary.referencesRemoved > 0 || mapSummary.filesRemoved > 0) {
+      const pruneSummary = pruneStagingDirectory ? await pruneStagingDirectory(stagingDir) : null;
+      if (
+        stripSummary.referencesRemoved > 0 ||
+        mapSummary.filesRemoved > 0 ||
+        (pruneSummary?.packagesRemoved ?? 0) > 0
+      ) {
+        if (pruneSummary?.packagesRemoved > 0) {
+          logger.log(
+            `[afterPack] removed incompatible platform packages count=${pruneSummary.packagesRemoved}: ${pruneSummary.removedNames.join(", ")}`,
+          );
+        }
         logger.log(
           `[afterPack] stripped sourceMappingURL references=${stripSummary.referencesRemoved} files=${stripSummary.filesChanged} maps=${mapSummary.filesRemoved}`,
         );

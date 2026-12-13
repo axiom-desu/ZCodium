@@ -16,6 +16,13 @@ export interface ControlledViewWebContents {
    * 由 browserGuestManager wire 到 `guest.executeJavaScript(script, true)`（userGesture=true，与 element-picker 一致）。
    */
   executeJavaScript(script: string): Promise<unknown>;
+  sendInputEvent(event: ControlledViewKeyInputEvent): void;
+}
+
+export interface ControlledViewKeyInputEvent {
+  type: "keyDown" | "keyUp" | "char";
+  keyCode: string;
+  modifiers?: Array<"alt" | "control" | "meta" | "shift">;
 }
 
 export interface ControlledViewCdp {
@@ -44,6 +51,12 @@ export interface ControlledView {
     base64Png: string,
     target: { height: number; width: number },
   ) => Promise<string | undefined> | string | undefined;
+  /**
+   * 键盘事件统一走 CDP `Input.dispatchKeyEvent`。内置浏览器的 guest 与 ZCode 宿主共用窗口焦点，
+   * 只能用 sendInputEvent；Chrome 扩展 tab 是独立的浏览器标签页，CDP 键盘事件直接投给该 tab，
+   * 也没有可用的 sendInputEvent。
+   */
+  dispatchKeysViaCdp?: boolean;
 }
 
 export interface BrowserPoint {

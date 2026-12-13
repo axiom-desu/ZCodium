@@ -37,12 +37,15 @@ import {
   resolveCodingPlanEntitlementState,
 } from "@/settings/model-provider-section/providerFamilyConnectionVisibility.js";
 
+const NO_FAMILIES: readonly ProviderFamilyDomain[] = [];
+
 interface PresetProviderWithConfig extends PresetProviderSpec {
   provider: ProviderSettingsFormProvider | null;
 }
 
 interface UseModelProviderNavigationOptions {
   presetProviders: PresetProviderWithConfig[];
+  includeOfficialAccountPlans?: boolean;
   modelProviders: ProviderSettingsFormProvider[];
   /**
    * 当前账号明确有权益的 Provider。缺省等价于尚无账号权益；生产设置页始终显式传入。
@@ -52,6 +55,9 @@ interface UseModelProviderNavigationOptions {
   displayOrder?: ProviderOrderView;
   codingPlanEntitlements?: Partial<Record<string, CodingPlanEntitlementState>>;
   providerFamilyDomain?: ProviderFamilyDomain | null;
+  /** Start 所属家族；国内登录未关联时 providerFamilyDomain 为空，仍由登录渠道确定唯一 Start。 */
+  startPlanFamilyDomain?: ProviderFamilyDomain | null;
+  availableFamilies?: readonly ProviderFamilyDomain[];
   connectionSelections?: ProviderFamilyConnectionSelectionSettings;
   pendingConnectionSelections?: ProviderFamilyConnectionSelectionSettings;
   familyConnectionSettingsLoading?: boolean;
@@ -65,12 +71,15 @@ interface UseModelProviderNavigationOptions {
 
 export function useModelProviderNavigation({
   presetProviders,
+  includeOfficialAccountPlans = true,
   modelProviders,
   entitledAccountProviderIds = new Set(),
   modelProvidersLoading = false,
   displayOrder,
   codingPlanEntitlements = {},
   providerFamilyDomain = null,
+  startPlanFamilyDomain = providerFamilyDomain,
+  availableFamilies = NO_FAMILIES,
   connectionSelections = {},
   pendingConnectionSelections = {},
   familyConnectionSettingsLoading = false,
@@ -91,83 +100,96 @@ export function useModelProviderNavigation({
 
   const codingPlanItems = useMemo(
     () =>
-      CODING_PLAN_PROVIDER_SPECS.filter((spec) =>
-        shouldShowCodingPlanForProviderFamilyDomain(spec.oauthProviderId, providerFamilyDomain),
-      ).map((spec) => {
-        const provider = modelProviders.find((item) => item.providerId === spec.id) ?? null;
-        const accountEntitled = entitledAccountProviderIds.has(spec.id);
-        const entitlementProvider = pickCodingPlanEntitlementProvider(provider);
-        const entitlement = codingPlanEntitlements[spec.id];
-        const state = resolveCodingPlanEntitlementState({
-          providerId: spec.id,
-          accountEntitled,
-          accountAvailability: provider?.accountState?.availability,
-          accountUnavailableReason: provider?.accountState?.unavailableReason,
-          entitlement,
-          modelProvidersLoading,
-        });
+      (includeOfficialAccountPlans ? CODING_PLAN_PROVIDER_SPECS : [])
+        .filter((spec) =>
+          shouldShowCodingPlanForProviderFamilyDomain(
+            spec.oauthProviderId,
+            // Bug 原因：国内无关联账号家族为空，Start 走“全部显示”分支，出现两个 Start 入口。
+            isStartPlanModelProviderId(spec.id) ? startPlanFamilyDomain : providerFamilyDomain,
+            availableFamilies,
+          ),
+        )
+        .map((spec) => {
+          const provider = modelProviders.find((item) => item.providerId === spec.id) ?? null;
+          const accountEntitled = entitledAccountProviderIds.has(spec.id);
+          const entitlementProvider = pickCodingPlanEntitlementProvider(provider);
+          const entitlement = codingPlanEntitlements[spec.id];
+          const state = resolveCodingPlanEntitlementState({
+            providerId: spec.id,
+            accountEntitled,
+            accountAvailability: provider?.accountState?.availability,
+            accountUnavailableReason: provider?.accountState?.unavailableReason,
+            entitlement,
+            modelProvidersLoading,
+          });
 
-        return {
-          key: createCodingPlanProviderNodeKey(spec.id),
-          type: "codingPlan" as const,
-          presetId: spec.id,
-          oauthProviderId: spec.oauthProviderId,
-          label: isStartPlanModelProviderId(spec.id)
-            ? "Start Plan"
-            : `${spec.providerName} - ${intl.formatMessage({
-                id: "settings.modelProvider.connectionMode.codingPlan",
-              })}`,
-          providerName: spec.providerName,
-          provider: entitlementProvider,
-          accountEntitled,
-          status: state.status,
-          statusLabelId: state.statusLabelId,
-          ...(isStartPlanModelProviderId(spec.id) &&
-          entitlement?.snapshot?.unavailableReason === "not_authenticated"
-            ? {
-                accountLoginRequired: true,
-                statusLabelId: "settings.modelProvider.startPlan.status.loginExpired",
-              }
-            : {}),
-          planLevel: state.planLevel,
-          currentProductId: state.currentProductId,
-          subscriptionBillingCycle: state.subscriptionBillingCycle,
-          subscriptionRenewTime: state.subscriptionRenewTime,
-          subscriptionExpireTime: state.subscriptionExpireTime,
-          subscriptionDetails: state.subscriptionDetails,
-          quotaLimits: state.quotaLimits,
-          mcpQuotaLimit: state.mcpQuotaLimit ?? null,
-          purchaseUrl: spec.purchaseUrl,
-          statusActive: entitlementProvider?.executable === true,
-        };
-      }),
+          return {
+            key: createCodingPlanProviderNodeKey(spec.id),
+            type: "codingPlan" as const,
+            presetId: spec.id,
+            oauthProviderId: spec.oauthProviderId,
+            label: isStartPlanModelProviderId(spec.id)
+              ? "Start Plan"
+              : `${spec.providerName} - ${intl.formatMessage({
+                  id: "settings.modelProvider.connectionMode.codingPlan",
+                })}`,
+            providerName: spec.providerName,
+            provider: entitlementProvider,
+            accountEntitled,
+            status: state.status,
+            statusLabelId: state.statusLabelId,
+            ...(isStartPlanModelProviderId(spec.id) &&
+            entitlement?.snapshot?.unavailableReason === "not_authenticated"
+              ? {
+                  accountLoginRequired: true,
+                  statusLabelId: "settings.modelProvider.startPlan.status.loginExpired",
+                }
+              : {}),
+            planLevel: state.planLevel,
+            currentProductId: state.currentProductId,
+            subscriptionBillingCycle: state.subscriptionBillingCycle,
+            subscriptionRenewTime: state.subscriptionRenewTime,
+            subscriptionExpireTime: state.subscriptionExpireTime,
+            subscriptionDetails: state.subscriptionDetails,
+            quotaLimits: state.quotaLimits,
+            mcpQuotaLimit: state.mcpQuotaLimit ?? null,
+            purchaseUrl: spec.purchaseUrl,
+            statusActive: entitlementProvider?.executable === true,
+          };
+        }),
     [
+      includeOfficialAccountPlans,
       entitledAccountProviderIds,
       codingPlanEntitlements,
       intl,
       modelProviders,
       modelProvidersLoading,
       providerFamilyDomain,
+      startPlanFamilyDomain,
+      availableFamilies,
     ],
   );
   const connectionModeCodingPlanItems = useMemo(
     () =>
-      buildVisibleFamilyConnectionItems({
-        items: codingPlanItems.filter((item) => !isStartPlanModelProviderId(item.presetId)),
-        codingPlanEntitlements,
-        subscribedTeamProducts,
-        showPurchasedTeamPlanFallback,
-        connectionSelections: {
-          ...connectionSelections,
-          ...pendingConnectionSelections,
-        },
-        teamPlanSelections: Object.fromEntries(
-          Object.entries({ ...connectionSelections, ...pendingConnectionSelections }).filter(
-            ([, selection]) => selection?.kind === "team-coding-plan",
-          ),
-        ),
-      }),
+      includeOfficialAccountPlans
+        ? buildVisibleFamilyConnectionItems({
+            items: codingPlanItems.filter((item) => !isStartPlanModelProviderId(item.presetId)),
+            codingPlanEntitlements,
+            subscribedTeamProducts,
+            showPurchasedTeamPlanFallback,
+            connectionSelections: {
+              ...connectionSelections,
+              ...pendingConnectionSelections,
+            },
+            teamPlanSelections: Object.fromEntries(
+              Object.entries({ ...connectionSelections, ...pendingConnectionSelections }).filter(
+                ([, selection]) => selection?.kind === "team-coding-plan",
+              ),
+            ),
+          })
+        : [],
     [
+      includeOfficialAccountPlans,
       codingPlanEntitlements,
       showPurchasedTeamPlanFallback,
       codingPlanItems,
@@ -223,7 +245,8 @@ export function useModelProviderNavigation({
       },
     ];
 
-    return groups;
+    // Start Plan 预设与 Coding/Team 套餐入口都以官方账号登录为前提；不提供登录时不渲染该分组。
+    return includeOfficialAccountPlans ? groups : groups.filter((group) => group.id !== "preset");
   }, [
     customProviders,
     codingPlanItems,
@@ -235,6 +258,7 @@ export function useModelProviderNavigation({
     pendingConnectionSelections,
     presetProviders,
     modelProviders,
+    includeOfficialAccountPlans,
   ]);
 
   const navigationItems = useMemo(() => {
@@ -331,11 +355,13 @@ export function useModelProviderNavigation({
 function shouldShowCodingPlanForProviderFamilyDomain(
   oauthProviderId: OAuthProviderId,
   providerFamilyDomain: ProviderFamilyDomain | null,
+  availableFamilies: readonly ProviderFamilyDomain[],
 ): boolean {
   if (!providerFamilyDomain) {
     return true;
   }
-  return resolveProviderFamilyDomainFromOAuthProvider(oauthProviderId) === providerFamilyDomain;
+  const family = resolveProviderFamilyDomainFromOAuthProvider(oauthProviderId);
+  return family === providerFamilyDomain || (family !== null && availableFamilies.includes(family));
 }
 
 function resolvePresetFamilyStatusProvider({
@@ -370,7 +396,7 @@ function resolvePresetFamilyStatusProvider({
   );
 }
 
-function resolveFallbackModelProviderNodeKey({
+export function resolveFallbackModelProviderNodeKey({
   selectedNodeKey,
   selectableNavigationItems,
 }: {
@@ -517,6 +543,40 @@ function pickFamilyModeNavigationItem(
       connectionSelectionMatchesNavigationItem(familyId, selection, item),
     ) ?? null
   );
+}
+
+export function resolveSelectedFamilyModeNodeKey({
+  selectedNavItem,
+  selectableNavigationItems,
+  connectionSelections = {},
+  pendingConnectionSelections = {},
+}: {
+  selectedNavItem: Exclude<
+    ModelProviderNavGroup["items"][number],
+    { type: "codingPlanLoading" }
+  > | null;
+  selectableNavigationItems: Array<
+    Exclude<ModelProviderNavGroup["items"][number], { type: "codingPlanLoading" }>
+  >;
+  connectionSelections?: ProviderFamilyConnectionSelectionSettings;
+  pendingConnectionSelections?: ProviderFamilyConnectionSelectionSettings;
+}): string | null {
+  if (
+    selectedNavItem?.type !== "preset" &&
+    selectedNavItem?.type !== "codingPlan" &&
+    selectedNavItem?.type !== "teamPlan"
+  ) {
+    return null;
+  }
+  const familySpec = resolveModelProviderFamilySpecByProviderId(selectedNavItem.presetId);
+  if (!familySpec) {
+    return null;
+  }
+  const savedItem = pickFamilyModeNavigationItem(selectableNavigationItems, familySpec.id, {
+    ...connectionSelections,
+    ...pendingConnectionSelections,
+  });
+  return savedItem && savedItem.key !== selectedNavItem.key ? savedItem.key : null;
 }
 
 export function connectionSelectionMatchesNavigationItem(

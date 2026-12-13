@@ -1,4 +1,5 @@
 #!/usr/bin/env node
+import { isRuntimeHostReady } from "../../../scripts/build-windows-runtime-host.mjs";
 
 import { existsSync, rmSync } from "node:fs";
 import { join, resolve } from "node:path";
@@ -14,7 +15,9 @@ import { getTargetPlatform } from "./target-platform.mjs";
 const desktopRoot = resolve(import.meta.dirname, "..");
 const target = getTargetPlatform();
 const bundledToolsRoot = join(desktopRoot, "bundled-tools", target.key);
-const pnpmCommand = process.platform === "win32" ? "pnpm.cmd" : "pnpm";
+// 用裸 `pnpm`：runCommand 在 Windows 上对它开 shell，由 cmd.exe 解析 .cmd shim 或独立 pnpm.exe；
+// 写死 `pnpm.cmd` 会让只装了 pnpm.exe 的机器在 pre-dev 补资源时找不到命令。
+const pnpmCommand = "pnpm";
 const nativeSearchReleasePlan = resolveNativeSearchReleasePlan({
   platform: target.os,
   arch: target.arch,
@@ -70,6 +73,18 @@ function isNativeSearchReady() {
 }
 
 const REQUIRED_LOCAL_RUNTIME_ASSETS = [
+  ...(target.os === "win32"
+    ? [
+        {
+          label: "Windows runtime host",
+          script: "prepare:windows-runtime-host",
+          isReady: () =>
+            isRuntimeHostReady(join(bundledToolsRoot, "runtime-host"), target.arch, {
+              withUpdateSignature: true,
+            }),
+        },
+      ]
+    : []),
   ...(nativeSearchReleasePlan.enabled
     ? [
         {
@@ -86,6 +101,23 @@ const REQUIRED_LOCAL_RUNTIME_ASSETS = [
           script: "prepare:browser-import-helper",
           isReady: () =>
             existsSync(join(bundledToolsRoot, "browser-import", "zcode-browser-import-helper.exe")),
+        },
+      ]
+    : []),
+  ...(target.os === "win32"
+    ? [
+        {
+          // 预装工具的 Windows 入口都由这个 shim 提供；缺失时入口无法写入。
+          label: "Windows preinstalled entry shim",
+          script: "prepare:preinstalled-entry-shim",
+          isReady: () =>
+            existsSync(
+              join(
+                bundledToolsRoot,
+                "preinstalled-entry-shim",
+                "zcode-preinstalled-entry-shim.exe",
+              ),
+            ),
         },
       ]
     : []),

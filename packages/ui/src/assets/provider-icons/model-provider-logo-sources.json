@@ -16,7 +16,12 @@
       "brand": "OpenCode",
       "file": "model-provider-opencode-light.svg",
       "darkFile": "model-provider-opencode-dark.svg",
-      "providerIds": ["opencode-zen-responses", "opencode-zen-messages", "opencode-zen-chat"],
+      "providerIds": [
+        "opencode-zen-responses",
+        "opencode-zen-messages",
+        "opencode-zen-chat",
+        "opencode-zen-google"
+      ],
       "sourceUrl": "https://opencode.ai/brand",
       "sourceOwner": "OpenCode",
       "normalization": "Official 300x300 square SVG downloads, unchanged. Decoded logoLightSquareSvg / logoDarkSquareSvg from brand page asset index-CmefrukV.js. Retrieved 2026-09-07."
@@ -40,7 +45,7 @@
       ],
       "sourceUrl": "repository:packages/desktop/build/icons/128x128.png",
       "sourceOwner": "Z.AI",
-      "normalization": "Byte-for-byte copy of the existing 128x128 ZCode application PNG. No extra Dock padding, redraw, inversion or added outline."
+      "normalization": "Byte-for-byte copy of the existing 128x128 ZCode application PNG. No extra Dock padding, redraw, inversion or added outline. User decision corrected in Todo148 on 2026-09-15."
     },
     {
       "brand": "BigModel",
@@ -119,6 +124,50 @@
       "sourceUrl": "https://avatars.githubusercontent.com/u/130314967?v=4",
       "sourceOwner": "xAI",
       "normalization": "Official GitHub organization avatar downsampled from 460x460 to 80x80 RGB."
+    },
+    {
+      "brand": "Google",
+      "file": "model-provider-google.png",
+      "providerIds": ["google"],
+      "sourceUrl": "https://avatars.githubusercontent.com/u/1342004?v=4",
+      "sourceOwner": "Google",
+      "normalization": "Official verified GitHub organization (google, id 1342004) avatar downsampled from 460x460 to 80x80 with alpha kept; no redraw. Retrieved 2026-12-01."
+    },
+    {
+      "brand": "Tencent Cloud",
+      "file": "model-provider-tencent-cloud.png",
+      "providerIds": ["tencent-tokenhub-cn", "tencent-tokenhub-intl"],
+      "sourceUrl": "https://github.com/TencentCloud.png?size=80",
+      "sourcePage": "https://github.com/TencentCloud",
+      "sourceOwner": "Tencent Cloud",
+      "normalization": "Official GitHub organization avatar, unchanged 80x80 RGBA PNG. Retrieved 2026-10-15. Shared by both regions and themes."
+    },
+    {
+      "brand": "Volcano Engine",
+      "file": "model-provider-volcengine.png",
+      "providerIds": ["volcengine-ark", "volcengine-coding-plan", "volcengine-agent-plan"],
+      "sourceUrl": "https://github.com/volcengine.png?size=80",
+      "sourcePage": "https://github.com/volcengine",
+      "sourceOwner": "volcengine",
+      "normalization": "Official 80x80 GitHub organization avatar. JPEG decoded to PNG; no resize or visual edits. Retrieved 2026-10-15; shared by both themes."
+    },
+    {
+      "brand": "StepFun",
+      "file": "model-provider-stepfun.png",
+      "providerIds": ["stepfun", "stepfun-step-plan"],
+      "sourceUrl": "https://github.com/stepfun-ai.png?size=80",
+      "sourcePage": "https://github.com/stepfun-ai",
+      "sourceOwner": "stepfun-ai",
+      "normalization": "Official 80x80 GitHub organization avatar. JPEG decoded to PNG; no resize or visual edits. Retrieved 2026-10-15; shared by both themes."
+    },
+    {
+      "brand": "SiliconFlow",
+      "file": "model-provider-siliconflow.png",
+      "providerIds": ["siliconflow-cn"],
+      "sourceUrl": "https://github.com/siliconflow.png?size=80",
+      "sourcePage": "https://github.com/siliconflow",
+      "sourceOwner": "siliconflow",
+      "normalization": "Official 80x80 GitHub organization avatar. PNG unchanged. Retrieved 2026-10-15; shared by both themes."
     }
   ]
 }

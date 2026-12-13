@@ -1,3 +1,4 @@
+import { useBotTopicPreparations } from "@/v4/BotTopicPreparation.js";
 /* oxlint-disable eslint(max-lines) -- ConversationTimeline 集中承载虚拟滚动、滚动锚定、loadOlder 与 find 高亮协调；拆散会让同一滚动状态跨文件传递。 */
 import {
   Component,
@@ -8,19 +9,19 @@ import {
   useMemo,
   useRef,
   useState,
+  useSyncExternalStore,
   type KeyboardEvent as ReactKeyboardEvent,
   type PointerEvent as ReactPointerEvent,
   type ReactNode,
   type TouchEvent as ReactTouchEvent,
   type WheelEvent as ReactWheelEvent,
 } from "react";
+import { flushSync } from "react-dom";
 import { useVirtualizer } from "@tanstack/react-virtual";
 import { ArrowDownIcon } from "lucide-react";
-import { TID_V4_TIMELINE, TID_V4_TIMELINE_BOTTOM } from "@zcode/shared";
+import { TID_V4_TIMELINE, TID_V4_TIMELINE_BOTTOM } from "@zcode/shared/test-ids";
 import type {
   ApiRetryState,
-  AttachmentRef,
-  CommandAck,
   ConversationRow,
   ConversationRowTarget,
   QueueItem,
@@ -32,21 +33,36 @@ import { Button } from "@/components/ui/button.js";
 import { useZCodeIntl } from "@/i18n/IntlProvider.js";
 import { logger } from "@/logger.js";
 import { ConversationTurnGroup } from "@/v4/ConversationTurnGroup.js";
+import {
+  createLogicalUiInstancesSelector,
+  getPluginUiDisclosureSnapshot,
+  setPluginUiInstanceDerivation,
+  subscribePluginUiDisclosure,
+  type PluginUiRowPinResolver,
+} from "@/plugin-ui/index.js";
 import { ConversationPendingGuideList } from "@/v4/ConversationPendingGuideList.js";
-import type { AssistantFeedbackHandler } from "@/v4/ConversationRowView.js";
+import type { AssistantFeedbackHandler, UserInputEditHandler } from "@/v4/ConversationRowView.js";
 import { ConversationTurnNavigator } from "@/v4/ConversationTurnNavigator.js";
 import { syncConversationShareSelectionPanelLayout } from "@/v4/conversationShareSelectionPanelLayout.js";
 import type { ConversationRowRenderContext } from "@/v4/conversationRowContext.js";
-import { splitConversationTimelineLiveTail } from "@/v4/conversationTimelineLiveTail.js";
 import {
-  getConversationContentWidthClassName,
-  getConversationStatusPanelOffsetClassName,
-} from "@/v4/conversationLayout.js";
+  isSameConversationLatestTurnSummary,
+  resolveConversationLatestTurnSummary,
+  splitConversationTimelineLiveTail,
+  withTopicPreparationUnits,
+  type ConversationLatestTurnSummary,
+} from "@/v4/conversationTimelineLiveTail.js";
+import { armHighspeedFooterExpiryClock } from "@/highspeed/highspeedFooterExpiryClock.js";
+import { resolveNextHighspeedExpiryMsInPartition } from "@/highspeed/highspeedConversationRows.js";
+import { getConversationRowsPartition } from "@/v4/conversationProjectionStore.js";
+import { getConversationContentWidthClassName } from "@/v4/conversationLayout.js";
 import {
-  buildConversationTurnRenderUnits,
+  createConversationTurnRenderUnitsSelector,
   type ConversationTurnRenderUnit,
 } from "@/v4/conversationTurnRenderUnits.js";
 import {
+  CONVERSATION_TURN_NAVIGATOR_MIN_WIDTH_PX,
+  createConversationTurnNavigatorQueryRowIdsSelector,
   resolveConversationTurnNavigatorActiveQueryRowId,
   resolveConversationTurnNavigatorHydrationRetryDelayMs,
   shouldHydrateConversationTurnNavigatorDirectory,
@@ -72,7 +88,6 @@ import {
   anchorActionAfterContentChange,
   historyPrefetchTriggerPx,
   initialFollowing,
-  isAtBottom,
   prependScrollAdjustment,
   prependVirtualAnchorAdjustment,
   reconcileFollowingForContentAnchor,
@@ -88,16 +103,19 @@ import {
 } from "@/v4/timelineScrollAnchor.js";
 import { useConversationTimelineFind } from "@/v4/useConversationTimelineFind.js";
 import { ConversationSelectionTooltip } from "@/v4/ConversationSelectionTooltip.js";
-import type { ConversationSelectionReference } from "@/lib/conversationSelectionReference.js";
+import type {
+  ConversationSelectionAppendResult,
+  ConversationSelectionReference,
+} from "@/lib/conversationSelectionReference.js";
 
 // memo 组件参数中的 `pendingGuides = []` 会在每次调用时创建新引用，
 // 让未传该属性的渲染绕过稳定引用边界；共享只读空数组可保持默认值恒定。
 const EMPTY_PENDING_GUIDES: readonly QueueItem[] = [];
 
-const ROW_OVERSCAN = 8;
+// Bug 根因：虚拟单元是一整轮长正文，前后各 8 轮会在搜索跳转时同步挂载大量屏外 Markdown。
+// 保留两轮滚动缓冲，避免把小行列表的 overscan 放大为数十屏布局工作。
+const ROW_OVERSCAN = 2;
 const RUNNING_WORK_DURATION_TICK_MS = 1000;
-const COMPOSER_MESSAGE_MASK_FADE_PX = 24;
-const COMPOSER_MESSAGE_MASK_TRANSPARENT_HEIGHT_PX = 96;
 const USER_SCROLL_INTENT_TTL_MS = 1200;
 const LAYOUT_SCROLL_GUARD_MS = 250;
 const CONTENT_WIDTH_RESIZE_SETTLE_MS = 120;
@@ -128,10 +146,12 @@ function isEditableScrollTarget(target: EventTarget | null): boolean {
 function ConversationBackToBottomButton({
   className,
   label,
+  running,
   onClick,
 }: {
   className: string;
   label: string;
+  running: boolean;
   onClick: () => void;
 }) {
   return (
@@ -141,7 +161,13 @@ function ConversationBackToBottomButton({
       type="button"
       size="icon"
       variant="outline"
-      className={cn("rounded-full bg-card hover:bg-card-selected", className)}
+      className={cn(
+        "rounded-full border-[0.5px] border-input-border bg-input bg-clip-border backdrop-blur-md shadow-(--shadow-composer-soft)",
+        // 扫光中心与原 0.5px 描边重合：1px 环向外偏移 0.25px；只旋转伪元素，箭头不动。
+        running &&
+          "after:pointer-events-none after:absolute after:-inset-[0.75px] after:rounded-full after:p-px after:content-[''] after:bg-[conic-gradient(transparent_0deg,transparent_90deg,var(--color-resize-handle)_360deg)] after:[mask-image:linear-gradient(#fff_0_0),linear-gradient(#fff_0_0)] after:[mask-clip:content-box,border-box] after:[mask-composite:exclude] motion-safe:after:animate-[spin_1s_linear_infinite] motion-reduce:after:bg-resize-handle motion-reduce:after:bg-none",
+        className,
+      )}
       data-testid={TID_V4_TIMELINE_BOTTOM}
       onClick={() =>
         runUserAction({
@@ -246,8 +272,10 @@ function getUnitHeightCacheKey(unit: ConversationTurnRenderUnit | undefined): st
   return unit?.key;
 }
 
-interface ConversationTimelineProps {
+export interface ConversationTimelineProps {
   rows: readonly ConversationRow[];
+  /** 手机远控窄屏允许整条会话 flex 链按抽屉宽度收缩；桌面布局保持原样。 */
+  compactForRemoteControl?: boolean;
   /** CLI 权威 queue 中等待 model-step 注入的 guide；只改变 renderer 落位。 */
   pendingGuides?: readonly QueueItem[];
   /** runtime memory 状态，只交给当前 live turn，不进入历史虚拟列表。 */
@@ -266,12 +294,7 @@ interface ConversationTimelineProps {
   onFork?: (target: ConversationRowTarget) => void;
   onRetry?: (target: ConversationRowTarget) => void;
   onFeedbackChange?: AssistantFeedbackHandler;
-  onEdit?: (
-    target: ConversationRowTarget,
-    newText: string,
-    attachments?: readonly AttachmentRef[],
-    workspaceMode?: "preserve" | "rewind",
-  ) => Promise<CommandAck | boolean | void> | CommandAck | boolean | void;
+  onEdit?: UserInputEditHandler;
   /** 还有更早历史可拉（窗口首行 > 全序首行）。 */
   canLoadOlder?: boolean;
   /** loadOlder 在途，抑制重复触发。 */
@@ -310,8 +333,18 @@ interface ConversationTimelineProps {
   centerEmptyStateWithDock?: boolean;
   /** 窄屏/粗指针视口保留紧凑居中布局，不复用桌面草稿安全间距。 */
   compactEmptyStateWithDock?: boolean;
-  /** 右侧状态面板对消息列的布局模式；auto 由 conversation container query 裁决。 */
-  summaryPanelLayout?: "none" | "auto" | "inline";
+  /**
+   * Side Pane 完整视图浮窗形态：底部输入区不留内边距，输入框外壳即浮窗最外层；
+   * 输入区脱离滚动流贴在时间线底部，滚动容器（含滚动条）止于输入框上方。
+   */
+  floatingComposerDock?: boolean;
+  /** 浮窗形态下上报底部输入区实测高度，宿主据此裁剪收起态。 */
+  onComposerDockHeightChange?: (heightPx: number) => void;
+  /**
+   * 浮窗形态下上报最后一个回合的运行状态、运行时长与最终回答（同一个 render unit），
+   * 供输入框占位「工作中 N 秒」与回答气泡使用；值变化时才回调。
+   */
+  onLatestTurnSummaryChange?: (summary: ConversationLatestTurnSummary) => void;
   conversationFindQuery?: string;
   conversationFindActiveIndex?: number;
   conversationFindNavigationRequestId?: number;
@@ -328,16 +361,17 @@ interface ConversationTimelineProps {
   selectionActions?: {
     enabled: boolean;
     sideActionDisabled?: boolean;
-    onAddToCurrentTask: (reference: ConversationSelectionReference) => void;
-    onAskInSideChat: (reference: ConversationSelectionReference) => void;
+    /** 当前会话的 CLI 声明 conversationQuoteComment 时才提供“注释”。 */
+    commentEnabled?: boolean;
+    /** 主 composer 引用作用域的 workspaceKey；提供时正文画注释编号标记。 */
+    annotationWorkspaceKey?: string;
+    onAddToCurrentTask: (
+      reference: ConversationSelectionReference,
+    ) => ConversationSelectionAppendResult | undefined;
+    /** 不提供时不显示“在辅助对话中提问”（辅助对话自身的时间线）。 */
+    onAskInSideChat?: (reference: ConversationSelectionReference) => void;
   };
-  /** 分享选择阶段的本轮勾选状态；仅桌面分享时间线传入。 */
-  shareSelection?: {
-    eligibleRowIds: ReadonlySet<number>;
-    selectedRowIds: ReadonlySet<number>;
-    onToggle: (rowId: number) => void;
-  };
-  /** 分享选择流程存在时，左侧 rail 由分享面板或 reopen 按钮独占。 */
+  /** 范围编辑时，左侧 rail 由分享选择面板独占。 */
   hideTurnNavigator?: boolean;
 }
 
@@ -351,6 +385,7 @@ interface ConversationTimelineProps {
  */
 function ConversationTimelineImpl({
   rows,
+  compactForRemoteControl = false,
   pendingGuides = EMPTY_PENDING_GUIDES,
   apiRetry = null,
   totalCount,
@@ -373,7 +408,9 @@ function ConversationTimelineImpl({
   headerSlot,
   centerEmptyStateWithDock = false,
   compactEmptyStateWithDock = false,
-  summaryPanelLayout = "none",
+  floatingComposerDock = false,
+  onComposerDockHeightChange,
+  onLatestTurnSummaryChange,
   conversationFindQuery = "",
   conversationFindActiveIndex = -1,
   conversationFindNavigationRequestId = 0,
@@ -384,7 +421,6 @@ function ConversationTimelineImpl({
   scrollToBottomActionRef,
   scrollToQueryActionRef,
   selectionActions,
-  shareSelection,
   hideTurnNavigator = false,
 }: ConversationTimelineProps) {
   const { intl } = useZCodeIntl();
@@ -414,49 +450,129 @@ function ConversationTimelineImpl({
     return () => observer.disconnect();
   }, [hasHeaderSlot]);
   const [liveNowMs, setLiveNowMs] = useState(() => Date.now());
+  // 「冻结历史 + 尾轮」分区（spec：docs/ui/chat-virtual-scroll.md「每帧派生成本」）：
+  // 下面的派生都按 history 引用缓存历史段，流式帧只计算尾轮。
+  const rowsPartition = getConversationRowsPartition(rows);
+  // 插件卡片展示模型——同资源替代 + 最近三回合自动展开 + 手动固定；推导结果发布给卡片自己读。
+  const selectPluginUiDerivation = useMemo(() => createLogicalUiInstancesSelector(), []);
+  const pluginUiDerivation = useMemo(
+    () => selectPluginUiDerivation(rows, rowsPartition),
+    [rows, rowsPartition, selectPluginUiDerivation],
+  );
+  useEffect(() => {
+    setPluginUiInstanceDerivation(sessionKey, pluginUiDerivation);
+  }, [pluginUiDerivation, sessionKey]);
+  const pluginUiPins = useSyncExternalStore(
+    subscribePluginUiDisclosure,
+    () => getPluginUiDisclosureSnapshot(sessionKey),
+    () => getPluginUiDisclosureSnapshot(sessionKey),
+  );
+  const pluginUiPinResolver = useMemo<PluginUiRowPinResolver>(
+    () => (toolCallId) => ({
+      disposition: pluginUiDerivation.byToolCallId[toolCallId],
+      manualPinned: pluginUiPins.get(toolCallId),
+    }),
+    [pluginUiDerivation, pluginUiPins],
+  );
+  const selectRenderUnits = useMemo(() => createConversationTurnRenderUnitsSelector(), []);
+  const topicPreparations = useBotTopicPreparations();
   const renderUnits = useMemo(
     () =>
-      buildConversationTurnRenderUnits(rows, {
-        nowMs: liveNowMs,
-        sessionPhase,
-      }),
-    [liveNowMs, rows, sessionPhase],
+      withTopicPreparationUnits(
+        selectRenderUnits(rowsPartition, {
+          nowMs: liveNowMs,
+          sessionPhase,
+          pluginUiPinResolver,
+        }),
+        rows,
+        topicPreparations,
+      ),
+    [
+      liveNowMs,
+      pluginUiPinResolver,
+      rows,
+      rowsPartition,
+      sessionPhase,
+      topicPreparations,
+      selectRenderUnits,
+    ],
   );
+  const renderUnitCount = renderUnits.history.length + renderUnits.tail.length;
   const { virtualizedUnits, liveUnit, liveUnitIndex } = useMemo(
     () => splitConversationTimelineLiveTail(renderUnits),
     [renderUnits],
   );
-  const hasRunningUnit = useMemo(() => renderUnits.some((unit) => unit.isRunning), [renderUnits]);
-  const turnNavigatorQueryRowIds = useMemo(
+  const historyHasRunningUnit = useMemo(
+    () => renderUnits.history.some((unit) => unit.isRunning),
+    [renderUnits.history],
+  );
+  const hasRunningUnit = historyHasRunningUnit || renderUnits.tail.some((unit) => unit.isRunning);
+  const latestTurnSummary = useMemo(
     () =>
-      new Set(
-        renderUnits.flatMap((unit) =>
-          unit.visibleUserInputs.filter((row) => row.origin === "realUser").map((row) => row.rowId),
-        ),
+      resolveConversationLatestTurnSummary(
+        renderUnits.tail.length > 0 ? renderUnits.tail : renderUnits.history,
       ),
     [renderUnits],
   );
+  // 回调随会话 owner 变化；换了回调必须重新上报，不能因值相同而跳过。
+  const reportedLatestTurnSummaryRef = useRef<{
+    callback: (summary: ConversationLatestTurnSummary) => void;
+    summary: ConversationLatestTurnSummary;
+  } | null>(null);
+  useEffect(() => {
+    if (!onLatestTurnSummaryChange) {
+      reportedLatestTurnSummaryRef.current = null;
+      return;
+    }
+    const reported = reportedLatestTurnSummaryRef.current;
+    if (
+      reported?.callback === onLatestTurnSummaryChange &&
+      isSameConversationLatestTurnSummary(reported.summary, latestTurnSummary)
+    ) {
+      return;
+    }
+    reportedLatestTurnSummaryRef.current = {
+      callback: onLatestTurnSummaryChange,
+      summary: latestTurnSummary,
+    };
+    onLatestTurnSummaryChange(latestTurnSummary);
+  }, [latestTurnSummary, onLatestTurnSummaryChange]);
+  const nextHighspeedExpiryMs = useMemo(
+    () => resolveNextHighspeedExpiryMsInPartition(rowsPartition, liveNowMs),
+    [liveNowMs, rowsPartition],
+  );
+  const selectTurnNavigatorQueryRowIds = useMemo(
+    () => createConversationTurnNavigatorQueryRowIdsSelector(),
+    [],
+  );
+  // 按分区收集目录成员：流式帧只看尾轮，成员不变时保持同一个 Set（锚点登记按它的身份失效）。
+  const turnNavigatorQueryRowIds = useMemo(
+    () => selectTurnNavigatorQueryRowIds(renderUnits),
+    [renderUnits, selectTurnNavigatorQueryRowIds],
+  );
   const turnNavigatorQueryRowIdsRef = useRef(turnNavigatorQueryRowIds);
   turnNavigatorQueryRowIdsRef.current = turnNavigatorQueryRowIds;
-  const centeredEmptyLayout = centerEmptyStateWithDock && renderUnits.length === 0;
+  const centeredEmptyLayout = centerEmptyStateWithDock && renderUnitCount === 0;
   const responsiveCenteredEmptyLayout = centeredEmptyLayout && !compactEmptyStateWithDock;
   // 高频值经 ref 供稳定回调读取（不进依赖数组）。
   const rowsRef = useRef(rows);
   rowsRef.current = rows;
-  const unitsRef = useRef(renderUnits);
-  unitsRef.current = renderUnits;
+  const renderUnitCountRef = useRef(renderUnitCount);
+  renderUnitCountRef.current = renderUnitCount;
   const virtualizedUnitsRef = useRef(virtualizedUnits);
   virtualizedUnitsRef.current = virtualizedUnits;
   const liveTailRef = useRef<HTMLDivElement>(null);
-  const messageLayerRef = useRef<HTMLDivElement>(null);
   const virtualHistoryRef = useRef<HTMLDivElement>(null);
   const stableContentWidthRef = useRef<number | null>(null);
   const contentWidthResizeActiveRef = useRef(false);
   const contentWidthResizeSettleTimerRef = useRef<number | null>(null);
+  const committingMeasuredLayoutRef = useRef(false);
+  const contentMeasurementPendingRef = useRef(false);
   const isContentWidthChanging = useCallback(() => {
     const currentContentWidth = virtualHistoryRef.current?.clientWidth ?? null;
     const stableContentWidth = stableContentWidthRef.current;
     return (
+      committingMeasuredLayoutRef.current ||
       contentWidthResizeActiveRef.current ||
       (currentContentWidth !== null &&
         stableContentWidth !== null &&
@@ -497,12 +613,18 @@ function ConversationTimelineImpl({
     heightCacheRef.current = new TimelineRowHeightCache();
   }
   const [backToBottomVisible, setBackToBottomVisible] = useState(false);
-  const [turnNavigatorViewport, setTurnNavigatorViewport] = useState({
-    scrollOffsetPx: 0,
-    viewportHeightPx: 0,
-    activeQueryRowId: undefined as number | undefined,
-  });
-  const [turnNavigatorContainerWidthPx, setTurnNavigatorContainerWidthPx] = useState(0);
+  const [turnNavigatorActiveQueryRowId, setTurnNavigatorActiveQueryRowId] = useState<number>();
+  const [turnNavigatorContainerWide, setTurnNavigatorContainerWide] = useState(false);
+  const turnNavigatorEnabled =
+    !hideTurnNavigator && turnNavigatorContainerWide && turnNavigatorQueryRowIds.size >= 2;
+  const turnNavigatorEnabledRef = useRef(turnNavigatorEnabled);
+  turnNavigatorEnabledRef.current = turnNavigatorEnabled;
+  const turnNavigatorAnchorsRef = useRef<{
+    root: HTMLDivElement;
+    mountedKey: string;
+    queryIds: ReadonlySet<number>;
+    elements: HTMLElement[];
+  } | null>(null);
   const turnNavigatorJumpFrameRef = useRef<number | null>(null);
   const turnNavigatorHydrationAttemptRef = useRef<{
     attemptCount: number;
@@ -517,13 +639,8 @@ function ConversationTimelineImpl({
     centerYPx: number;
     maxHeightPx: number;
   } | null>(null);
-  // 右侧状态面板完整 inline 展开时，中间消息列和输入 dock 必须使用同一偏移；
-  // 否则面板会覆盖正文，而不是并排布局。
-  const summaryPanelInlineOffsetClassName =
-    getConversationStatusPanelOffsetClassName(summaryPanelLayout);
   const contentWidthClassName = getConversationContentWidthClassName({
     centeredEmptyLayout,
-    statusPanelLayout: summaryPanelLayout,
   });
 
   const syncShareSelectionPanelLayout = useCallback(() => {
@@ -567,6 +684,20 @@ function ConversationTimelineImpl({
     };
   }, [backgroundScrollLocked, selectionPanelLayoutContainerRef, syncShareSelectionPanelLayout]);
 
+  const hasBottomDock = Boolean(bottomDock);
+  useLayoutEffect(() => {
+    // 完整视图浮窗收起态只露出底部输入区：由 dock 自身测量并上报高度（权限/问答卡片
+    // 替换输入框时高度随之变化），宿主不去猜 SessionPane 内部结构。
+    const dock = composerDockRef.current;
+    if (!onComposerDockHeightChange || !dock || !hasBottomDock) return;
+    const report = () => onComposerDockHeightChange(dock.getBoundingClientRect().height);
+    report();
+    if (typeof ResizeObserver === "undefined") return;
+    const resizeObserver = new ResizeObserver(report);
+    resizeObserver.observe(dock);
+    return () => resizeObserver.disconnect();
+  }, [hasBottomDock, onComposerDockHeightChange]);
+
   useEffect(() => {
     if (!hasRunningUnit) {
       return;
@@ -582,6 +713,18 @@ function ConversationTimelineImpl({
     return () => window.clearInterval(timer);
   }, [hasRunningUnit]);
 
+  useEffect(() => {
+    if (nextHighspeedExpiryMs === undefined) return;
+
+    // Bug 根因：会话完成后工作时钟会停止；若 Highspeed 卡稍后才到期，footer 不会自行出现。
+    // 单独订阅最近的卡片到期边界，避免为了等待倒计时持续刷新整个历史列表。
+    // spec §9.3：到期唤醒基于 renderer setTimeout，窗口隐藏/被遮挡时会被 Chromium 冻结停摆；
+    // helper 额外监听窗口恢复可见/获得焦点并即时追平 liveNowMs，footer 才能不依赖用户再发
+    // 消息就出现。与 SessionPane 的 highspeedAutoShareClock 窗口唤醒补偿分工：那条刷新分享
+    // 入口/查看按钮的完成态数据，这条刷新组尾 footer 的显隐时钟。
+    return armHighspeedFooterExpiryClock(nextHighspeedExpiryMs, () => setLiveNowMs(Date.now()));
+  }, [nextHighspeedExpiryMs]);
+
   useLayoutEffect(() => {
     const element = timelineRootRef.current;
     if (!element) return;
@@ -590,10 +733,8 @@ function ConversationTimelineImpl({
     // 资格边界，手机远控与窄分屏也会请求全部 rows。这里仅同步只读分页资格；
     // rail 的显隐、占位与过渡仍完全由 CSS 裁决，不恢复 composer 几何测量。
     const commitWidth = (width: number) => {
-      const normalizedWidth = Math.max(0, Math.round(width));
-      setTurnNavigatorContainerWidthPx((current) =>
-        current === normalizedWidth ? current : normalizedWidth,
-      );
+      // 这里只裁决资格，不把窗口拖动的每个像素传播给目录。
+      setTurnNavigatorContainerWide(width >= CONVERSATION_TURN_NAVIGATOR_MIN_WIDTH_PX);
     };
     const readWidth = () => commitWidth(element.clientWidth);
     readWidth();
@@ -614,9 +755,10 @@ function ConversationTimelineImpl({
 
   useEffect(() => {
     if (
+      hideTurnNavigator ||
       !shouldHydrateConversationTurnNavigatorDirectory({
         canLoadOlder,
-        containerWidthPx: turnNavigatorContainerWidthPx,
+        containerWidthPx: turnNavigatorContainerWide ? CONVERSATION_TURN_NAVIGATOR_MIN_WIDTH_PX : 0,
         hasLoadHandler: Boolean(onLoadAllOlder),
         loadingOlder,
       })
@@ -679,7 +821,8 @@ function ConversationTimelineImpl({
     rows,
     sessionKey,
     totalCount,
-    turnNavigatorContainerWidthPx,
+    turnNavigatorContainerWide,
+    hideTurnNavigator,
     turnNavigatorDirectoryRevision,
     turnNavigatorHydrationRetryRevision,
   ]);
@@ -702,7 +845,9 @@ function ConversationTimelineImpl({
     (index: number) =>
       heightCacheRef.current?.estimate(
         getUnitHeightCacheKey(virtualizedUnitsRef.current[index]),
-        DEFAULT_ROW_HEIGHT_ESTIMATE_PX,
+        // 一个虚拟单元是一整轮；未知长轮按小行的 72px 会首屏挂载十几轮正文。
+        // 以一屏作保守预算，实际尺寸仍由缓存与 ResizeObserver 决定。
+        scrollRef.current?.clientHeight || DEFAULT_ROW_HEIGHT_ESTIMATE_PX,
       ) ?? DEFAULT_ROW_HEIGHT_ESTIMATE_PX,
     [],
   );
@@ -719,6 +864,7 @@ function ConversationTimelineImpl({
     return height;
   }, []);
 
+  const [measuredLayoutRevision, commitMeasuredLayout] = useState(0);
   const virtualizer = useVirtualizer({
     count: virtualizedUnits.length,
     getScrollElement,
@@ -733,15 +879,29 @@ function ConversationTimelineImpl({
   });
   virtualizer.shouldAdjustScrollPositionOnItemSizeChange = (item) => {
     return shouldAdjustVirtualizerForItemSizeChange({
-      suppressAdjustment: suppressVirtualizerAdjustmentDuringRestoreRef.current,
+      // 前插批次由下方 prepend 锚点统一补偿；逐行测高再补一次会把阅读位置推到底部。
+      suppressAdjustment:
+        suppressVirtualizerAdjustmentDuringRestoreRef.current ||
+        (contentMeasurementPendingRef.current &&
+          prependAnchorRef.current.firstRowId !== null &&
+          (rowsRef.current[0]?.rowId ?? Infinity) < prependAnchorRef.current.firstRowId),
       following: followingRef.current,
       contentWidthChanging: isContentWidthChanging(),
       itemEnd: item.end,
-      scrollTop: scrollRef.current?.scrollTop ?? 0,
+      // 同批 RO 的 item 坐标尚未重算，原生 scrollTop 已含前一行补偿；混用会把目标之后
+      // 的行也判为视口上方。比较 virtualizer 同一测量批次的偏移，再由原生 scroll 入账。
+      scrollTop: virtualizer.scrollOffset ?? scrollRef.current?.scrollTop ?? 0,
     });
   };
   const virtualRows = virtualizer.getVirtualItems();
   const totalSize = virtualizer.getTotalSize();
+  // virtualizer 的缓存可能先于 React DOM 更新；只用最近一次提交的几何判断是否需要同步屏障。
+  const committedVirtualLayoutRef = useRef(new Map<number, { start: number; size: number }>());
+  useLayoutEffect(() => {
+    committedVirtualLayoutRef.current = new Map(
+      virtualRows.map((row) => [row.index, { start: row.start, size: row.size }]),
+    );
+  }, [virtualRows]);
   const turnNavigatorVirtualItems: ConversationTurnNavigatorVirtualItem[] = useMemo(() => {
     const historyItems = virtualRows.map((row) => ({
       index: row.index,
@@ -762,11 +922,14 @@ function ConversationTimelineImpl({
   const mountedRowsKey = useMemo(
     () =>
       [
-        ...virtualRows.map((row) => String(row.key)),
+        measuredLayoutRevision,
+        ...virtualRows.map((row) => `${row.key}:${row.start}:${row.size}`),
         ...(liveUnit === null ? [] : [String(liveUnit.key)]),
       ].join(":"),
-    [liveUnit, virtualRows],
+    [liveUnit, measuredLayoutRevision, virtualRows],
   );
+  const mountedRowsKeyRef = useRef(mountedRowsKey);
+  mountedRowsKeyRef.current = mountedRowsKey;
 
   const markProgrammaticScroll = useCallback(() => {
     if (programmaticScrollFrameRef.current !== null) {
@@ -780,7 +943,7 @@ function ConversationTimelineImpl({
   const commitFollowing = useCallback((following: boolean) => {
     if (followingRef.current === following) return;
     followingRef.current = following;
-    setBackToBottomVisible(shouldShowBackToBottom(following, unitsRef.current.length));
+    setBackToBottomVisible(shouldShowBackToBottom(following, renderUnitCountRef.current));
   }, []);
 
   const clearUserScrollIntent = useCallback(() => {
@@ -808,8 +971,8 @@ function ConversationTimelineImpl({
       if (intent === "none") return;
       userScrollIntentRef.current = { intent, observedAt: Date.now() };
       const element = scrollRef.current;
-      // running -> terminal 会在同一帧迁移 live tail、折叠工作历史并触发
-      // virtualizer 测高。向上滚动必须在 scroll 事件之前先拿走滚动权，否则终态
+      // running -> terminal 会折叠工作历史并触发测高。
+      // 向上滚动必须在 scroll 事件之前先拿走滚动权，否则终态
       // layout effect 会拿过期的 following=true 把用户重新拽到底部。
       if (intent === "awayFromBottom" && element && element.scrollHeight > element.clientHeight) {
         commitFollowing(false);
@@ -874,96 +1037,66 @@ function ConversationTimelineImpl({
     }
   }, []);
 
-  const syncMessageLayerMask = useCallback((element: HTMLDivElement) => {
-    const messageLayer = messageLayerRef.current;
-    if (!messageLayer) return;
+  useLayoutEffect(() => {
+    // 修复原因：浮窗展开态输入区曾是滚动容器内的 sticky 层，滚动条一直延伸到输入框后面。
+    // 浮窗形态下输入区改为相对时间线根节点贴底（同一 DOM，不重挂载），滚动容器底边让出输入区高度。
+    const root = timelineRootRef.current;
+    const dock = composerDockRef.current;
+    if (!floatingComposerDock || !root || !dock) return;
+    const sync = () =>
+      root.style.setProperty(
+        "--v4-floating-composer-dock-height",
+        `${dock.getBoundingClientRect().height}px`,
+      );
+    sync();
+    const resizeObserver = typeof ResizeObserver === "undefined" ? null : new ResizeObserver(sync);
+    resizeObserver?.observe(dock);
+    return () => {
+      resizeObserver?.disconnect();
+      root.style.removeProperty("--v4-floating-composer-dock-height");
+    };
+  }, [floatingComposerDock, hasBottomDock]);
 
-    if (
-      isAtBottom({
-        scrollTop: element.scrollTop,
-        viewportHeight: element.clientHeight,
-        contentHeight: element.scrollHeight,
-      })
-    ) {
-      // 贴底时消息已经位于正常文档流末尾，不会经过 sticky composer；
-      // 继续保留 mask 会无意义地淡出最后一条消息，只有离底滚动时才需要遮罩。
-      messageLayer.style.maskImage = "none";
-      messageLayer.style.webkitMaskImage = "none";
+  const syncTurnNavigatorViewport = useCallback((element: HTMLDivElement) => {
+    if (!turnNavigatorEnabledRef.current) {
+      turnNavigatorAnchorsRef.current = null;
       return;
     }
-
-    const viewportHeight = element.clientHeight;
-    const transparentStart = Math.max(
-      0,
-      viewportHeight - COMPOSER_MESSAGE_MASK_TRANSPARENT_HEIGHT_PX,
-    );
-    const opaqueEnd = Math.max(0, transparentStart - COMPOSER_MESSAGE_MASK_FADE_PX);
-    const viewportTopInLayer = Math.max(0, element.scrollTop - messageLayer.offsetTop);
-    const maskImage = `linear-gradient(to bottom, black 0, black ${opaqueEnd}px, transparent ${transparentStart}px, transparent 100%)`;
-
-    // dock 的透明 padding 能保留分屏 focus ring，但消息会从留白透出；
-    // mask 必须随 scroll viewport 对齐且只裁消息层，不能裁掉 sticky composer 与按钮。
-    messageLayer.style.maskImage = maskImage;
-    messageLayer.style.webkitMaskImage = maskImage;
-    messageLayer.style.maskPosition = `0 ${viewportTopInLayer}px`;
-    messageLayer.style.webkitMaskPosition = `0 ${viewportTopInLayer}px`;
-    messageLayer.style.maskSize = `100% ${viewportHeight}px`;
-    messageLayer.style.webkitMaskSize = `100% ${viewportHeight}px`;
-  }, []);
-
-  const syncTurnNavigatorViewport = useCallback(
-    (element: HTMLDivElement) => {
-      syncMessageLayerMask(element);
-      const viewportRect = element.getBoundingClientRect();
-      const queryPositions: ConversationTurnNavigatorQueryPosition[] = [];
-      for (const rowElement of element.querySelectorAll<HTMLElement>("[data-row-id]")) {
-        const rowId = Number(rowElement.dataset.rowId);
-        if (!Number.isSafeInteger(rowId) || !turnNavigatorQueryRowIdsRef.current.has(rowId)) {
-          continue;
-        }
-        const rowRect = rowElement.getBoundingClientRect();
-        const start = element.scrollTop + rowRect.top - viewportRect.top;
-        queryPositions.push({ rowId, start, end: start + rowRect.height });
-      }
-      const nextViewport = {
-        scrollOffsetPx: element.scrollTop,
-        viewportHeightPx: element.clientHeight,
-        // turn 级 active 只能命中同 turn 的第一条 query。这里从已挂载
-        // 的稳定 row anchor 推导当前 query；虚拟 turn 尚未挂载时组件再回退 unit。
-        activeQueryRowId: resolveConversationTurnNavigatorActiveQueryRowId({
-          positions: queryPositions,
-          scrollOffsetPx: element.scrollTop,
-          viewportHeightPx: element.clientHeight,
-        }),
+    let anchors = turnNavigatorAnchorsRef.current;
+    if (
+      !anchors ||
+      anchors.root !== element ||
+      anchors.mountedKey !== mountedRowsKeyRef.current ||
+      anchors.queryIds !== turnNavigatorQueryRowIdsRef.current ||
+      anchors.elements.some((anchor) => !anchor.isConnected)
+    ) {
+      anchors = {
+        root: element,
+        mountedKey: mountedRowsKeyRef.current,
+        queryIds: turnNavigatorQueryRowIdsRef.current,
+        elements: Array.from(element.querySelectorAll<HTMLElement>("[data-row-id]")).filter((row) =>
+          turnNavigatorQueryRowIdsRef.current.has(Number(row.dataset.rowId)),
+        ),
       };
-      setTurnNavigatorViewport((current) =>
-        current.scrollOffsetPx === nextViewport.scrollOffsetPx &&
-        current.viewportHeightPx === nextViewport.viewportHeightPx &&
-        current.activeQueryRowId === nextViewport.activeQueryRowId
-          ? current
-          : nextViewport,
-      );
-    },
-    [syncMessageLayerMask],
-  );
-
-  useLayoutEffect(() => {
-    const scrollElement = scrollRef.current;
-    const messageLayer = messageLayerRef.current;
-    if (!scrollElement || !messageLayer) return;
-
-    const sync = () => syncMessageLayerMask(scrollElement);
-    sync();
-    if (typeof ResizeObserver !== "undefined") {
-      const observer = new ResizeObserver(sync);
-      observer.observe(scrollElement);
-      observer.observe(messageLayer);
-      return () => observer.disconnect();
+      turnNavigatorAnchorsRef.current = anchors;
     }
-
-    window.addEventListener("resize", sync);
-    return () => window.removeEventListener("resize", sync);
-  }, [syncMessageLayerMask, renderUnits.length === 0]);
+    const viewportRect = element.getBoundingClientRect();
+    const queryPositions: ConversationTurnNavigatorQueryPosition[] = [];
+    // 虚拟窗口/目录成员变化时登记节点，滚动复用节点但读取实时几何；展开与流式测高不会过期。
+    for (const rowElement of anchors.elements) {
+      const rowId = Number(rowElement.dataset.rowId);
+      const rowRect = rowElement.getBoundingClientRect();
+      const start = element.scrollTop + rowRect.top - viewportRect.top;
+      queryPositions.push({ rowId, start, end: start + rowRect.height });
+    }
+    // 只发布语义变化。像素滚动已由 virtualizer 持有，不能再驱动整棵 timeline 状态。
+    const activeQueryRowId = resolveConversationTurnNavigatorActiveQueryRowId({
+      positions: queryPositions,
+      scrollOffsetPx: element.scrollTop,
+      viewportHeightPx: element.clientHeight,
+    });
+    setTurnNavigatorActiveQueryRowId(activeQueryRowId);
+  }, []);
 
   const buildCurrentScrollMemoryState = useCallback(
     (element: HTMLDivElement): ChatSessionScrollMemoryState => {
@@ -1060,8 +1193,87 @@ function ConversationTimelineImpl({
     if (!contentColumn || typeof ResizeObserver === "undefined") return;
 
     stableContentWidthRef.current = contentColumn.clientWidth;
+    let observedViewportHeight = scrollRef.current?.clientHeight ?? 0;
+    let observeContentFrame: number | null = null;
+    let disposed = false;
     const observer = new ResizeObserver(() => {
       const nextWidth = contentColumn.clientWidth;
+      const element = scrollRef.current;
+      if (!element) return;
+      const viewportHeightChanged = observedViewportHeight !== element.clientHeight;
+      observedViewportHeight = element.clientHeight;
+      if (nextWidth === stableContentWidthRef.current && !viewportHeightChanged) return;
+      markLayoutScrollGuard();
+      commitFollowing(
+        reconcileFollowingForContentAnchor({
+          following: followingRef.current,
+          metrics: {
+            scrollTop: element.scrollTop,
+            viewportHeight: element.clientHeight,
+            contentHeight: element.scrollHeight,
+          },
+          lastObservedScrollTop: lastObservedScrollTopRef.current,
+          userScrollIntent: getActiveUserScrollIntent(),
+        }),
+      );
+      if (followingRef.current) {
+        if (contentWidthResizeSettleTimerRef.current !== null) {
+          window.clearTimeout(contentWidthResizeSettleTimerRef.current);
+          contentWidthResizeSettleTimerRef.current = null;
+        }
+        // 本批次统一提交布局与吸底，其间其他内容 effect 不得按中间高度吸底。
+        observer.unobserve(contentColumn);
+        committingMeasuredLayoutRef.current = true;
+        try {
+          // virtualizer 的 ResizeObserver 默认异步提交 React；先吸底会使用旧占位高度，
+          // 下一帧测高提交后再跳一次。仅在 observer 内批量测高并同步提交，避免跨帧追赶。
+          const measurements = Array.from(
+            contentColumn.querySelectorAll(":scope > [data-index]"),
+            (node) => ({
+              index: Number(node.getAttribute("data-index")),
+              height: measureElement(node, undefined),
+            }),
+          );
+          const committed = committedVirtualLayoutRef.current;
+          const changed = measurements.filter(
+            (item) => committed.get(item.index)?.size !== item.height,
+          );
+          const pendingLayout = virtualizer.getVirtualItems().some((item) => {
+            const rendered = committed.get(item.index);
+            return rendered?.start !== item.start || rendered.size !== item.size;
+          });
+          // 侧栏动画每帧改变列宽，但消息不一定每帧换行。仅高度或待提交坐标有变化时
+          // flushSync；仍比较已提交几何，不能因 RO 已更新缓存就漏掉防跳动的提交屏障。
+          if (
+            changed.length > 0 ||
+            pendingLayout ||
+            Number.parseFloat(contentColumn.style.height) !== virtualizer.getTotalSize()
+          ) {
+            flushSync(() => {
+              for (const item of measurements) virtualizer.resizeItem(item.index, item.height);
+              commitMeasuredLayout((revision) => revision + 1);
+            });
+          }
+        } finally {
+          committingMeasuredLayoutRef.current = false;
+          // 暂停的是本批次会写入高度的观察目标，不推迟测高或吸底。下一帧继续
+          // 观察内容列宽度，以覆盖视口停止后仍在进行的 CSS 宽度过渡。
+          if (observeContentFrame !== null) window.cancelAnimationFrame(observeContentFrame);
+          if (!disposed) {
+            observeContentFrame = window.requestAnimationFrame(() => {
+              observeContentFrame = null;
+              observer.observe(contentColumn);
+            });
+          }
+        }
+        if (disposed) return;
+        stableContentWidthRef.current = contentColumn.clientWidth;
+        contentWidthResizeActiveRef.current = false;
+        // 同步提交可能触发其他布局处理；用户上滚或定位始终优先。
+        if (followingRef.current && getActiveUserScrollIntent() !== "awayFromBottom")
+          scrollToBottom();
+        return;
+      }
       if (nextWidth === stableContentWidthRef.current) return;
 
       // 宽度变化会让虚拟行分批重新测高；逐行补偿或逐批追底都会
@@ -1074,22 +1286,36 @@ function ConversationTimelineImpl({
         stableContentWidthRef.current = contentColumn.clientWidth;
         contentWidthResizeActiveRef.current = false;
         contentWidthResizeSettleTimerRef.current = null;
+        // 宽度校正期间禁用测高补偿；发布既有生命周期的结束，使待定位搜索此时接管。
+        // 否则过早居中后，新挂载的上方缓冲行会把命中推离视口。
+        commitMeasuredLayout((revision) => revision + 1);
         if (followingRef.current) {
           scrollToBottom();
         }
       }, CONTENT_WIDTH_RESIZE_SETTLE_MS);
     });
     observer.observe(contentColumn);
+    if (scrollRef.current) observer.observe(scrollRef.current);
 
     return () => {
+      disposed = true;
       observer.disconnect();
+      if (observeContentFrame !== null) window.cancelAnimationFrame(observeContentFrame);
       if (contentWidthResizeSettleTimerRef.current !== null) {
         window.clearTimeout(contentWidthResizeSettleTimerRef.current);
         contentWidthResizeSettleTimerRef.current = null;
       }
       contentWidthResizeActiveRef.current = false;
     };
-  }, [renderUnits.length === 0, scrollToBottom]);
+  }, [
+    commitFollowing,
+    getActiveUserScrollIntent,
+    markLayoutScrollGuard,
+    measureElement,
+    renderUnitCount === 0,
+    scrollToBottom,
+    virtualizer,
+  ]);
 
   useLayoutEffect(() => {
     const element = liveTailRef.current;
@@ -1167,7 +1393,7 @@ function ConversationTimelineImpl({
       element.scrollTop = resolveChatSessionScrollRestoreTop(state, element);
       lastObservedScrollTopRef.current = element.scrollTop;
       followingRef.current = false;
-      setBackToBottomVisible(shouldShowBackToBottom(false, unitsRef.current.length));
+      setBackToBottomVisible(shouldShowBackToBottom(false, renderUnitCountRef.current));
       syncTurnNavigatorViewport(element);
       userAdjustedScrollSinceRestoreRef.current = false;
       cacheCurrentScrollMemoryState(element);
@@ -1395,9 +1621,23 @@ function ConversationTimelineImpl({
         syncTurnNavigatorViewport(element);
         return;
       }
-      virtualizer.scrollToIndex(unitIndex, { align: "start", behavior });
+      // Bug 根因：scrollToIndex 会持续校正 turn 起点，与随后命中 Range 的居中争夺滚动权；
+      // 它还会在 scroll 的同步提交中逐行测高，造成错误窗口反复挂载。这里只写入粗定位，
+      // 后续校正由 find 请求跟随已提交测量驱动，命中到位后结束。
+      const offset = virtualizer.getOffsetForIndex(unitIndex, "start")?.[0];
+      if (offset !== undefined) scrollRef.current?.scrollTo({ top: offset, behavior });
     },
     [clearUserScrollIntent, commitFollowing, liveUnitIndex, syncTurnNavigatorViewport, virtualizer],
+  );
+
+  const isMountedLayoutMeasured = useCallback(
+    () =>
+      !isContentWidthChanging() &&
+      virtualizer.getVirtualItems().every((row) => {
+        const node = virtualizer.elementsCache.get(row.key);
+        return node?.isConnected && measureRowHeight(node, undefined) === row.size;
+      }),
+    [isContentWidthChanging, virtualizer],
   );
 
   useConversationTimelineFind({
@@ -1416,6 +1656,7 @@ function ConversationTimelineImpl({
     searchResultHighlightRequest,
     onSearchResultHighlightDone,
     scrollToUnit,
+    isMountedLayoutMeasured,
   });
 
   const saveCurrentScrollMemoryRef = useRef(saveCurrentScrollMemory);
@@ -1428,7 +1669,7 @@ function ConversationTimelineImpl({
     };
   }, []);
 
-  const rowCount = renderUnits.length;
+  const rowCount = renderUnitCount;
   const rowWindowKey = `${rows.length}:${rows[0]?.rowId ?? "none"}:${rows[rows.length - 1]?.rowId ?? "none"}`;
   const pendingGuideKey = pendingGuides.map((item) => item.queueItemId).join(":");
 
@@ -1451,7 +1692,7 @@ function ConversationTimelineImpl({
     const pendingRestoreWait = resolvePendingScrollMemoryRestoreWait(
       restoredState,
       scrollRef.current,
-      unitsRef.current.length > 0,
+      renderUnitCountRef.current > 0,
     );
     pendingDetachedScrollRestoreRef.current =
       scrollMemoryKey && restoredState && pendingRestoreWait
@@ -1499,7 +1740,27 @@ function ConversationTimelineImpl({
     virtualizer,
   ]);
 
+  // 冷恢复先展示末尾窗口，再补齐同一 turnId 的正文；稳定 ref 不会重新测高，
+  // 只等 ResizeObserver 会先画出新正文和旧坐标，造成一帧重叠。提交后批量读取
+  // 已挂载轮次，在 layout 阶段更新既有 virtualizer；下一次同步提交后再对账锚点。
   useLayoutEffect(() => {
+    const renderedSizes = new Map(virtualRows.map((row) => [row.index, row.size]));
+    const measurements = Array.from(
+      virtualHistoryRef.current?.querySelectorAll(":scope > [data-index]") ?? [],
+      (node) => ({
+        index: Number(node.getAttribute("data-index")),
+        height: measureElement(node, undefined),
+      }),
+    ).filter((item) => renderedSizes.get(item.index) !== item.height);
+    contentMeasurementPendingRef.current = measurements.length > 0;
+    if (measurements.length === 0) return;
+    for (const item of measurements) virtualizer.resizeItem(item.index, item.height);
+    // RO 可能已写入缓存但尚未提交 DOM；此时 resizeItem 无差量，也要提交坐标。
+    commitMeasuredLayout((revision) => revision + 1);
+  }, [measureElement, rowWindowKey, virtualRows, virtualizer]);
+
+  useLayoutEffect(() => {
+    if (contentMeasurementPendingRef.current) return;
     const pendingRestore = pendingDetachedScrollRestoreRef.current;
     if (rowCount === 0 || !pendingRestore || pendingRestore.key !== scrollMemoryKey) {
       return;
@@ -1546,6 +1807,7 @@ function ConversationTimelineImpl({
     restoreScrollMemory,
     rowCount,
     rowWindowKey,
+    measuredLayoutRevision,
     scrollMemoryKey,
     totalCount,
     totalSize,
@@ -1556,6 +1818,7 @@ function ConversationTimelineImpl({
   // 即恢复锚点（绘制前完成，无闪动）；本效应声明在会话切换效应之后，切换 commit 上
   // 先重置基线再对账，防跨会话 rowId 误判为前插。
   useLayoutEffect(() => {
+    if (contentMeasurementPendingRef.current) return;
     const prev = prependAnchorRef.current;
     const nextFirstRowId = rowsRef.current[0]?.rowId ?? null;
     const nextTotalSize = virtualizer.getTotalSize();
@@ -1617,10 +1880,10 @@ function ConversationTimelineImpl({
 
   // 底部锚定：内容变化（新行 / 流式 delta / 动态测高修正 → totalSize 变化）时，
   // 跟随中贴底，解除跟随保持阅读位置。useLayoutEffect 在绘制前完成贴底，避免闪动。
-  // terminal 会同时迁移 live tail、自动折叠历史并
-  // 触发 virtualizer 多阶段测高；这些 scrollTop 回退属于布局，必须保持 following。
+  // terminal 会自动折叠过程区并触发测高；这些 scrollTop 回退属于布局，必须保持 following。
   // 若同帧有用户向上滚动，capture handler 会先登记 awayFromBottom，本 effect 必须让位。
   useLayoutEffect(() => {
+    if (contentMeasurementPendingRef.current) return;
     const element = scrollRef.current;
     markLayoutScrollGuard();
     if (element) {
@@ -1648,6 +1911,7 @@ function ConversationTimelineImpl({
     markLayoutScrollGuard,
     commitFollowing,
     headerSlotHeight,
+    measuredLayoutRevision,
     pendingGuideKey,
     rowCount,
     rows,
@@ -1659,7 +1923,15 @@ function ConversationTimelineImpl({
     if (scrollRef.current) {
       syncTurnNavigatorViewport(scrollRef.current);
     }
-  }, [pendingGuideKey, rowCount, syncTurnNavigatorViewport, totalSize]);
+  }, [
+    pendingGuideKey,
+    rowCount,
+    syncTurnNavigatorViewport,
+    totalSize,
+    mountedRowsKey,
+    turnNavigatorEnabled,
+    turnNavigatorQueryRowIds,
+  ]);
 
   // 行清空（如 editUserQuery 大范围 rewind）：重置为跟随并收起按钮，
   // 后续重新出现的行走上面的锚定 effect 贴底。
@@ -1687,7 +1959,10 @@ function ConversationTimelineImpl({
   // raw projection row 与按 turn 合并后的 render unit 不是同一计量单位；
   // 分开暴露才能让恢复/分页验证不再把可见 unit 误当成持久 row。
   return (
-    <div ref={timelineRootRef} className="relative flex min-h-0 flex-1 flex-col">
+    <div
+      ref={timelineRootRef}
+      className={cn("relative flex min-h-0 flex-1 flex-col", compactForRemoteControl && "min-w-0")}
+    >
       {selectionActions ? (
         <ConversationSelectionTooltip
           rootRef={scrollRef}
@@ -1695,6 +1970,8 @@ function ConversationTimelineImpl({
           sourceSessionId={sessionKey}
           enabled={selectionActions.enabled}
           sideActionDisabled={selectionActions.sideActionDisabled}
+          commentEnabled={selectionActions.commentEnabled === true}
+          annotationWorkspaceKey={selectionActions.annotationWorkspaceKey}
           onAddToCurrentTask={selectionActions.onAddToCurrentTask}
           onAskInSideChat={selectionActions.onAskInSideChat}
         />
@@ -1704,18 +1981,17 @@ function ConversationTimelineImpl({
         capture={captureScrollMemoryBeforeScopeMutation}
         commit={commitCapturedScrollMemory}
       />
-      {/* 分享选择流程无论面板展开还是收起，左 rail 都由分享面板或 reopen 按钮独占，
+      {/* Bugfix：分享选择流程无论面板展开还是收起，左 rail 都由分享面板或 reopen 按钮独占，
           必须隐藏对话轮导航，避免两个绝对定位控件互相覆盖。退出分享选择后自动恢复。 */}
       {hideTurnNavigator ? null : (
         <ConversationTurnNavigator
+          enabled={turnNavigatorEnabled}
           renderUnits={renderUnits}
           isHydratingDirectory={loadingOlder}
-          scrollOffsetPx={virtualizer.scrollOffset ?? turnNavigatorViewport.scrollOffsetPx}
-          viewportHeightPx={
-            virtualizer.scrollRect?.height ?? turnNavigatorViewport.viewportHeightPx
-          }
+          scrollOffsetPx={virtualizer.scrollOffset ?? 0}
+          viewportHeightPx={virtualizer.scrollRect?.height ?? 0}
           virtualItems={turnNavigatorVirtualItems}
-          activeQueryRowId={turnNavigatorViewport.activeQueryRowId}
+          activeQueryRowId={turnNavigatorActiveQueryRowId}
           onJumpToQuery={scrollToQuery}
         />
       )}
@@ -1727,7 +2003,7 @@ function ConversationTimelineImpl({
         data-markdown-table-layout-root="true"
         data-row-count={rows.length}
         data-window-row-count={rows.length}
-        data-render-unit-count={renderUnits.length}
+        data-render-unit-count={renderUnitCount}
         data-total-row-count={totalCount}
         data-following={backToBottomVisible ? "false" : "true"}
         data-loading-older={loadingOlder ? "true" : "false"}
@@ -1746,14 +2022,22 @@ function ConversationTimelineImpl({
           // 横向跳动；稳定预留 gutter，让桌面与手机 Web 共用的滚动区宽度保持不变。
           // 只声明 overflow-y-auto 会让浏览器把横轴计算为 auto，宽内容会把
           // 整条 Conversation 撑出横向滚动；表格和代码块应由各自内部容器滚动。
-          "min-h-0 flex-1 overflow-x-hidden overflow-y-auto [scrollbar-gutter:stable] [--markdown-table-layout-left-inset:16px] [--markdown-table-layout-right-inset:16px] max-md:[--markdown-table-layout-left-inset:8px] max-md:[--markdown-table-layout-right-inset:8px]",
+          "min-h-0 flex-1 overflow-x-hidden overflow-y-auto [scrollbar-gutter:stable_both-edges] [--markdown-table-layout-left-inset:16px] [--markdown-table-layout-right-inset:16px] max-md:[--markdown-table-layout-left-inset:8px] max-md:[--markdown-table-layout-right-inset:8px]",
           // 分享选择面板展开时改为 overflow-hidden：scrollTop 与 scrollbar-gutter 都保持不变，
           // 但原生滚动条、滚轮和键盘翻页都不再能移动背景，勾选目标不会漂走。
           backgroundScrollLocked && "!overflow-y-hidden",
-          // Conversation turn map 覆盖 timeline 左侧 48px；表格增强滚动如果仍按
+          compactForRemoteControl && "min-w-0",
+          // 正文与输入框的间距由共同内容层提供，避免重复计算 gutter。
+          !floatingComposerDock &&
+            !centeredEmptyLayout &&
+            "platform-mac-desktop:[--v4-message-inline-padding:0px] platform-windows-desktop:[--v4-message-inline-padding:0px] platform-linux-desktop:[--v4-message-inline-padding:0px]",
+          // 浮窗形态：滚动容器止于输入框上方 12px，消息底部再留 16px 空白。
+          floatingComposerDock &&
+            "mb-[calc(var(--v4-floating-composer-dock-height,0px)+12px)] pb-4",
+          // 修复原因：Conversation turn map 覆盖 timeline 左侧 48px；表格增强滚动如果仍按
           // 普通 16px 边距借位，会有 32px 落到 turn map 下方，必须把完整占用计入左边界。
           turnNavigatorQueryRowIds.size >= 2 &&
-            "@min-[864px]/conversation:[--markdown-table-layout-left-inset:48px]",
+            "@min-[800px]/conversation:[--markdown-table-layout-left-inset:48px]",
         )}
       >
         <div
@@ -1762,49 +2046,48 @@ function ConversationTimelineImpl({
             // 顶部留白按视口高度伸缩，输入框的位置不再受下方推荐列表高度影响；
             // 空间不足时顶部可收缩到底线，底部继续随内容自然排布。
             responsiveCenteredEmptyLayout
-              ? // 动态修改原生窗口下限会把内容换行反馈到窗口拖动，产生阻尼；
+              ? // Bugfix 根因：动态修改原生窗口下限会把内容换行反馈到窗口拖动，产生阻尼；
                 // 容器保留固有最小高度，由外层 timeline 统一承接受限高度下的溢出内容。
-                "flex min-h-full flex-col items-center px-4 before:block before:min-h-[52px] before:w-full before:shrink before:basis-[29dvh] before:content-[''] after:block after:min-h-4 after:w-full after:flex-1 after:content-['']"
+                "flex min-h-full flex-col items-center px-2 before:block before:min-h-[52px] before:w-full before:shrink before:basis-[29dvh] before:content-[''] after:block after:min-h-4 after:w-full after:flex-1 after:content-['']"
               : centeredEmptyLayout
-                ? "flex min-h-full flex-col items-center justify-center gap-4 px-4"
+                ? "flex min-h-full flex-col items-center justify-center gap-4 px-2"
                 : "flex min-h-full flex-col",
+            // 以外层会话面板为基准，实际 gutter 已包含在居中后的两侧留白中。
+            !centeredEmptyLayout && !floatingComposerDock && "v4-conversation-inset",
+            !hideTurnNavigator &&
+              turnNavigatorQueryRowIds.size >= 2 &&
+              "@min-[800px]/conversation:mx-6 @min-[800px]/conversation:[--conversation-inset:48px]",
           )}
           // session 切到 draft 时内容高度骤降，Chrome 会把子树里的
           // sticky composer 选作原生 scroll anchor，并在切回后覆盖 layout/RAF 恢复值。
           // V4 已自管 prepend、吸底和记忆锚点；和其它虚拟列表一致，应从内容子树禁用锚点候选。
           style={{ overflowAnchor: "none" }}
         >
-          {renderUnits.length === 0 && !headerSlot ? (
+          {renderUnitCount === 0 && !headerSlot ? (
             <div
               className={cn(
                 centeredEmptyLayout
                   ? "flex w-full max-w-2xl shrink-0 items-center justify-center"
                   : "min-h-0 flex-1",
-                !centeredEmptyLayout && summaryPanelInlineOffsetClassName,
               )}
             >
               {emptyState}
             </div>
           ) : (
             <div
-              ref={messageLayerRef}
               data-v4-timeline-message-layer="true"
-              className="relative w-full flex-1 [mask-repeat:no-repeat] [-webkit-mask-repeat:no-repeat]"
+              data-sandbox-page-container="true"
+              className="relative w-full flex-1"
             >
               {/*
-               * headerSlot 必须落在被 mask 的消息层内、并套用与实时消息列相同的宽度类：
-               * 放在消息层之外会既比正文宽、又从 sticky composer 下方透出来。
+               * headerSlot 与实时消息列共用内容层及宽度类，保持同一个滚动和裁剪边界。
                */}
               {headerSlot ? (
                 <div
                   ref={headerSlotRef}
                   data-v4-timeline-header-slot="true"
                   data-v4-timeline-content-column="true"
-                  className={cn(
-                    "relative mx-auto w-full shrink-0",
-                    contentWidthClassName,
-                    summaryPanelInlineOffsetClassName,
-                  )}
+                  className={cn("relative mx-auto w-full shrink-0", contentWidthClassName)}
                 >
                   {headerSlot}
                 </div>
@@ -1814,12 +2097,10 @@ function ConversationTimelineImpl({
                 data-v4-timeline-virtual-history="true"
                 data-v4-timeline-content-column="true"
                 className={cn(
-                  // 默认（< 1280px）过渡 width/max-width/transform，让 w-full ↔ max-w-4xl
-                  // 的中等宽度切换平滑；≥1280px 触发的面板让位（max-w-6xl + 168px 左移）
-                  // 用 @min-[1280px] 降级为只过渡 transform，避免大范围跳变叠加位移抖动。
-                  "relative mx-auto w-full shrink-0 transition-[width,max-width,transform] duration-150 ease-out @min-[1280px]/conversation:transition-[transform]",
+                  // 宽度过渡会让打开对话时的输入框逐帧伸缩，并反复触发消息测高。
+                  // 消息历史、活动轮和输入区直接采用同一套 CSS 布局，不对尺寸或偏移做动画。
+                  "relative mx-auto w-full shrink-0",
                   contentWidthClassName,
-                  summaryPanelInlineOffsetClassName,
                 )}
                 style={{ height: totalSize }}
               >
@@ -1840,13 +2121,13 @@ function ConversationTimelineImpl({
                     >
                       <ConversationTurnGroup
                         unit={unit}
+                        nowMs={unit.isRunning ? liveNowMs : undefined}
                         apiRetry={null}
                         context={rowContext}
                         onFork={onFork}
                         onRetry={onRetry}
                         onFeedbackChange={onFeedbackChange}
                         onEdit={onEdit}
-                        shareSelection={shareSelection}
                       />
                     </div>
                   );
@@ -1857,37 +2138,29 @@ function ConversationTimelineImpl({
                   key={`${liveUnit.key}:${rowContext.logEpoch ?? ""}`}
                   ref={liveTailRef}
                   data-index={liveUnitIndex}
-                  data-v4-running-live-tail="true"
+                  data-v4-live-tail="true"
+                  data-v4-running-live-tail={liveUnit.isRunning ? "true" : undefined}
                   data-v4-turn-unit="true"
                   data-turn-id={liveUnit.turnId}
                   data-v4-timeline-content-column="true"
-                  className={cn(
-                    // ≥1280px 面板让位时降级为只过渡 transform，避免大范围跳变叠加位移抖动。
-                    "relative mx-auto w-full shrink-0 transition-[width,max-width,transform] duration-150 ease-out @min-[1280px]/conversation:transition-[transform]",
-                    contentWidthClassName,
-                    summaryPanelInlineOffsetClassName,
-                  )}
+                  className={cn("relative mx-auto w-full shrink-0", contentWidthClassName)}
                 >
                   <ConversationTurnGroup
                     unit={liveUnit}
+                    nowMs={liveUnit.isRunning ? liveNowMs : undefined}
                     apiRetry={apiRetry}
                     context={rowContext}
                     onFork={onFork}
                     onRetry={onRetry}
                     onFeedbackChange={onFeedbackChange}
                     onEdit={onEdit}
-                    shareSelection={shareSelection}
                   />
                 </div>
               ) : null}
               {pendingGuides.length > 0 ? (
                 <div
                   data-v4-timeline-content-column="true"
-                  className={cn(
-                    "relative mx-auto w-full shrink-0",
-                    contentWidthClassName,
-                    summaryPanelInlineOffsetClassName,
-                  )}
+                  className={cn("relative mx-auto w-full shrink-0", contentWidthClassName)}
                 >
                   <ConversationPendingGuideList
                     context={rowContext}
@@ -1911,22 +2184,31 @@ function ConversationTimelineImpl({
                 // sticky dock 是 z-20 的全宽透明层，过去会盖住 z-10 rail
                 // 在 composer 左侧留白内的按钮。外壳不接事件，只让实际内容列恢复命中。
                 "pointer-events-none z-20 flex w-full justify-center",
-                responsiveCenteredEmptyLayout
-                  ? "mt-3 shrink-0"
-                  : centeredEmptyLayout
-                    ? "shrink-0"
-                    : "sticky bottom-0",
+                // after 位于 anchor 目标之后；覆盖下圆角和底部留白，避免滚动消息穿出。
+                !centeredEmptyLayout &&
+                  !floatingComposerDock &&
+                  "[anchor-scope:--conversation-composer] [&_[data-composer-layout]]:[anchor-name:--conversation-composer] after:pointer-events-auto after:absolute after:inset-x-0 after:bottom-0 after:top-1/2 after:z-0 after:content-[''] after:supports-[top:anchor(--conversation-composer_center)]:[top:anchor(--conversation-composer_center,50%)] after:[background:linear-gradient(to_bottom,transparent,var(--color-background)_calc(100%_-_16px_-_var(--radius-2xl,16px)))]",
+                // 浮窗形态：滚动容器与内容层都没有定位，absolute 的包含块是时间线根节点，
+                // 输入区贴在时间线底部、不随消息滚动，也不被滚动容器裁剪。
+                floatingComposerDock
+                  ? "absolute inset-x-0 bottom-0"
+                  : responsiveCenteredEmptyLayout
+                    ? "mt-3 shrink-0"
+                    : centeredEmptyLayout
+                      ? "shrink-0"
+                      : "sticky bottom-0 pb-4",
               )}
             >
               <div
                 data-v4-composer-dock-content="true"
                 className={cn(
-                  // 同 virtual history/live tail，恢复宽度过渡避免硬跳。
-                  // ≥1280px 面板让位时降级为只过渡 transform，避免大范围跳变叠加位移抖动。
-                  "pointer-events-auto relative z-10 w-full shrink-0 transition-[width,max-width,transform] duration-150 ease-out @min-[1280px]/conversation:transition-[transform]",
+                  // 草稿内层会立即收窄，外层也必须直接定位，避免输入框从左侧滑向中间。
+                  "pointer-events-auto relative z-10 w-full shrink-0",
                   contentWidthClassName,
-                  !centeredEmptyLayout && "px-4 pb-4",
-                  !centeredEmptyLayout && summaryPanelInlineOffsetClassName,
+                  // 浮窗形态下输入框外壳就是浮窗最外层，不留内边距。
+                  !centeredEmptyLayout &&
+                    !floatingComposerDock &&
+                    "px-2 platform-mac-desktop:px-0 platform-windows-desktop:px-0 platform-linux-desktop:px-0",
                 )}
               >
                 <div data-v4-back-to-bottom-anchor="composer-dock" className="relative">
@@ -1937,7 +2219,8 @@ function ConversationTimelineImpl({
                       //
                       // 圆钮采用自己的居中定位；`pointer-events-auto` 保留：
                       // 它是"按钮点得动"唯一可断言的契约。
-                      className="pointer-events-auto absolute bottom-full left-1/2 z-30 mb-2 -translate-x-1/2 shadow-sm"
+                      className="pointer-events-auto absolute bottom-full left-1/2 z-30 mb-4 -translate-x-1/2"
+                      running={hasRunningUnit}
                       label={intl.formatMessage({ id: "chat.scrollToBottom" })}
                       onClick={handleBackToBottom}
                     />
@@ -1951,7 +2234,8 @@ function ConversationTimelineImpl({
       </div>
       {backToBottomVisible && !bottomDock ? (
         <ConversationBackToBottomButton
-          className="absolute bottom-3 left-1/2 -translate-x-1/2 shadow-sm"
+          className="absolute bottom-3 left-1/2 -translate-x-1/2"
+          running={hasRunningUnit}
           label={intl.formatMessage({ id: "chat.scrollToBottom" })}
           onClick={handleBackToBottom}
         />

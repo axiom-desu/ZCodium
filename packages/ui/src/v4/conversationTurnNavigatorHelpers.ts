@@ -1,4 +1,8 @@
-import type { ConversationTurnRenderUnit } from "@/v4/conversationTurnRenderUnits.js";
+import {
+  sameItems,
+  type ConversationTurnRenderUnit,
+  type ConversationTurnRenderUnitsPartition,
+} from "@/v4/conversationTurnRenderUnits.js";
 
 export type ConversationTurnNavigatorAssistantPreviewKind = "empty" | "running" | "text";
 
@@ -13,7 +17,7 @@ export interface ConversationTurnNavigatorItem {
   isRunning: boolean;
 }
 
-interface BuildConversationTurnNavigatorItemsOptions {
+export interface BuildConversationTurnNavigatorItemsOptions {
   assistantEmptyPreview: string;
   assistantRunningPreview: string;
   userFallbackPreview: string;
@@ -27,7 +31,7 @@ export interface ConversationTurnNavigatorVirtualItem {
   size: number;
 }
 
-interface ResolveConversationTurnNavigatorActiveUnitIndexOptions {
+export interface ResolveConversationTurnNavigatorActiveUnitIndexOptions {
   items: readonly ConversationTurnNavigatorItem[];
   virtualItems: readonly ConversationTurnNavigatorVirtualItem[];
   scrollOffsetPx: number;
@@ -40,33 +44,67 @@ export interface ConversationTurnNavigatorQueryPosition {
   end: number;
 }
 
-interface ResolveConversationTurnNavigatorActiveQueryRowIdOptions {
+export interface ResolveConversationTurnNavigatorActiveQueryRowIdOptions {
   positions: readonly ConversationTurnNavigatorQueryPosition[];
   scrollOffsetPx: number;
   viewportHeightPx: number;
 }
 
-type ConversationTurnNavigatorBarTone = "idle" | "mid" | "near" | "peak";
-type ConversationTurnNavigatorBarColorTone = "focus" | "muted";
+export type ConversationTurnNavigatorBarTone = "idle" | "mid" | "near" | "peak";
+export type ConversationTurnNavigatorBarColorTone = "focus" | "muted";
 
-interface ConversationTurnNavigatorBarVisualState {
+export interface ConversationTurnNavigatorBarVisualState {
   colorTone: ConversationTurnNavigatorBarColorTone;
   opacity: number;
   scaleX: number;
   tone: ConversationTurnNavigatorBarTone;
 }
 
-interface ResolveConversationTurnNavigatorBarVisualStateOptions {
+export interface ResolveConversationTurnNavigatorBarVisualStateOptions {
   itemIndex: number;
   visualFocusItemIndex: number | undefined;
 }
 
-interface ResolveConversationTurnNavigatorVisualFocusItemIndexOptions {
+export interface ResolveConversationTurnNavigatorVisualFocusItemIndexOptions {
   activeItemIndex: number;
   interactionItemIndex: number | undefined;
 }
 
-const CONVERSATION_TURN_NAVIGATOR_MIN_WIDTH_PX = 864;
+export const CONVERSATION_TURN_NAVIGATOR_MIN_WIDTH_PX = 800;
+
+function collectRealUserQueryRowIds(units: readonly ConversationTurnRenderUnit[]): number[] {
+  const rowIds: number[] = [];
+  for (const unit of units) {
+    for (const row of unit.visibleUserInputs) {
+      if (row.origin === "realUser") rowIds.push(row.rowId);
+    }
+  }
+  return rowIds;
+}
+
+/**
+ * 目录成员未变时保持身份；正文 token/时钟不能让 DOM 锚点登记跟着全量重建。
+ * 输入按「历史 + 尾轮」分区（docs/ui/chat-virtual-scroll.md「每帧派生成本」）：历史段引用不变且
+ * 尾轮成员不变时直接复用，流式帧只收集尾轮；历史段变化时才整窗比较成员。
+ */
+export function createConversationTurnNavigatorQueryRowIdsSelector() {
+  let previous: ReadonlySet<number> = new Set<number>();
+  let previousHistory: readonly ConversationTurnRenderUnit[] | null = null;
+  let previousTailRowIds: number[] = [];
+  return (units: ConversationTurnRenderUnitsPartition): ReadonlySet<number> => {
+    const tailRowIds = collectRealUserQueryRowIds(units.tail);
+    if (previousHistory === units.history && sameItems(previousTailRowIds, tailRowIds)) {
+      return previous;
+    }
+    previousHistory = units.history;
+    previousTailRowIds = tailRowIds;
+    const next = new Set([...collectRealUserQueryRowIds(units.history), ...tailRowIds]);
+    if (next.size !== previous.size || [...next].some((rowId) => !previous.has(rowId))) {
+      previous = next;
+    }
+    return previous;
+  };
+}
 
 export type ConversationTurnNavigatorHydrationResult =
   | { status: "hydrated"; logEpoch: string }
@@ -99,15 +137,6 @@ export function resolveConversationTurnNavigatorHydrationRetryDelayMs(
 const DEFAULT_MAX_PREVIEW_CHARS = 220;
 const DEFAULT_MAX_PREVIEW_PARAGRAPHS = 2;
 
-function normalizePreviewParagraphs(text: string, maxParagraphs: number): string[] {
-  return text
-    .trim()
-    .split(/\n\s*\n/u)
-    .map((paragraph) => paragraph.replace(/\s+/gu, " ").trim())
-    .filter(Boolean)
-    .slice(0, Math.max(1, maxParagraphs));
-}
-
 function truncatePreview(text: string, maxChars: number): string {
   const normalizedMaxChars = Math.max(8, maxChars);
   if (text.length <= normalizedMaxChars) {
@@ -127,11 +156,42 @@ function buildPreviewText({
   maxPreviewChars: number;
   maxPreviewParagraphs: number;
 }): string {
-  const paragraphs = normalizePreviewParagraphs(texts.join("\n\n"), maxPreviewParagraphs);
-  if (paragraphs.length === 0) {
-    return fallback;
+  const maxChars = Math.max(8, maxPreviewChars);
+  const maxParagraphs = Math.trunc(Math.max(1, maxPreviewParagraphs));
+  let preview = "";
+  let paragraphs = 1;
+  let whitespace = false;
+  let newlines = 0;
+  // 旧实现先拼接并正则处理整份正文，最后才截断；每个流式 delta 都会重扫长历史。
+  // 多读一个有效字符即可判断是否省略，保留原来的空白、空行分段及 UTF-16 截断语义。
+  for (const text of texts) {
+    if (preview) {
+      whitespace = true;
+      newlines = 2;
+    }
+    for (let index = 0; index < text.length; index += 1) {
+      const character = text[index]!;
+      if (/\s/u.test(character)) {
+        whitespace = true;
+        if (character === "\n") newlines += 1;
+        continue;
+      }
+      if (whitespace && preview) {
+        if (newlines >= 2) {
+          if (paragraphs >= maxParagraphs) return truncatePreview(preview, maxChars);
+          paragraphs += 1;
+          preview += "\n";
+        } else {
+          preview += " ";
+        }
+      }
+      preview += character;
+      whitespace = false;
+      newlines = 0;
+      if (preview.length > maxChars) return truncatePreview(preview, maxChars);
+    }
   }
-  return truncatePreview(paragraphs.join("\n"), maxPreviewChars);
+  return preview || fallback;
 }
 
 function buildAssistantPreview(
@@ -210,6 +270,110 @@ export function buildConversationTurnNavigatorItems(
   });
 }
 
+/**
+ * 缓存只覆盖当前目录；未变历史轮不应因尾轮 token 或时钟重新扫描正文。
+ * 输入按「历史 + 尾轮」分区：历史段条目按 history 引用缓存，每帧只为尾轮重建条目，
+ * 尾轮条目值未变时直接返回上一份目录（预览最多 220 字，超过后流式正文不再改变条目）。
+ */
+export function createConversationTurnNavigatorItemsSelector() {
+  type UnitCache = Map<
+    string,
+    { unit: ConversationTurnRenderUnit; index: number; items: ConversationTurnNavigatorItem[] }
+  >;
+  let historyCache: UnitCache = new Map();
+  let tailCache: UnitCache = new Map();
+  let previousOptions: BuildConversationTurnNavigatorItemsOptions | undefined;
+  let history: {
+    units: readonly ConversationTurnRenderUnit[];
+    items: ConversationTurnNavigatorItem[];
+  } | null = null;
+  let previousTailItems: ConversationTurnNavigatorItem[] = [];
+  let previousItems: ConversationTurnNavigatorItem[] = [];
+
+  const selectUnitItems = (
+    units: readonly ConversationTurnRenderUnit[],
+    indexOffset: number,
+    options: BuildConversationTurnNavigatorItemsOptions,
+    lookup: (key: string) => ReturnType<UnitCache["get"]>,
+    next: UnitCache,
+  ) =>
+    units.flatMap((unit, offset) => {
+      const index = indexOffset + offset;
+      const cached = lookup(unit.key);
+      if (cached?.unit === unit && cached.index === index) {
+        next.set(unit.key, cached);
+        return cached.items;
+      }
+      const built = buildConversationTurnNavigatorItems([unit], options).map((item) => ({
+        ...item,
+        unitIndex: index,
+      }));
+      // running 时钟或不可见正文尾部变化，未必改变目录实际展示值。
+      const stable = built.map((item, i) => {
+        const old = cached?.items[i];
+        return old &&
+          Object.keys(item).every(
+            (key) => item[key as keyof typeof item] === old[key as keyof typeof item],
+          )
+          ? old
+          : item;
+      });
+      next.set(unit.key, { unit, index, items: stable });
+      return stable;
+    });
+
+  return (
+    units: ConversationTurnRenderUnitsPartition,
+    options: BuildConversationTurnNavigatorItemsOptions,
+  ) => {
+    if (
+      !previousOptions ||
+      Object.keys({ ...previousOptions, ...options }).some(
+        (key) =>
+          options[key as keyof typeof options] !== previousOptions?.[key as keyof typeof options],
+      )
+    ) {
+      historyCache.clear();
+      tailCache.clear();
+      history = null;
+    }
+    previousOptions = options;
+    const previousHistoryCache = historyCache;
+    const previousTailCache = tailCache;
+    let historyChanged = false;
+    if (history?.units !== units.history) {
+      historyCache = new Map();
+      history = {
+        units: units.history,
+        items: selectUnitItems(
+          units.history,
+          0,
+          options,
+          (key) => previousHistoryCache.get(key) ?? previousTailCache.get(key),
+          historyCache,
+        ),
+      };
+      historyChanged = true;
+    }
+    tailCache = new Map();
+    const tailItems = selectUnitItems(
+      units.tail,
+      units.history.length,
+      options,
+      (key) => previousTailCache.get(key) ?? previousHistoryCache.get(key),
+      tailCache,
+    );
+    if (!historyChanged && sameItems(tailItems, previousTailItems)) {
+      return previousItems;
+    }
+    previousTailItems = tailItems;
+    const items = [...history.items, ...tailItems];
+    if (sameItems(items, previousItems)) return previousItems;
+    previousItems = items;
+    return items;
+  };
+}
+
 function resolveFiniteNonNegative(value: number): number {
   return Number.isFinite(value) ? Math.max(0, value) : 0;
 }
@@ -224,15 +388,26 @@ export function resolveConversationTurnNavigatorActiveUnitIndex({
     return undefined;
   }
 
-  const itemByUnitIndex = new Map(items.map((item) => [item.unitIndex, item]));
+  // items 由 renderUnits 顺序生成（同轮可有多个 query）。滚动只查少量可见轮，
+  // 二分已有顺序即可，不能每个像素滚动都为完整目录重新分配 Map。
+  const lowerBound = (unitIndex: number) => {
+    let low = 0;
+    let high = items.length;
+    while (low < high) {
+      const middle = (low + high) >>> 1;
+      if (items[middle]!.unitIndex < unitIndex) low = middle + 1;
+      else high = middle;
+    }
+    return low;
+  };
   const viewportStart = resolveFiniteNonNegative(scrollOffsetPx);
   const viewportEnd = viewportStart + Math.max(1, resolveFiniteNonNegative(viewportHeightPx));
 
   let activeUnitIndex: number | undefined;
   let activeDistance = Number.POSITIVE_INFINITY;
   for (const virtualItem of virtualItems) {
-    const item = itemByUnitIndex.get(virtualItem.index);
-    if (!item) {
+    const item = items[lowerBound(virtualItem.index)];
+    if (item?.unitIndex !== virtualItem.index) {
       continue;
     }
     const rowStart = resolveFiniteNonNegative(virtualItem.start);
@@ -261,9 +436,7 @@ export function resolveConversationTurnNavigatorActiveUnitIndex({
   }
 
   return (
-    items.find((item) => item.unitIndex >= topVirtualIndex)?.unitIndex ??
-    items.findLast((item) => item.unitIndex <= topVirtualIndex)?.unitIndex ??
-    items[0]?.unitIndex
+    items[lowerBound(topVirtualIndex)]?.unitIndex ?? items.at(-1)?.unitIndex ?? items[0]?.unitIndex
   );
 }
 
@@ -276,32 +449,40 @@ export function resolveConversationTurnNavigatorActiveQueryRowId({
 
   const viewportStart = resolveFiniteNonNegative(scrollOffsetPx);
   const viewportEnd = viewportStart + Math.max(1, resolveFiniteNonNegative(viewportHeightPx));
-  const normalized = positions
-    .map((position) => {
-      const start = resolveFiniteNonNegative(position.start);
-      return {
-        rowId: position.rowId,
-        start,
-        end: Math.max(start, resolveFiniteNonNegative(position.end)),
-      };
-    })
-    .sort((left, right) => left.start - right.start || left.rowId - right.rowId);
-
-  const visible = normalized.filter(
-    (position) => position.end >= viewportStart && position.start <= viewportEnd,
-  );
-  if (visible.length > 0) {
-    return visible.reduce((nearest, candidate) =>
-      Math.abs(candidate.start - viewportStart) < Math.abs(nearest.start - viewportStart)
-        ? candidate
-        : nearest,
-    ).rowId;
+  let nearest: ConversationTurnNavigatorQueryPosition | undefined;
+  let distance = Number.POSITIVE_INFINITY;
+  let before: ConversationTurnNavigatorQueryPosition | undefined;
+  let after: ConversationTurnNavigatorQueryPosition | undefined;
+  // 保留原先按 start/rowId 排序后的距离与平局规则；无需每次 scroll 分配、排序三份数组。
+  for (const position of positions) {
+    const start = resolveFiniteNonNegative(position.start);
+    const end = Math.max(start, resolveFiniteNonNegative(position.end));
+    const candidate =
+      start === position.start && end === position.end ? position : { ...position, start, end };
+    const delta = Math.abs(start - viewportStart);
+    if (
+      end >= viewportStart &&
+      start <= viewportEnd &&
+      (delta < distance ||
+        (delta === distance &&
+          nearest &&
+          (start < nearest.start || (start === nearest.start && position.rowId < nearest.rowId))))
+    ) {
+      nearest = candidate;
+      distance = delta;
+    }
+    if (
+      start <= viewportStart &&
+      (!before || start > before.start || (start === before.start && position.rowId > before.rowId))
+    )
+      before = candidate;
+    if (
+      start > viewportStart &&
+      (!after || start < after.start || (start === after.start && position.rowId < after.rowId))
+    )
+      after = candidate;
   }
-
-  return (
-    normalized.findLast((position) => position.start <= viewportStart)?.rowId ??
-    normalized.find((position) => position.start > viewportStart)?.rowId
-  );
+  return nearest?.rowId ?? before?.rowId ?? after?.rowId;
 }
 
 export function resolveConversationTurnNavigatorBarVisualState({

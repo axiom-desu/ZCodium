@@ -1,13 +1,32 @@
 /* oxlint-disable eslint(max-lines) -- 公开 Row 的 allow-list 构建与闭包校验必须同处一个策略边界，拆分会让 builder/validator 规则漂移。 */
-import type { ConversationShareArtifactDescriptor } from "@zcode/shared";
-import type { ArtifactRow, ConversationRow } from "@zcode/shared/zcode-protocol-v4";
+import {
+  projectShareToolDisplay,
+  conversationShareContentBlockSchema,
+  SHARE_CONTENT_LIMITS,
+  type ConversationShareContentBlock,
+  type ConversationShareArtifactDescriptor,
+} from "@zcode/shared";
+import { toolCallDisplaySchema } from "@zcode/shared/zcode-protocol-v4";
+import type {
+  ArtifactRow,
+  WireConversationRow,
+  ToolCallRow,
+} from "@zcode/shared/zcode-protocol-v4";
 
-import { ConversationShareServiceError } from "./conversationShare.js";
+import {
+  ConversationShareServiceError,
+  type ConversationShareFailureIssue,
+} from "./conversationShare.js";
 
-interface ConversationSharePublicProjection {
-  rows: ConversationRow[];
+import type { ShareContentDraft } from "./conversationShareWorkflowSnapshot.js";
+
+export interface ConversationSharePublicProjection {
+  contentBlocks?: ConversationShareContentBlock[];
+  rows: WireConversationRow[];
   selectedProductTurnIds: string[];
   artifacts: ConversationSharePublicArtifact[];
+  /** 超出内容块上限、退回原行文字的工具块数；不进入 confirm 载荷，只用于成功态提示。 */
+  omittedToolPresentationCount?: number;
 }
 
 export interface ConversationSharePublicArtifact {
@@ -62,16 +81,32 @@ function assertSafeString(value: string): void {
       "Artifact references must be represented by formal conversation artifact rows",
     );
   }
-  if (/^(?:data|file):/iu.test(value)) {
-    throwProjectionError("unsafe_structure", "Local and inline URLs cannot be shared");
+  // URI 前缀不能判定文本是否为附件；普通 file/data 文本保留，附件由正式引用校验。
+}
+
+// display 的闭集独立于 row.kind 演进；复用正式 schema，避免浅拷贝把未知嵌套字段送到 confirm。
+function projectToolDisplay(row: ToolCallRow) {
+  const parsed = toolCallDisplaySchema.safeParse(row.display);
+  if (!parsed.success) {
+    throwProjectionError("invalid_conversation", "Invalid tool display in shared conversation", {
+      rowKind: row.kind,
+      rowId: row.rowId,
+      field: ["display", ...(parsed.error.issues[0]?.path ?? [])].join("."),
+    });
   }
+  // 插件交互资源属于宿主能力，公开卡片只保留 MCP 的静态描述。
+  if (parsed.data.kind === "mcp_tool") {
+    const { ui: _ui, ...display } = parsed.data;
+    return display;
+  }
+  return parsed.data;
 }
 
 function isPublicArtifactRef(value: string): boolean {
   return /^zcode-artifact:\/\/share\/[A-Za-z0-9._~-]+$/u.test(value);
 }
 
-function assertTerminalAndSafe(rows: ConversationRow[]): void {
+function assertTerminalAndSafe(rows: WireConversationRow[]): void {
   for (const row of rows) {
     if (row.productTurnId === undefined) {
       throwProjectionError(
@@ -140,7 +175,7 @@ function assertTerminalAndSafe(rows: ConversationRow[]): void {
     if (row.kind === "artifact") {
       const { ref: _localRef, ...safeFields } = row;
       visitStrings(safeFields, assertSafeString);
-    } else if (row.kind === "toolCall" && row.output?.truncated) {
+    } else if (row.kind === "toolCall" && row.output) {
       // truncated.ref 只用于本地按需读取大工具输出，公开投影本来就只保留 output.text；
       // 对不会出现在请求里的内部 ref 做安全校验会误阻断同一轮正式结果物上传。
       visitStrings({ ...row, output: { text: row.output.text } }, assertSafeString);
@@ -174,7 +209,7 @@ function requiredMappedId(ids: Map<string, string>, sourceId: string, label: str
   return mapped;
 }
 
-function buildIdMaps(rows: ConversationRow[], selectedProductTurnIds: string[]): PublicIdMaps {
+function buildIdMaps(rows: WireConversationRow[], selectedProductTurnIds: string[]): PublicIdMaps {
   return {
     productTurnIds: allocateIds(selectedProductTurnIds, "share-product-turn"),
     turnIds: allocateIds(
@@ -200,7 +235,7 @@ function buildIdMaps(rows: ConversationRow[], selectedProductTurnIds: string[]):
   };
 }
 
-function projectBase(row: ConversationRow, index: number, ids: PublicIdMaps) {
+function projectBase(row: WireConversationRow, index: number, ids: PublicIdMaps) {
   if (!row.productTurnId) {
     throwProjectionError(
       "invalid_conversation",
@@ -223,8 +258,8 @@ function projectBase(row: ConversationRow, index: number, ids: PublicIdMaps) {
 }
 
 function projectTimelineMarker(
-  row: Extract<ConversationRow, { kind: "timelineMarker" }>,
-): Extract<ConversationRow, { kind: "timelineMarker" }>["marker"] {
+  row: Extract<WireConversationRow, { kind: "timelineMarker" }>,
+): Extract<WireConversationRow, { kind: "timelineMarker" }>["marker"] {
   switch (row.marker.type) {
     case "compact":
       return {
@@ -245,6 +280,8 @@ function projectTimelineMarker(
     case "forkNotice":
     case "forkCreated":
     case "checkpointRestored":
+    // 已在 retainedRows 中过滤；走到这里说明调用方绕过了过滤。
+    case "worktreeCreated":
       throwProjectionError(
         "invalid_conversation",
         "Timeline references outside the shared projection are not supported",
@@ -259,7 +296,11 @@ function projectTimelineMarker(
  * 一种 kind 时这里会编译失败。那是有意的闸门——公开投影是跨版本数据交换格式，往里加一种
  * 老客户端读不了的 kind 必须是个显式决定，不能靠 default 悄悄放过去。
  */
-function projectRow(row: ConversationRow, index: number, ids: PublicIdMaps): ConversationRow {
+function projectRow(
+  row: WireConversationRow,
+  index: number,
+  ids: PublicIdMaps,
+): WireConversationRow {
   const base = projectBase(row, index, ids);
   switch (row.kind) {
     case "turnHeader":
@@ -353,7 +394,7 @@ function projectRow(row: ConversationRow, index: number, ids: PublicIdMaps): Con
         inputText: row.inputText,
         ...(row.input === undefined ? {} : { input: row.input }),
         ...(row.output ? { output: { text: row.output.text } } : {}),
-        ...(row.display ? { display: { ...row.display } } : {}),
+        ...(row.display ? { display: projectToolDisplay(row) } : {}),
         ...(row.error ? { error: { ...row.error } } : {}),
         ...(row.backgrounded ? { backgrounded: row.backgrounded } : {}),
         ...(row.startedAt === undefined ? {} : { startedAt: row.startedAt }),
@@ -412,8 +453,8 @@ function assertUnique(values: string[], label: string): void {
   }
 }
 
-function assertConversationSharePublicProjection(input: {
-  rows: ConversationRow[];
+export function assertConversationSharePublicProjection(input: {
+  rows: WireConversationRow[];
   selectedProductTurnIds: string[];
 }): void {
   if (input.rows.length === 0 || input.selectedProductTurnIds.length === 0) {
@@ -590,9 +631,13 @@ function assertConversationSharePublicProjection(input: {
 }
 
 export function buildConversationSharePublicProjection(input: {
-  rows: ConversationRow[];
+  rows: WireConversationRow[];
   selectedProductTurnIds: string[];
   additionalArtifacts?: ConversationSharePublicArtifact[];
+  contentDrafts?: ShareContentDraft[];
+  toolPresentation?: boolean;
+  toolImages?: ReadonlyMap<number, Array<{ resourceId: string; mimeType: string }>>;
+  sourceRows?: readonly WireConversationRow[];
 }): ConversationSharePublicProjection {
   assertTerminalAndSafe(input.rows);
   assertUnique(input.selectedProductTurnIds, "source product turn");
@@ -615,8 +660,12 @@ export function buildConversationSharePublicProjection(input: {
 
   // 本地运行投影包含 subagent 详情和写入态标识，不能直接作为公开载荷；
   // 必须先过滤非 V1 Row，再基于剩余内容生成一套闭合的公开 ID。
+  // "已创建 worktree"标记含本机路径与 git 输出，属于本地执行环境，不进入公开载荷。
   const retainedRows = input.rows.filter(
-    (row) => row.kind !== "subagent" && row.kind !== "hookInvocation",
+    (row) =>
+      row.kind !== "subagent" &&
+      row.kind !== "hookInvocation" &&
+      !(row.kind === "timelineMarker" && row.marker.type === "worktreeCreated"),
   );
   const sourceArtifactRows = retainedRows.filter(
     (row): row is ArtifactRow => row.kind === "artifact",
@@ -682,8 +731,129 @@ export function buildConversationSharePublicProjection(input: {
     ),
     artifacts: [...artifacts, ...additionalArtifacts],
   };
+  if (input.contentDrafts?.length) {
+    projection.contentBlocks = input.contentDrafts.map((draft, index) => {
+      const entityId = requiredMappedId(ids.entityIds, draft.entityId, "content fallback");
+      const fallback = rows.find((row) => row.entityId === entityId);
+      if (!fallback) throwProjectionError("invalid_conversation", "Content fallback is missing");
+      const contentArtifacts = draft.payload.artifacts.map((artifact) =>
+        "resource_id" in artifact && artifact.resource_id
+          ? {
+              ...artifact,
+              resource_id: requiredMappedId(
+                ids.artifactIds,
+                artifact.resource_id,
+                "content resource",
+              ),
+            }
+          : artifact,
+      );
+      return conversationShareContentBlockSchema.parse({
+        id: `share-content-${index + 1}`,
+        type: "workflow",
+        version: draft.version ?? 1,
+        product_turn_id: requiredMappedId(ids.productTurnIds, draft.productTurnId, "content turn"),
+        fallback_row_id: fallback.rowId,
+        captured_at: draft.capturedAt,
+        resource_ids: contentArtifacts.flatMap((artifact) =>
+          "resource_id" in artifact && artifact.resource_id ? [artifact.resource_id] : [],
+        ),
+        payload: { ...draft.payload, artifacts: contentArtifacts },
+      });
+    });
+  }
+  if (input.toolPresentation) {
+    const originalRows = new Map(input.sourceRows?.map((row) => [row.rowId, row] as const) ?? []);
+    const agentTypes = new Map(
+      input.sourceRows?.flatMap((row) =>
+        row.kind === "subagent" ? [[row.parentToolCallId, row.subagentType] as const] : [],
+      ) ?? [],
+    );
+    const toolBlocks = retainedRows.flatMap((sourceRow, index) => {
+      if (sourceRow.kind !== "toolCall") return [];
+      const display = projectShareToolDisplay(sourceRow.output?.display);
+      const images = (input.toolImages?.get(sourceRow.rowId) ?? []).flatMap((image) => {
+        const id = ids.artifactIds.get(image.resourceId);
+        return id ? [{ resource_id: id, mime_type: image.mimeType }] : [];
+      });
+      const agentType = agentTypes.get(sourceRow.toolCallId);
+      const original = originalRows.get(sourceRow.rowId);
+      const originalTool = original?.kind === "toolCall" ? original : sourceRow;
+      const appName =
+        originalTool.cuaApp?.name ??
+        (originalTool.output?.display?.kind === "cua"
+          ? originalTool.output.display.targetApp?.displayName
+          : undefined) ??
+        (originalTool.display?.kind === "node_repl_images"
+          ? originalTool.display.app?.displayName
+          : undefined);
+      if (!display && !images.length && !agentType && !appName) return [];
+      return [
+        conversationShareContentBlockSchema.parse({
+          id: `share-content-${(projection.contentBlocks?.length ?? 0) + index + 1}`,
+          type: "tool-presentation",
+          version: 1,
+          product_turn_id: rows[index]!.productTurnId,
+          fallback_row_id: rows[index]!.rowId,
+          captured_at: sourceRow.endedAt ?? sourceRow.createdAt,
+          resource_ids: [...new Set(images.map((image) => image.resource_id))],
+          payload: {
+            ...(display ? { display } : {}),
+            ...(images.length ? { images } : {}),
+            ...(agentType ? { agent_type: agentType } : {}),
+            ...(appName ? { app_name: appName } : {}),
+          },
+        }),
+      ];
+    });
+    if (toolBlocks.length) {
+      // 工作流块优先占内容块配额；工具块按时间线顺序保留到上限，超出的退回原行文字。
+      // 修复原因：此前工具块全量写入，长会话超过 200 个块时投影断言失败，整次分享不可用；
+      // 工具块只是展示增强，缺了仍有原行文字，不应升级成阻断。
+      const room = Math.max(
+        0,
+        SHARE_CONTENT_LIMITS.blocks - (projection.contentBlocks?.length ?? 0),
+      );
+      const kept = toolBlocks.slice(0, room);
+      if (kept.length) projection.contentBlocks = [...(projection.contentBlocks ?? []), ...kept];
+      if (kept.length < toolBlocks.length) {
+        projection.omittedToolPresentationCount = toolBlocks.length - kept.length;
+      }
+    }
+  }
   assertConversationSharePublicProjection(projection);
   return projection;
+}
+
+/**
+ * 旧服务端（未协商 tool-presentation）下每轮的工具结果展示降级提示。
+ *
+ * 修复原因：此前只要结果侧有 display 就逐行报一条 content_unavailable，并借用工作流文案。
+ * 但调用侧 row.display（mcp_tool、task_output 等）在旧服务端照常随行公开，MCP 卡片并没有丢；
+ * 一轮 5 个工具调用就出 5 条一样的提示，还把真正跳过的文件挤出列表。现在只统计结果侧 kind
+ * 与调用侧不同（如 file_diff、bash_output、cua）的工具行，并按轮汇总为一条。
+ */
+export function collectLegacyToolPresentationWarnings(
+  rows: readonly WireConversationRow[],
+  turnOrdinals: ReadonlyMap<string, number>,
+): ConversationShareFailureIssue[] {
+  const lostByTurn = new Map<string, number>();
+  for (const row of rows) {
+    if (row.kind !== "toolCall" || !row.productTurnId) continue;
+    const display = projectShareToolDisplay(row.output?.display) as { kind: string } | undefined;
+    if (!display || display.kind === row.display?.kind) continue;
+    lostByTurn.set(row.productTurnId, (lostByTurn.get(row.productTurnId) ?? 0) + 1);
+  }
+  return [...lostByTurn].map(([productTurnId, count]) => {
+    const turnOrdinal = turnOrdinals.get(productTurnId);
+    return {
+      code: "tool_presentation_unavailable",
+      scope: "turn",
+      productTurnId,
+      ...(turnOrdinal === undefined ? {} : { turnOrdinal }),
+      actual: count,
+    };
+  });
 }
 
 function extensionOf(displayName: string): string {

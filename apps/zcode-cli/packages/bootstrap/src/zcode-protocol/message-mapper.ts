@@ -1,8 +1,18 @@
+import { normalizeGenUiInput } from "@zcode/core";
+import { genUiModelContextSchema } from "@zcode/shared/gen-ui";
 import type { ZCodeMessagePart, ZCodeMessageWithParts, ZCodeToolState } from "@zcode/shared";
+import { PROVIDER_REPLAY_PART_METADATA_KEY } from "@zcode/contracts";
 import type { MessagePart, MessageWithParts, ToolState } from "@zcode/contracts";
 import { shouldHideInvalidToolCallFromProduct } from "../tool-call-product-visibility.js";
 
 export function mapMessageWithParts(message: MessageWithParts): ZCodeMessageWithParts {
+  const intent =
+    message.info.metadata?.conversationInputIntent ?? message.info.metadata?.inputIntent;
+  const context = genUiModelContextSchema.safeParse(
+    intent && typeof intent === "object"
+      ? (intent as Record<string, unknown>).genUiContext
+      : undefined,
+  );
   return {
     info:
       message.info.role === "user"
@@ -56,7 +66,21 @@ export function mapMessageWithParts(message: MessageWithParts): ZCodeMessageWith
         (part) =>
           part.type !== "tool" || !shouldHideInvalidToolCallFromProduct(part.tool, part.metadata),
       )
-      .map(mapMessagePart),
+      .map((part) => {
+        // 历史读取和搜索索引同走此出口，旧尾块复用 CLI 解码器，不改持久正文。
+        if (
+          message.info.role === "user" &&
+          !message.info.synthetic &&
+          part.type === "text" &&
+          !part.synthetic
+        ) {
+          return mapMessagePart({
+            ...part,
+            text: normalizeGenUiInput(part.text, context.success ? context.data : undefined).text,
+          });
+        }
+        return mapMessagePart(part);
+      }),
   };
 }
 
@@ -71,7 +95,7 @@ function mapMessagePart(part: MessagePart): ZCodeMessagePart {
       return {
         ...base,
         ignored: part.ignored,
-        metadata: part.metadata,
+        metadata: withoutInternalPartMetadata(part.metadata, TEXT_PART_INTERNAL_METADATA_KEYS),
         synthetic: part.synthetic,
         text: part.text,
         type: "text",
@@ -179,6 +203,8 @@ function mapMessagePart(part: MessagePart): ZCodeMessagePart {
         type: "timeline",
         verification: part.timelineType === "goal_verification" ? part.verification : undefined,
         verificationId: part.timelineType === "goal_verification" ? part.verificationId : undefined,
+        worktreeCreation:
+          part.timelineType === "worktree_creation" ? { ...part.worktreeCreation } : undefined,
       };
     case "subtask":
       return {
@@ -202,16 +228,27 @@ function mapMessagePart(part: MessagePart): ZCodeMessagePart {
   }
 }
 
+// providerToolName 只用于 Agent cold hydration 恢复模型原始空名；App 使用 ToolPart.tool 的
+// non-empty 占位值。providerReplay 是只给模型回放的 Gemini 签名（google-gemini-protocols.md §4.3）。
+// 两者都是 Agent 内部字段，不能投影到公共协议。
+const TOOL_PART_INTERNAL_METADATA_KEYS = ["providerToolName", PROVIDER_REPLAY_PART_METADATA_KEY];
+const TEXT_PART_INTERNAL_METADATA_KEYS = [PROVIDER_REPLAY_PART_METADATA_KEY];
+
 function mapToolPartMetadata(
   metadata: Record<string, unknown> | undefined,
 ): Record<string, unknown> | undefined {
-  if (!metadata || !Object.prototype.hasOwnProperty.call(metadata, "providerToolName")) {
+  return withoutInternalPartMetadata(metadata, TOOL_PART_INTERNAL_METADATA_KEYS);
+}
+
+function withoutInternalPartMetadata(
+  metadata: Record<string, unknown> | undefined,
+  internalKeys: readonly string[],
+): Record<string, unknown> | undefined {
+  if (!metadata || !internalKeys.some((key) => Object.hasOwn(metadata, key))) {
     return metadata;
   }
-  // providerToolName 只用于 Agent cold hydration 恢复模型原始空名；App 使用
-  // ToolPart.tool 的 non-empty 占位值，不能把内部 provider 字段投影到公共协议。
   const visibleMetadata = { ...metadata };
-  delete visibleMetadata.providerToolName;
+  for (const key of internalKeys) delete visibleMetadata[key];
   return Object.keys(visibleMetadata).length > 0 ? visibleMetadata : undefined;
 }
 
@@ -256,8 +293,8 @@ function mapToolStateMetadata(
     return metadata;
   }
   const protocolMetadata = { ...metadata };
-  // readFileState 携带完整文件快照，只用于 agent resume 内部恢复；
-  // app/remote protocol 只需要展示 metadata，不能把文件内容藏在 tool state metadata 里透出。
+  // readFileState 是读取状态快照（新快照只有正文哈希，升级前的旧快照带正文全文），只用于 agent
+  // 冷恢复和 rewind 内部重建；app/remote protocol 只需要展示 metadata，不能把它和旧快照里的文件内容透出。
   delete protocolMetadata.readFileState;
   return protocolMetadata;
 }

@@ -3,6 +3,7 @@ import { DropdownMenu as DropdownMenuPrimitive } from "radix-ui";
 import { CheckIcon, ChevronRightIcon } from "lucide-react";
 
 import { cn } from "../lib/utils.js";
+import { useMenuLayoutShiftGuard } from "./menuLayoutShiftGuard.js";
 
 function DropdownMenu({ ...props }: React.ComponentProps<typeof DropdownMenuPrimitive.Root>) {
   return <DropdownMenuPrimitive.Root data-slot="dropdown-menu" {...props} />;
@@ -25,12 +26,25 @@ function DropdownMenuContent({
   className,
   align = "start",
   sideOffset = 2,
+  ref,
+  onPointerUpCapture,
+  onClickCapture,
   ...props
 }: React.ComponentProps<typeof DropdownMenuPrimitive.Content>) {
+  const guard = useMenuLayoutShiftGuard(ref);
   return (
     <DropdownMenuPrimitive.Portal>
       <DropdownMenuPrimitive.Content
         data-slot="dropdown-menu-content"
+        ref={guard.ref}
+        onPointerUpCapture={(event) => {
+          guard.onPointerUpCapture();
+          onPointerUpCapture?.(event);
+        }}
+        onClickCapture={(event) => {
+          guard.onClickCapture(event);
+          if (!event.isPropagationStopped()) onClickCapture?.(event);
+        }}
         sideOffset={sideOffset}
         align={align}
         className={cn(
@@ -218,9 +232,11 @@ function DropdownMenuSubTrigger({
   className,
   inset,
   children,
+  indicator,
   ...props
 }: React.ComponentProps<typeof DropdownMenuPrimitive.SubTrigger> & {
   inset?: boolean;
+  indicator?: React.ReactNode;
 }) {
   return (
     <DropdownMenuPrimitive.SubTrigger
@@ -233,7 +249,9 @@ function DropdownMenuSubTrigger({
       {...props}
     >
       {children}
-      <ChevronRightIcon className="ml-auto size-4 text-foreground-subtle group-data-[highlighted]/dropdown-menu-sub-trigger:text-foreground-subtle" />
+      {indicator ?? (
+        <ChevronRightIcon className="ml-auto size-4 text-foreground-subtle group-data-[highlighted]/dropdown-menu-sub-trigger:text-foreground-subtle" />
+      )}
     </DropdownMenuPrimitive.SubTrigger>
   );
 }

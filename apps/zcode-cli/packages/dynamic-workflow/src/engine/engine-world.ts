@@ -7,8 +7,9 @@
  */
 
 import { canonicalJson, inputHash } from "./hash.js";
+import { heldResolution } from "./replay-order.js";
 import { boundWorldReadInput } from "./world-read-input.js";
-import { hashMismatch } from "./scheduler.js";
+import { hashMismatch } from "./hash-mismatch.js";
 import type { EngineState } from "./engine-state.js";
 import type {
   InstanceRef,
@@ -27,6 +28,13 @@ export function readWorld(
   args: unknown[],
 ): Promise<unknown> {
   if (state.isRunSettled()) return Promise.reject(state.runError());
+  if (op === "run") {
+    const denied = undeclaredWorldRun(state, siteId, args);
+    if (denied !== undefined) {
+      state.failRun(denied);
+      return Promise.reject(denied);
+    }
+  }
   const ordinal = state.nextOrdinal(siteId);
   const instance: InstanceRef = { siteId, ordinal };
   // inputHash 覆盖 `{op, args}`（而非单实参的 `{op, arg}`）。这是**有意的载荷形变**：
@@ -47,19 +55,25 @@ export function readWorld(
       return Promise.reject(err);
     }
     // 完结命中短路（journal 化世界读取使 resume 免疫于 run 与 resume 之间的磁盘变化）。
+    // 释放点过 replay 次序闸：一条扇出分支里的 world 读取同样是别人的续体在等的东西，
+    // 按准入顺序放会把 join 之后的序号错位（docs/execution-engine.md「Replaying the settle order」）。
     if (recorded.status === "completed") {
-      state.record({ type: "node-settled", instance, outcome: "ok", cached: true });
-      return Promise.resolve(recorded.result);
+      return heldResolution(state.holdForReplay, instance, () => {
+        state.record({ type: "node-settled", instance, outcome: "ok", cached: true });
+        return recorded.result;
+      });
     }
     if (recorded.status === "failed") {
-      state.record({
-        type: "node-settled",
-        instance,
-        outcome: "failed",
-        cached: true,
-        error: recorded.error,
+      return heldResolution(state.holdForReplay, instance, () => {
+        state.record({
+          type: "node-settled",
+          instance,
+          outcome: "failed",
+          cached: true,
+          error: recorded.error,
+        });
+        throw WorkflowError.fromJSON(recorded.error!);
       });
-      return Promise.reject(WorkflowError.fromJSON(recorded.error!));
     }
     // status === "running"：崩溃于执行中，落到下面重新 live 执行。
   }
@@ -125,6 +139,46 @@ export function readWorld(
   );
 }
 
+/**
+ * world.run 的准入核验（docs/dynamic-workflow/authoring.md「Running commands」）。它排在铸 ordinal、
+ * 落 journal、问导入缓存、进 driver **之前**——被拒的请求不留行、不发事件、不占序号，更不执行。
+ *
+ * 修 bug（2026-12-01）：以前这里不复验，授权只靠编译期（字面量 + 确认窗），假设「脚本能发的请求
+ * 都是 analyzer 扫到的调用点」。但 workflow 脚本是任意 TypeScript，cell 不是安全边界：代码能绕过
+ * lowering 直接拿到宿主桥发 `run`（`__host` 一直挂在 globalThis 上，引导脚本的顶层函数 `__worldRead`
+ * 等也是 context 全局），而确认门只认编译期扫到的字面量——文本里没有 world.run 的脚本按只读放行，
+ * 命令却跑了。所以运行期只认一样东西：用户批准过的命令集，它随编译产物带进引擎（`worldRunCommands`）。
+ *
+ * 核验的是命令，不是参数，也不是站点。这是已确认的决定（authoring.md 同一节记有确认记录）：确认窗
+ * 展示的就是命令集，对参数不作承诺；站点是编译器内部的编号，用户看不到，按站点或按命令集核验能跑
+ * 的命令完全一样。
+ */
+function undeclaredWorldRun(
+  state: EngineState,
+  siteId: string,
+  args: unknown[],
+): WorkflowError | undefined {
+  // 命令不是字符串时集合里不会有它：`has` 对任何值都安全。
+  const command = args[0];
+  if (state.worldRunCommands().has(command as string)) return undefined;
+  // 只描述本条请求。此前获准的命令可能已经改变了工作区。
+  return new WorkflowError(
+    "UndeclaredWorldRun",
+    `world.run request received at site ${echo(siteId)} with command ${echo(command)}; ` +
+      `the compiled script does not declare that command. This request was blocked.`,
+  );
+}
+
+/** 错误信息里一个值的预览上限。这两个值都来自 cell，不截断的话一段超长字符串会随 run 级失败进 journal、日志与模型结果。 */
+const UNDECLARED_RUN_ECHO_MAX_CHARS = 120;
+
+function echo(value: unknown): string {
+  const text = canonicalJson(value);
+  return text.length > UNDECLARED_RUN_ECHO_MAX_CHARS
+    ? `${text.slice(0, UNDECLARED_RUN_ECHO_MAX_CHARS)}…`
+    : text;
+}
+
 function settleWorldRead(
   state: EngineState,
   instance: InstanceRef,
@@ -181,23 +235,36 @@ export function closeImportCache(
 }
 
 /**
- * resume 时恢复关门判定与「曾 live 的 ask 实例」集合。
+ * resume 时恢复关门判定、「曾 live 的 ask 实例」集合，以及「关门之前就已准入的 ask 实例」集合。
  *
  * 事实来源是本 run 自己的事件：live 节点在准入时发 `node-queued`（ask 的带 actor ref），缓存
  * 命中只发 `node-settled cached:true`，所以「哪些 ask 曾 live」是精确集合。门是否已关则由
  * `import-cache-closed` 事件决定——ask 转 live 不再意味着关门（它可能一个文件都没碰），只有
  * 写入才关，而写入这件事只有这条事件记着。零 schema 变更。
+ *
+ * `queuedBeforeClose` 同样零 schema 变更，靠的是**事件次序**：续跑在飞 ask 的判定与该 ask 的
+ * `node-queued` 落在准入的同一个同步片里（见 scheduler 的 admitAsk → tryImportedSettle →
+ * admitLive），所以「准入那一刻门开着」⇔「这条 node-queued 早于第一条 import-cache-closed」。
+ * 没有关门事件时全体都算在内。
  */
 export function recoverImportClosure(
   journal: JournalStorePort,
   runId: string,
-): { live: ReadonlySet<string>; closed: boolean } {
+): { live: ReadonlySet<string>; queuedBeforeClose: ReadonlySet<string>; closed: boolean } {
   const live = new Set<string>();
+  const queuedBeforeClose = new Set<string>();
   let closed = false;
-  for (const { event } of journal.listEvents(runId)) {
+  // 只读判定要的两种事件（docs/execution-engine.md「Reading the journal」）；类型过滤保序，
+  // 所以「node-queued 早于第一条 import-cache-closed」在过滤后的序列上照样成立。
+  for (const { event } of journal.listEvents(runId, {
+    types: ["node-queued", "import-cache-closed"],
+    reportItems: { limit: 0 },
+  })) {
     if (event.type === "import-cache-closed") closed = true;
     if (event.type !== "node-queued" || event.kind !== "ask") continue;
-    live.add(refToString(event.instance));
+    const key = refToString(event.instance);
+    live.add(key);
+    if (!closed) queuedBeforeClose.add(key);
   }
-  return { live, closed };
+  return { live, queuedBeforeClose, closed };
 }

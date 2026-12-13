@@ -31,6 +31,7 @@ export function isCollaborationMode(value: unknown): value is CollaborationMode 
     value === "build" ||
     value === "edit" ||
     value === "yolo" ||
+    value === "guarded" ||
     value === "auto"
   );
 }
@@ -51,6 +52,7 @@ export function decodeSessionRow(row: SessionRow): SessionInfo {
   return {
     id: row.id as SessionId,
     projectID: row.project_id as ProjectId,
+    ...(row.owner_project_path ? { ownerProjectPath: row.owner_project_path } : {}),
     workspaceID: row.workspace_id ? (row.workspace_id as WorkspaceId) : undefined,
     parentID: row.parent_id ? (row.parent_id as SessionId) : undefined,
     traceID: row.trace_id ? (row.trace_id as TraceId) : undefined,
@@ -59,6 +61,7 @@ export function decodeSessionRow(row: SessionRow): SessionInfo {
     directory: row.directory,
     path: row.path ?? undefined,
     title: row.title,
+    lastOutcome: row.last_outcome ?? undefined,
     titleSource: decodeSessionTitleSource(row.title_source),
     titleMessageID: row.title_message_id ? (row.title_message_id as MessageId) : undefined,
     version: row.version,
@@ -74,7 +77,7 @@ export function decodeSessionRow(row: SessionRow): SessionInfo {
       updated: row.time_updated,
       titleUpdated: row.time_title_updated ?? undefined,
       compacting: row.time_compacting ?? undefined,
-      archived: row.time_archived ?? undefined,
+      deleted: row.time_deleted ?? undefined,
     },
   };
 }

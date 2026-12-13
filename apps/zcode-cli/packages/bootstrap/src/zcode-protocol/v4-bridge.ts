@@ -1,11 +1,17 @@
+import { resolve } from "node:path";
+import { resolveStoredWorkspaceDirectories, workspaceRefWithCwd } from "./workspace.js";
+import { SessionLifecycleError } from "../session-lifecycle/index.js";
+import { closeSessionRuntime, getSessionLifecycle } from "./session-residency.js";
+import { isReadonlyAgentSessionKind } from "@zcode/shared";
 import { readBackgroundBashOutputFromOwner } from "./background-work-owner.js";
 // v4 网关 binder。
 // 定位：ConversationV4Gateway 是域无关的通道运行时，本文件把它绑到协议服务器上下文：
 // - 帧出口 = context.notify（stdio NDJSON notification，与旧 session/event 同一条管道并存）；
 // - 命令执行 = V4CommandExecutor（zcode-protocol-v4/commands/，原生直驱 core）；
 //   20 命令全部原生，supports() 未命中（未知命令）→ notImplemented。
-// - 过渡钩子（ensureModelReady / afterLegacyStateMutation / closeSession /
-//   createSessionRecord / child record registration / resumePersistedSession）在此注入旧协议实现，随旧协议一同删除。
+// - 过渡钩子（afterLegacyStateMutation / deleteSession /
+//   createSessionRecord / child record registration / resumePersistedSession）在此注入旧实现，
+//   死期 = M5 波次 2（随旧协议一同删除）。
 //
 // 不做桥接：依赖方向只允许 旧目录 → v4 目录。
 // 本文件在旧目录，import v4 executor 合法；v4 目录禁止反向 import 本目录任何模块。
@@ -15,19 +21,24 @@ import {
   type ZCodeSessionContextUsage,
   type ZCodeWorkspaceRef,
 } from "@zcode/shared";
-import { createExternalTurnFaultError } from "@zcode/core";
+import { createExternalTurnFaultError, normalizeGenUiInput } from "@zcode/core";
 import {
   V4_NOTIFICATIONS,
   conversationInputIntentSchema,
   type AttachmentRef,
   type CommandEnvelope,
   type ConversationInputIntent,
+  type ConversationSnapshot,
   type V4ConversationFileChangesResult,
   type V4ConversationFileRewindPreviewResult,
   type SessionSummary,
 } from "@zcode/shared/zcode-protocol-v4";
 import { V4CommandExecutor } from "../zcode-protocol-v4/commands/executor.js";
-import { V4QueuePromotionLeaseUnavailableError } from "../zcode-protocol-v4/commands/handlers/queue.js";
+import { resolveEditedInput } from "../zcode-protocol-v4/commands/input-intent.js";
+import {
+  V4QueueItemEditLockedError,
+  V4QueuePromotionLeaseUnavailableError,
+} from "../zcode-protocol-v4/commands/handlers/queue.js";
 import { V4CapabilityUnsupportedError } from "../zcode-protocol-v4/commands/handlers/interaction-background.js";
 import {
   buildColdFileChangeSummaries,
@@ -38,7 +49,10 @@ import {
   mergeColdConversationEvents,
 } from "../zcode-protocol-v4/cold-event-merge.js";
 import { lookupGlobalCreateSessionCommand } from "../zcode-protocol-v4/create-session-command-fact.js";
-import type { V4CommandCoreHost } from "../zcode-protocol-v4/commands/types.js";
+import type {
+  V4CommandCoreHost,
+  V4QueuedTurnExecution,
+} from "../zcode-protocol-v4/commands/types.js";
 import type {
   ConversationRowTargetResolution,
   SessionUsageSeed,
@@ -49,12 +63,17 @@ import { resolveStableForkTargetFromTranscript } from "../zcode-protocol-v4/stab
 import { shouldAutoDrainV4QueueHead } from "../zcode-protocol-v4/queue-auto-drain.js";
 import { persistAssistantFeedback } from "../zcode-protocol-v4/assistant-feedback-persistence.js";
 import {
+  persistHighspeedMetrics,
+  persistHighspeedTiming,
+} from "../zcode-protocol-v4/highspeed-metrics-persistence.js";
+import {
   TASK_LIST_SESSION_TYPES,
   isTaskListSessionType,
 } from "../zcode-protocol-v4/task-list-session-membership.js";
 import {
   loadPersistentCommandFacts,
   savePersistentCommandFact,
+  settleCompactCommandInput,
 } from "../zcode-protocol-v4/persistent-command-facts.js";
 import {
   ConversationV4Gateway,
@@ -73,16 +92,22 @@ import type {
   ForkCommitBundle,
   GoalStatus,
   MessageId,
-  ModelSelection,
+  MessageWithParts,
   SessionEvent,
+  SessionEventStorePort,
   SessionId,
+  SessionInfo,
+  SessionStorePort,
   StableForkGoalBoundaryMetadata,
   TraceId,
   TurnId,
   WorkspaceId,
 } from "@zcode/contracts";
 import { HYDRATION_TRACE_ID } from "../zcode-protocol-v4/projection-state.js";
+import { cloneModelSelection, derivedSessionModelSelection } from "./fork-model-selection.js";
 import { resolveWorkspaceRefFromId } from "./mapper.js";
+import { projectIdFromDirectory } from "../app/paths.js";
+import { resolveWorkspaceHookTrustIdentityForWorkspace } from "@zcode/adapters/config";
 import { buildLiveWorkspaceConfigStateV4 } from "./v4-workspace-config.js";
 import {
   hasSessionModelProvider,
@@ -90,9 +115,10 @@ import {
 } from "./workspace-model-runtime.js";
 import {
   afterStateMutation,
-  activateSessionForResume,
+  activateSessionRuntime,
+  discardFailedSessionResume,
   createSessionRecordForV4,
-  ensureSessionModelAvailableForNextTurn,
+  isLocalSessionDirectoryInWorkspace,
   listSessionSubagents,
   registerForkedSession,
   readSessionContextUsage,
@@ -129,43 +155,19 @@ function sessionUsageSeedFromRuntimeContextUsage(
   };
 }
 
-const STABLE_FORK_MODES = new Set<CollaborationMode>(["plan", "build", "edit", "yolo", "auto"]);
+const STABLE_FORK_MODES = new Set<CollaborationMode>([
+  "plan",
+  "build",
+  "edit",
+  "yolo",
+  "guarded",
+  "auto",
+]);
 
 function stableForkMode(value: string, fallback: CollaborationMode): CollaborationMode {
   return STABLE_FORK_MODES.has(value as CollaborationMode)
     ? (value as CollaborationMode)
     : fallback;
-}
-
-function modelSelectionWithOptionFallback(
-  selection: ModelSelection | undefined,
-  fallback: ModelSelection | undefined,
-): ModelSelection | undefined {
-  if (!selection) return fallback && cloneModelSelection(fallback);
-  // 兼容旧 fork 消息可能缺少 reasoning；输出预算属于单次请求，不属于 Selection。
-  const reasoningLevel = selection.options?.reasoningLevel ?? fallback?.options?.reasoningLevel;
-  return {
-    providerId: selection.providerId,
-    modelId: selection.modelId,
-    ...(reasoningLevel !== undefined
-      ? {
-          options: {
-            ...(reasoningLevel !== undefined ? { reasoningLevel } : {}),
-          },
-        }
-      : {}),
-  };
-}
-
-function cloneModelSelection(
-  selection: ReturnType<ZCodeProtocolSessionRecord["app"]["runtime"]["getSessionModelSelection"]>,
-): ModelSelection | undefined {
-  if (!selection) return undefined;
-  return {
-    providerId: selection.providerId,
-    modelId: selection.modelId,
-    ...(selection.options ? { options: { ...selection.options } } : {}),
-  };
 }
 
 async function readConversationFileChanges(
@@ -261,14 +263,20 @@ async function previewConversationFileRewind(
 }
 
 interface InputCommandForAdmission {
+  inputOrigin?: "desktop" | "mobile";
+  conversationQuotes?: import("@zcode/contracts").TurnInputIntentMetadata["conversationQuotes"];
+  botGroupSource?: ConversationInputIntent["botGroupSource"];
   kind: ConversationInputIntent["kind"];
   text: string;
   attachments: readonly AttachmentRef[];
+  genUiContext?: ConversationInputIntent["genUiContext"];
   sharedContextRefs?: ConversationInputIntent["sharedContextRefs"];
   requestedDelivery?: ConversationInputIntent["delivery"]["requested"];
   admittedDelivery?: ConversationInputIntent["delivery"]["admitted"];
   fallbackReasonCode?: string;
+  highspeed?: ConversationInputIntent["highspeed"];
   provenance?: ConversationInputIntent["provenance"];
+  source?: ConversationInputIntent["source"];
 }
 
 type ResolveAdmissionRowTarget = (
@@ -287,11 +295,9 @@ function admissionAttachmentRefs(
       attachment.ref
         ? [
             {
+              // 重试／编辑必须保留与原 row 相同的附件来源，不能重新枚举字段丢失文本材料标记。
+              ...attachment,
               ref: attachment.ref,
-              fileName: attachment.fileName,
-              mime: attachment.mime,
-              bytes: attachment.bytes,
-              ...(attachment.previewRef ? { previewRef: attachment.previewRef } : {}),
             },
           ]
         : [],
@@ -303,7 +309,7 @@ function admissionAttachmentRefs(
  * admission 只持久化真正会产生输入的命令。edit/retry 不能从 payload 猜 intent；
  * 必须复用 projection 的 canonical target，并把旧来源折叠进 provenance。
  */
-function resolveInputCommandForAdmission(
+export function resolveInputCommandForAdmission(
   envelope: CommandEnvelope,
   admissionSessionId: string,
   resolveRowTarget: ResolveAdmissionRowTarget,
@@ -341,12 +347,25 @@ function resolveInputCommandForAdmission(
       text: string;
       attachments?: AttachmentRef[];
       context_refs?: ConversationInputIntent["sharedContextRefs"];
+      genUiContext?: ConversationInputIntent["genUiContext"];
+      highspeedMeta?: ConversationInputIntent["highspeed"];
+      inputOrigin?: "desktop" | "mobile";
+      conversationQuotes?: import("@zcode/contracts").TurnInputIntentMetadata["conversationQuotes"];
+      botGroupSource?: ConversationInputIntent["botGroupSource"];
+      source?: ConversationInputIntent["source"];
     };
     return {
       kind: envelope.type,
-      text: payload.text,
+      ...(envelope.type === "sendText"
+        ? normalizeGenUiInput(payload.text, payload.genUiContext)
+        : { text: payload.text }),
       attachments: payload.attachments ?? [],
       ...(payload.context_refs ? { sharedContextRefs: payload.context_refs } : {}),
+      ...(payload.highspeedMeta ? { highspeed: payload.highspeedMeta } : {}),
+      ...(payload.inputOrigin ? { inputOrigin: payload.inputOrigin } : {}),
+      ...(payload.conversationQuotes ? { conversationQuotes: payload.conversationQuotes } : {}),
+      ...(payload.botGroupSource ? { botGroupSource: payload.botGroupSource } : {}),
+      ...(payload.source ? { source: payload.source } : {}),
     };
   }
   if (envelope.type === "compact") {
@@ -357,34 +376,66 @@ function resolveInputCommandForAdmission(
   const payload = envelope.payload as {
     target: { rowId: number; entityId: string };
     newText?: string;
+    conversationQuotes?: ConversationInputIntent["conversationQuotes"];
     attachments?: AttachmentRef[];
   };
   const resolution = resolveRowTarget(envelope.sessionId, payload.target, envelope.type);
   if (!resolution?.ok || !resolution.editTarget) return null;
   const canonical = resolution.editTarget;
+  const replacement =
+    envelope.type === "editUserQuery"
+      ? resolveEditedInput(
+          envelope.payload as import("@zcode/shared/zcode-protocol-v4").CommandPayloadMap["editUserQuery"],
+          canonical,
+        )
+      : undefined;
+  // Side's first input belongs to the child; resumeGoal is a control command, not a parent user input.
+  if (replacement?.kind === "createSelectionSideSession" || replacement?.kind === "resumeGoal")
+    return null;
+  const editPayload =
+    envelope.type === "editUserQuery"
+      ? (envelope.payload as import("@zcode/shared/zcode-protocol-v4").CommandPayloadMap["editUserQuery"])
+      : undefined;
 
-  // 会先提交 append-only branch cut，不再为 edit 创建 hidden child。
+  // Normal replacements stay in the original branch; explicit Side admission belongs to the child.
   const originalSourceCommandId =
     canonical.intent.provenance?.sourceCommandId ?? canonical.intent.sourceCommandId;
+  const sharedContextRefs = editPayload?.replacementKind
+    ? editPayload.context_refs
+    : (editPayload?.context_refs ?? canonical.intent.sharedContextRefs);
+  const source = editPayload?.replacementKind ? editPayload.source : canonical.intent.source;
   return {
-    kind: canonical.intent.kind,
-    text:
-      envelope.type === "editUserQuery"
-        ? (payload.newText ?? canonical.intent.text)
-        : canonical.intent.text,
+    kind: replacement?.kind ?? canonical.intent.kind,
+    ...((editPayload?.genUiContext ?? canonical.intent.genUiContext) !== undefined
+      ? { genUiContext: editPayload?.genUiContext ?? canonical.intent.genUiContext }
+      : {}),
+    ...(sharedContextRefs ? { sharedContextRefs: [...sharedContextRefs] } : {}),
+    ...(source ? { source } : {}),
+    ...(canonical.intent.inputOrigin ? { inputOrigin: canonical.intent.inputOrigin } : {}),
+    ...((payload.conversationQuotes ?? canonical.intent.conversationQuotes)
+      ? { conversationQuotes: payload.conversationQuotes ?? canonical.intent.conversationQuotes }
+      : {}),
+    ...(!editPayload?.replacementKind && canonical.intent.botGroupSource
+      ? { botGroupSource: canonical.intent.botGroupSource }
+      : {}),
+    text: replacement?.canonicalText ?? canonical.intent.text,
     attachments:
       envelope.type === "editUserQuery" && payload.attachments
         ? payload.attachments
         : admissionAttachmentRefs(canonical.intent.attachments),
-    ...(canonical.intent.requestedDelivery
-      ? { requestedDelivery: canonical.intent.requestedDelivery }
-      : {}),
-    ...(canonical.intent.admittedDelivery
-      ? { admittedDelivery: canonical.intent.admittedDelivery }
-      : {}),
-    ...(canonical.intent.fallbackReasonCode
-      ? { fallbackReasonCode: canonical.intent.fallbackReasonCode }
-      : {}),
+    ...(editPayload?.replacementKind || replacement?.kind === "compact"
+      ? { requestedDelivery: "startNow" as const, admittedDelivery: "startNow" as const }
+      : {
+          ...(canonical.intent.requestedDelivery
+            ? { requestedDelivery: canonical.intent.requestedDelivery }
+            : {}),
+          ...(canonical.intent.admittedDelivery
+            ? { admittedDelivery: canonical.intent.admittedDelivery }
+            : {}),
+          ...(canonical.intent.fallbackReasonCode
+            ? { fallbackReasonCode: canonical.intent.fallbackReasonCode }
+            : {}),
+        }),
     ...(originalSourceCommandId
       ? {
           provenance: canonical.intent.provenance ?? {
@@ -397,7 +448,7 @@ function resolveInputCommandForAdmission(
   };
 }
 
-function isConversationInputAdmissionCommand(type: CommandEnvelope["type"]): boolean {
+export function isConversationInputAdmissionCommand(type: CommandEnvelope["type"]): boolean {
   return (
     type === "sendText" ||
     type === "sendGoalCommand" ||
@@ -423,7 +474,11 @@ function buildForkInitialInput(
     queueItemId: admission.queueItemId,
     clientId: envelope.clientId || "cli",
     kind: input.kind,
+    ...(input.inputOrigin ? { inputOrigin: input.inputOrigin } : {}),
+    ...(input.conversationQuotes ? { conversationQuotes: input.conversationQuotes } : {}),
+    ...(input.botGroupSource ? { botGroupSource: input.botGroupSource } : {}),
     text: input.text,
+    ...(input.genUiContext !== undefined ? { genUiContext: input.genUiContext } : {}),
     attachments: input.attachments,
     delivery: {
       requested,
@@ -436,6 +491,7 @@ function buildForkInitialInput(
       : { state: "notRequested" },
     dispatch: { state: "admitted" },
     admittedAt: admission.admittedAt,
+    ...(input.highspeed ? { highspeed: input.highspeed } : {}),
     ...(input.provenance ? { provenance: input.provenance } : {}),
   });
   return {
@@ -537,7 +593,7 @@ async function recordForkStartFailureBestEffort(
  * Fork bundle commit 是命令 PONR；后续 catalog/model/resume/snapshot 仅恢复 runtime 可达性。
  * 该阶段失败必须留下可重试事实与 warning，但不能把 durable accepted child 反转成 failed。
  */
-async function registerCommittedForkBestEffort(
+export async function registerCommittedForkBestEffort(
   context: ZCodeProtocolAgentServerContext,
   record: ZCodeProtocolSessionRecord,
   fork: Parameters<typeof registerForkedSession>[2],
@@ -568,6 +624,86 @@ async function registerCommittedForkBestEffort(
   }
 }
 
+/** turn 终态耗时持久化所需的窄化上下文；结构化类型保证与完整 server context 兼容。 */
+export interface HighspeedTurnTerminalPersistenceContext {
+  sessions: Map<
+    string,
+    { eventStore: SessionEventStorePort; traceContext: { traceId: string | number } }
+  >;
+  deps: { sessionStore?: SessionStorePort };
+  v4Gateway?: { ingest(sessionId: string, event: SessionEvent): unknown };
+  logger?: { warn(message: string, data?: Record<string, unknown>): void };
+}
+
+/**
+ * turn 终态钩子：把投影累计的真实耗时拆分落到 transcript 的 metadata.highspeed。
+ * Bug 根因（2026-08-31 审计 #1）：该钩子由 gateway 对所有 TurnComplete/TurnError 触发，
+ * 且投影对普通 turn 也写入 modelDurationMs/toolDurationMs，原“双 undefined 才返回”的
+ * 守卫永不生效——每个普通 turn 终态都会先做一次全量 sessionStore.messages() 扫描，
+ * 最后才因 metadata.highspeed 缺失返回，长会话热路径白白承担 O(N) I/O。
+ * userInput row 自带持久化的 highspeed 身份，进入扫描前先按它短路。
+ */
+export function persistHighspeedTimingOnTurnTerminal(
+  context: HighspeedTurnTerminalPersistenceContext,
+  sessionId: string,
+  event: SessionEvent,
+  snapshot: ConversationSnapshot,
+): void {
+  const record = context.sessions.get(sessionId);
+  const sessionStore = context.deps.sessionStore;
+  const payload = event.payload as { inputId?: unknown; duration?: unknown };
+  const inputId = typeof payload.inputId === "string" ? payload.inputId : undefined;
+  const header = snapshot.rows.window
+    .filter(
+      (row): row is Extract<(typeof snapshot.rows.window)[number], { kind: "turnHeader" }> =>
+        row.kind === "turnHeader" &&
+        (inputId === undefined
+          ? row.turnId === String(event.turnId)
+          : row.sourceCommandId === inputId),
+    )
+    .at(-1);
+  if (!record || !sessionStore || !header?.sourceCommandId) return;
+  const user = snapshot.rows.window.find(
+    (row) => row.kind === "userInput" && row.sourceCommandId === header.sourceCommandId,
+  );
+  if (!user || user.kind !== "userInput") return;
+  if (!user.highspeed) return;
+  if (header.modelDurationMs === undefined && header.toolDurationMs === undefined) {
+    return;
+  }
+  void persistHighspeedTiming({
+    sessionStore,
+    eventStore: record.eventStore,
+    sessionId,
+    sourceCommandId: header.sourceCommandId,
+    timing: {
+      modelDurationMs: header.modelDurationMs ?? 0,
+      toolDurationMs: header.toolDurationMs ?? 0,
+      otherDurationMs: header.otherDurationMs ?? 0,
+    },
+    ...(header.outputTokens !== undefined ? { outputTokens: header.outputTokens } : {}),
+    ...(header.activeMs !== undefined ? { durationMs: header.activeMs } : {}),
+    // fallbackAt 只存在于 live 投影：终态一并写入 transcript，HighspeedMetricsUpdated 与 cold
+    // hydration 才不会丢掉它（spec §5）。
+    ...(user.highspeed.fallbackAt !== undefined ? { fallbackAt: user.highspeed.fallbackAt } : {}),
+    ...(user.highspeed.fallbackReason !== undefined
+      ? { fallbackReason: user.highspeed.fallbackReason }
+      : {}),
+    traceId: String(record.traceContext.traceId),
+    onPersistedEvent: (persisted) => context.v4Gateway?.ingest(sessionId, persisted),
+    onLiveProjectionError: (error) =>
+      context.logger?.warn("v4 highspeed timing live projection failed", {
+        error: error instanceof Error ? error.message : String(error),
+        sessionId,
+      }),
+  }).catch((error) => {
+    context.logger?.warn("v4 highspeed timing persistence failed", {
+      error: error instanceof Error ? error.message : String(error),
+      sessionId,
+    });
+  });
+}
+
 export function createConversationV4Gateway(
   context: ZCodeProtocolAgentServerContext,
 ): ConversationV4Gateway {
@@ -596,6 +732,9 @@ export function createConversationV4Gateway(
   });
   let nativeExecutor: V4CommandExecutor;
   const autoDrainRetryTimers = new Map<string, ReturnType<typeof setTimeout>>();
+  // Highspeed 执行材料含临时凭据：只按 session/sourceCommandId 驻留内存，绝不进入
+  // TurnSteerQueued、snapshot 或 transcript。CLI 重启后缺失时队列提升自动走原模型。
+  const queuedTurnExecutions = new Map<string, Map<string, V4QueuedTurnExecution>>();
   const autoDrainV4QueueIfReady = async (record: ZCodeProtocolSessionRecord): Promise<void> => {
     const head = context.v4Gateway?.getQueueHead(record.app.sessionId);
     if (!head) {
@@ -603,6 +742,8 @@ export function createConversationV4Gateway(
       record.app.completeExternalQueueDrain();
       return;
     }
+    // 队首冻结（composer 编辑态）：停住且不重试；解锁或编辑提交会再次触发本函数。
+    if (head.editLocked) return;
     const coreForegroundBusy = record.app.runtime.getActiveForegroundExecutionId() !== undefined;
     if (
       head.autoDrain &&
@@ -633,6 +774,7 @@ export function createConversationV4Gateway(
       !shouldAutoDrainV4QueueHead({
         autoDrain: head.autoDrain,
         dispatchState: head.dispatchState,
+        editLocked: head.editLocked,
         sessionBusy: Boolean(record.activeAbortController) || coreForegroundBusy,
         targetStatus,
       })
@@ -659,6 +801,10 @@ export function createConversationV4Gateway(
       if (error instanceof V4QueuePromotionLeaseUnavailableError) {
         // precheck 与 handler 之间可能新入队 notification；idle-only 是最终原子判据。
         scheduleAutoDrainRetry(record);
+        return;
+      }
+      if (error instanceof V4QueueItemEditLockedError) {
+        // precheck 后队首被冻结：这是用户正在编辑，不是提升失败，不能把队列改成暂停。
         return;
       }
       // 自动提升失败不能继续越过该 FIFO barrier；重新暂停并保留原项，交用户重试。
@@ -701,11 +847,28 @@ export function createConversationV4Gateway(
     // 返回值回填），这里惰性取用避免构造期自引用。
     getQueueItem: (sessionId, queueItemId) =>
       context.v4Gateway?.getQueueItem(sessionId, queueItemId) ?? null,
+    isQueueHeadEditLocked: (sessionId) =>
+      context.v4Gateway?.getQueueHead(sessionId)?.editLocked === true,
     hasQueueItemKind: (sessionId, kind) =>
       context.v4Gateway?.hasQueueItemKind(sessionId, kind) ?? false,
     hasQueuedDelivery: (sessionId, delivery) =>
       context.v4Gateway?.hasQueuedDelivery(sessionId, delivery) ?? false,
     getQueueLength: (sessionId) => context.v4Gateway?.getQueueLength(sessionId) ?? 0,
+    retainQueuedTurnExecution: (sessionId, sourceCommandId, execution) => {
+      const sessionExecutions = queuedTurnExecutions.get(sessionId) ?? new Map();
+      sessionExecutions.set(sourceCommandId, execution);
+      queuedTurnExecutions.set(sessionId, sessionExecutions);
+    },
+    readQueuedTurnExecution: (sessionId, sourceCommandId) =>
+      queuedTurnExecutions.get(sessionId)?.get(sourceCommandId),
+    deleteQueuedTurnExecution: (sessionId, sourceCommandId) => {
+      const sessionExecutions = queuedTurnExecutions.get(sessionId);
+      sessionExecutions?.delete(sourceCommandId);
+      if (sessionExecutions?.size === 0) queuedTurnExecutions.delete(sessionId);
+    },
+    clearQueuedTurnExecutions: (sessionId) => {
+      queuedTurnExecutions.delete(sessionId);
+    },
     waitForProjectionEventCommit: (sessionId, eventId, options) => {
       const gateway = context.v4Gateway;
       if (!gateway) {
@@ -759,11 +922,15 @@ export function createConversationV4Gateway(
             ? "startNow"
             : requestedDelivery);
       const conversationInputIntent = conversationInputIntentSchema.parse({
+        ...(input.inputOrigin ? { inputOrigin: input.inputOrigin } : {}),
+        ...(input.conversationQuotes ? { conversationQuotes: input.conversationQuotes } : {}),
+        ...(input.botGroupSource ? { botGroupSource: input.botGroupSource } : {}),
         sourceCommandId: envelope.commandId,
         queueItemId: admission.queueItemId,
         clientId: envelope.clientId || "cli",
         kind,
         text: input.text ?? "",
+        ...(input.genUiContext !== undefined ? { genUiContext: input.genUiContext } : {}),
         attachments: attachmentRefs,
         ...(input.sharedContextRefs ? { sharedContextRefs: input.sharedContextRefs } : {}),
         delivery: {
@@ -779,7 +946,9 @@ export function createConversationV4Gateway(
             : { state: "notRequested" },
         dispatch: { state: "admitted" },
         admittedAt: admission.admittedAt,
+        ...(input.highspeed ? { highspeed: input.highspeed } : {}),
         ...(input.provenance ? { provenance: input.provenance } : {}),
+        ...(input.source ? { source: input.source } : {}),
       });
       await context.deps.sessionStore.saveSessionInput({
         id: admission.queueItemId,
@@ -799,6 +968,9 @@ export function createConversationV4Gateway(
             admittedDelivery: conversationInputIntent.delivery.admitted,
             ...(fallbackReasonCode ? { fallbackReasonCode } : {}),
             attachmentRefs,
+            ...(conversationInputIntent.genUiContext !== undefined
+              ? { genUiContext: conversationInputIntent.genUiContext }
+              : {}),
             ...(conversationInputIntent.sharedContextRefs
               ? { sharedContextRefs: conversationInputIntent.sharedContextRefs }
               : {}),
@@ -863,15 +1035,25 @@ export function createConversationV4Gateway(
           });
         }
       }
+      // durable 接纳与 TurnStarted 之间原来没有当前事实，wait 会把已接纳输入误判 unknown。
+      // 必须在调用 Core 前发布；ACK 后补写会与快速完成竞态，产生永久 pending。
+      context.v4Gateway?.admitPendingInput(sessionId, envelope, admission.admittedAt);
       return conversationInputIntent;
     },
     cancelInputCommand: async (sessionId, queueItemId, reason) => {
+      const input = await context.deps.sessionStore?.getSessionInputById?.(queueItemId);
       await context.deps.sessionStore?.settleSessionInput?.({
         id: queueItemId,
         sessionID: sessionId as SessionId,
         status: "cancelled",
         reason,
       });
+      const intent =
+        input?.sessionID === sessionId
+          ? conversationInputIntentSchema.safeParse(input.payload.conversationInputIntent)
+          : undefined;
+      if (intent?.success)
+        context.v4Gateway?.cancelPendingInput(sessionId, intent.data.sourceCommandId);
       const store = context.deps.sessionStore;
       const entries = await store?.sessionEntries?.({
         sessionID: sessionId as SessionId,
@@ -953,6 +1135,20 @@ export function createConversationV4Gateway(
         throw new Error("fault.command.persistentFactSessionNotFound");
       }
       await savePersistentCommandFact(store, sessionId as SessionId, source, ack, metadata);
+      if (source === "timeline") {
+        // The receipt is now durable. A compact never emits a user-message promotion, so
+        // settle the existing input ledger against its actual marker and release the memory pin.
+        try {
+          await settleCompactCommandInput(
+            store,
+            sessionId as SessionId,
+            queueItemIdForCommand(ack.commandId),
+            ack.commandId,
+          );
+        } finally {
+          context.v4Gateway?.settleTimelineCommand(sessionId, ack.commandId);
+        }
+      }
       const workspacePath = live?.workspace.workspacePath ?? stored?.directory;
       if (!workspacePath) throw new Error("fault.command.persistentFactWorkspaceMissing");
       const workspaceIdentity = live?.workspace.workspaceIdentity ?? stored?.workspaceID;
@@ -1064,9 +1260,27 @@ export function createConversationV4Gateway(
           }),
       });
     },
-    // ── 过渡钩子──────────────────────────────
-    ensureModelReady: (record) =>
-      ensureSessionModelAvailableForNextTurn(context, record as ZCodeProtocolSessionRecord),
+    setHighspeedMetrics: async (sessionId, input) => {
+      const record = context.sessions.get(sessionId);
+      const sessionStore = context.deps.sessionStore;
+      if (!record || !sessionStore) throw new Error("proto.sessionNotFound");
+      await persistHighspeedMetrics({
+        sessionStore,
+        eventStore: record.eventStore,
+        sessionId,
+        messageId: input.messageId,
+        entityId: input.entityId,
+        metrics: input.metrics,
+        traceId: String(record.traceContext.traceId),
+        onPersistedEvent: (persisted) => context.v4Gateway?.ingest(sessionId, persisted),
+        onLiveProjectionError: (error) =>
+          context.logger?.warn("v4 highspeed metrics live projection failed", {
+            error: error instanceof Error ? error.message : String(error),
+            sessionId,
+          }),
+      });
+    },
+    // ── 过渡钩子（死期 = M5 波次 2）──────────────────────────────
     // 切模型前确认目标 Provider 已存在于当前 Environment Registry。普通模型命令只提交
     // Selection；Provider 事实始终由 Worker 自己的 Registry 解释。
     ensureProviderAvailable: async (sessionId, providerId) => {
@@ -1081,33 +1295,36 @@ export function createConversationV4Gateway(
       await afterStateMutation(context, record as ZCodeProtocolSessionRecord, reason);
       await autoDrainV4QueueIfReady(record as ZCodeProtocolSessionRecord);
     },
-    // deleteSession 的执行面：内联旧 closeSession op 的 4 步（不 import 旧 op——
-    // 语义与 server-operations.ts closeSession 对齐，随会话注册表归 v4 后收编）。
-    closeSession: async (sessionId) => {
+    // deleteSession 的执行面：先由 CLI 持久化软删除事实，再内联旧 closeSession op 的
+    // 4 步释放运行实例（不 import 旧 op；随波次 2 会话注册表归 v4 后收编）。
+    deleteSession: async (sessionId) => {
+      if (!context.deps.sessionStore?.softDeleteSession)
+        throw new Error("Session soft deletion is unavailable");
+      await context.deps.sessionStore.softDeleteSession(sessionId as SessionId);
       const record = context.sessions.get(sessionId);
       if (!record) {
         // handler 已校验存在性；此处只兜并发竞态（重复删除幂等成功）。
         return;
       }
-      record.unsubscribe?.();
-      await record.app.close?.();
-      // v4 通道：会话关闭同时清 publisher / 订阅调度；重开会话走 snapshot 冷启动。
-      // disposeSession 必须在注册表删除之前调用——
-      // gateway 靠 getSessionWorkspaceId（读 context.sessions）定位 workspace 才能把
-      // session.removed 推给 sessions-index 订阅者；先 delete 再 dispose 时 workspaceId
-      // 恒为 null，删除会话后侧栏列表项永不消失（e2e conversation-session-v4-sidebar 抓出）。
-      context.v4Gateway?.disposeSession(sessionId);
-      context.sessions.delete(sessionId);
+      await closeSessionRuntime(context, sessionId, true);
+      queuedTurnExecutions.delete(sessionId);
     },
     // createSession 的执行面：record 建立/事件接线/catalog 同步/失败自清理全在旧
     // createSession op 内（半初始化 record 的回收顺序修过 bug，不重复实现）。
     // 语义决策（draft persistence / firstInput 走原生 prompt turn）在原生 handler。
     createSessionRecord: async ({
+      sessionId,
+      additionalDirectories,
       workspaceId,
+      cwd,
       mcpServers,
       offPeakToolEnabled,
       dynamicWorkflowEnabled,
+      dynamicWorkflowMode,
+      permissionScope,
     }) => {
+      if (permissionScope && !context.deps.sessionStore)
+        throw new Error("Group task permission scope requires persistence");
       // workspaceId 双形态（Workspace Identity 约束）：
       // - 本地工作区 = workspacePath（identity 缺省时的 fallback）；
       // - 远程 pane（跨 workspace 分屏）= 远程 identity
@@ -1118,8 +1335,14 @@ export function createConversationV4Gateway(
       // shared parser 统一兼容 WSL legacy 与显式 user identity；非远程格式继续按
       // 本地 workspacePath 处理。
       const created = await createSessionRecordForV4(context, {
-        workspace: resolveWorkspaceRefFromId(workspaceId),
-        // 一律 deferred（draft 不进 sqlite）；提升时机归原生 prompt-turn。
+        sessionId,
+        additionalDirectories,
+        // cwd：受管 worktree 任务属于项目 workspace（key 不变），执行路径是 worktree。
+        workspace: cwd
+          ? workspaceRefWithCwd(resolveWorkspaceRefFromId(workspaceId), cwd)
+          : resolveWorkspaceRefFromId(workspaceId),
+        // 群任务已经由首条真实需求触发，先落盘隔离授权，再开放任务与配置。
+        // 普通 Desktop draft 仍保持 deferred。
         persistence: "deferred",
         // MCP 是 runtime 创建期配置；v4 createSession 必须与 legacy
         // session/create 等价透传，否则创建的 session 永远不会启动这些工具。
@@ -1130,7 +1353,23 @@ export function createConversationV4Gateway(
         // v4 createSession 必须与 legacy session/create 等价透传，否则无界面创建的会话
         // 会绕过 Host 的灰度判定，只剩进程级缺省。
         ...(dynamicWorkflowEnabled === true ? { dynamicWorkflowEnabled: true } : {}),
+        ...(dynamicWorkflowEnabled === true && dynamicWorkflowMode !== undefined
+          ? { dynamicWorkflowMode }
+          : {}),
       });
+      if (permissionScope) {
+        const record = context.sessions.get(created.sessionId);
+        if (!record) throw new Error("Group task runtime is unavailable");
+        await record.app.runtime.ensureSessionPersistedForExternalActivity("", {
+          traceContext: record.traceContext,
+        });
+        await context.deps.sessionStore!.updateSession({
+          id: created.sessionId as SessionId,
+          permission: { version: 1, scope: "session", mode: "build" },
+        });
+        await record.app.runtime.setExecutionState({ mode: "build" }, record.traceContext);
+        record.persistence = "immediate";
+      }
       return { sessionId: created.sessionId };
     },
     createSelectionSideSession: async (sessionId, options) => {
@@ -1165,6 +1404,23 @@ export function createConversationV4Gateway(
       const { goalBoundary, revisionAtDecision, sourceCommandId, target } = options;
       const record = context.sessions.get(sessionId);
       if (!record) throw new Error("proto.sessionNotFound");
+      // 先校验再读历史：远程 workspace 在任何持久化之前结构化拒绝。
+      const ownerProjectPath = options.targetCwd
+        ? await resolveWorkspaceHookTrustIdentityForWorkspace({
+            workspacePath: options.targetCwd.cwd,
+            ...(context.deps.env ? { env: context.deps.env } : {}),
+          })
+        : undefined;
+      const targetCwd =
+        options.targetCwd && ownerProjectPath
+          ? {
+              directory: workspaceRefWithCwd(record.workspace, options.targetCwd.cwd).workspacePath,
+              // 权限与记忆的项目身份按映射回源仓库的路径派生（docs/git/worktree.md §6.6.3）。
+              projectID: projectIdFromDirectory(ownerProjectPath),
+              ownerProjectPath,
+              worktreeCreation: options.targetCwd.worktreeCreation,
+            }
+          : undefined;
       const store = context.deps.sessionStore;
       if (!store) throw new Error("fault.command.stableForkStoreUnavailable");
       const messages = await store.messages({ sessionID: sessionId as SessionId });
@@ -1174,7 +1430,8 @@ export function createConversationV4Gateway(
       if (boundary?.info.role !== "assistant") {
         throw new Error("guard.forkTargetAmbiguous");
       }
-      const modelSelection = modelSelectionWithOptionFallback(
+      // 分叉继承分叉点的会话选型；加速轮消息记录的是单轮执行 Selection，必须跳过后退回父会话常驻选型。
+      const modelSelection = derivedSessionModelSelection(
         boundary.info.providerId && boundary.info.modelId
           ? {
               providerId: boundary.info.providerId,
@@ -1184,7 +1441,7 @@ export function createConversationV4Gateway(
                 : {}),
             }
           : undefined,
-        cloneModelSelection(record.app.runtime.getSessionModelSelection()),
+        record.app.runtime.getSessionModelSelection(),
       );
       const fork = await record.app.runtime.forkStableConversationAtMessage({
         modelSelection,
@@ -1193,6 +1450,12 @@ export function createConversationV4Gateway(
         sourceCommandId,
         revisionAtDecision,
         traceContext: record.traceContext,
+        // Host 预分配的 childSessionId 作为 child ID。幂等仍以 (parent, sourceCommandId) 的
+        // command fact 为准：同 commandId 重试由 commitForkBundle 返回已提交的同一 child。
+        // child 留在同一 workspace 与进程，下面照常注册（cwd 取自持久化的子会话目录）。
+        ...(targetCwd && options.targetCwd
+          ? { forkedSessionId: options.targetCwd.childSessionId as SessionId, targetCwd }
+          : {}),
       });
       await registerCommittedForkBestEffort(context, record, fork, {
         commandId: sourceCommandId,
@@ -1222,9 +1485,9 @@ export function createConversationV4Gateway(
       if (targetMessage?.info.role !== "user") {
         throw new Error("guard.latestQueryEditOnly");
       }
-      const modelSelection = modelSelectionWithOptionFallback(
-        cloneModelSelection(targetMessage.info.modelSelection),
-        cloneModelSelection(record.app.runtime.getSessionModelSelection()),
+      const modelSelection = derivedSessionModelSelection(
+        targetMessage.info.modelSelection,
+        record.app.runtime.getSessionModelSelection(),
       );
       const events = await record.eventStore.getEvents(sessionId as SessionId);
       const targetStarted = events.find(
@@ -1349,6 +1612,75 @@ export function createConversationV4Gateway(
     },
   };
   nativeExecutor = new V4CommandExecutor(coreHost);
+  // 存储元信息 → SessionSummary；目录扫描与受管 worktree 白名单两条读取路径共用。
+  const storedSessionSummary = (session: SessionInfo, workspaceId: string) => ({
+    sessionId: String(session.id),
+    workspaceId,
+    ...(session.parentID ? { parentSessionId: String(session.parentID) } : {}),
+    title: session.title ?? "",
+    titleSource: normalizeStoredTitleSource(session.titleSource),
+    phase:
+      session.lastOutcome === "error"
+        ? ("error" as const)
+        : session.lastOutcome === "interrupted"
+          ? ("completedInterrupted" as const)
+          : ("completedSuccess" as const),
+    ...(session.lastOutcome ? { lastOutcome: session.lastOutcome } : {}),
+    sessionEnded: true,
+    hasBackgroundWork: false,
+    hasCompactWork: false,
+    lastActivityAt: session.time?.updated ?? 0,
+    createdAt: session.time?.created ?? 0,
+  });
+  /**
+   * cwd 位于受管 worktree 的会话（docs/git/worktree.md §6.6.2）：目录扫描看不到，Host 从 tasks-index
+   * 精确提供 id。只读：逐个读取，校验 workspace 身份一致、cwd 映射回该 workspace 目录后才返回，
+   * 不改写任何存储字段，Host 传入的外来 id 被忽略。本地与远程相同（§3.13）：远程会话的 workspaceID
+   * 必须等于请求的 identity，目录取 identity 中的路径在本机的执行路径。
+   */
+  const loadWorktreeSessionSummaries = async (
+    workspaceId: string,
+    sessionIds: readonly string[],
+  ): Promise<SessionSummary[]> => {
+    const store = context.deps.sessionStore;
+    if (!store) return [];
+    const remote = parseRemoteWorkspaceIdentity(workspaceId);
+    if (!remote && workspaceId.startsWith("remote:")) return [];
+    // 修复原因：合并 staging 后，identity 中的 /C:/ 已规定只是跨端表示（Windows 执行端还原为 C:\）。
+    // 这里曾直接用 identity 路径做归属判定，Windows 远端 worktree 映射回的源仓库是 C:\，会被判为
+    // 不属于该项目。与 resolveWorkspaceRefFromId 同一规则取执行路径。
+    const directory = resolveWorkspaceRefFromId(workspaceId).workspacePath;
+    const summaries = await Promise.all(
+      [...new Set(sessionIds)].map(async (sessionId) => {
+        try {
+          const session = await store.getSession(sessionId as SessionId);
+          if (
+            !session ||
+            session.time.deleted !== undefined ||
+            (remote ? session.workspaceID !== workspaceId : Boolean(session.workspaceID)) ||
+            !isTaskListSessionType(session.taskType) ||
+            !(await sessionBelongsToLocalWorkspace(session, directory))
+          )
+            return null;
+          return storedSessionSummary(session, workspaceId);
+        } catch (error) {
+          context.logger?.warn("sessions-index worktree summary failed", {
+            error: error instanceof Error ? error.message : String(error),
+            event: "zcode_protocol.v4.sessions_index_worktree_summary_failed",
+            module: "bootstrap.zcode_protocol",
+            sessionId,
+          });
+          return null;
+        }
+      }),
+    );
+    return summaries.filter((summary) => summary !== null);
+  };
+  // 归属判定与冷恢复校验共用 isLocalSessionDirectoryInWorkspace（docs/git/worktree.md §9.3）。
+  const sessionBelongsToLocalWorkspace = (
+    session: { directory: string; projectID: string },
+    workspacePath: string,
+  ) => isLocalSessionDirectoryInWorkspace(context, session, workspacePath);
   const loadStoredSessionSummaries = async (
     workspaceId: string,
     legacyTaskIds?: readonly string[],
@@ -1364,7 +1696,7 @@ export function createConversationV4Gateway(
       // authority 的会话会被误标成当前 workspace。legacy 空 identity 不能只凭路径
       // claim，只允许使用 host task-index 给出的精确 taskId 归属证明。
       const parsedRemote = parseRemoteWorkspaceIdentity(workspaceId);
-      const persistedWorkspacePath = parsedRemote?.workspacePath ?? workspaceId;
+      const directories = resolveStoredWorkspaceDirectories(workspaceId);
       if (
         parsedRemote &&
         legacyTaskIds &&
@@ -1372,11 +1704,14 @@ export function createConversationV4Gateway(
         context.deps.sessionStore.claimLegacySessionWorkspace
       ) {
         try {
-          const claimedCount = await context.deps.sessionStore.claimLegacySessionWorkspace({
-            sessionIDs: legacyTaskIds as SessionId[],
-            directory: persistedWorkspacePath,
-            workspaceID: workspaceId as WorkspaceId,
-          });
+          let claimedCount = 0;
+          for (const directory of directories) {
+            claimedCount += await context.deps.sessionStore.claimLegacySessionWorkspace({
+              sessionIDs: legacyTaskIds as SessionId[],
+              directory,
+              workspaceID: workspaceId as WorkspaceId,
+            });
+          }
           if (claimedCount > 0) {
             context.logger?.info("legacy remote sessions claimed by task-index allowlist", {
               claimedCount,
@@ -1396,27 +1731,21 @@ export function createConversationV4Gateway(
           });
         }
       }
-      const stored = await context.deps.sessionStore.listSessions({
-        directory: persistedWorkspacePath,
-        includeArchived: false,
-        limit: 200,
-        // parentID 只表达会话层级，不能作为左侧任务 membership。
-        // 显式 fork 必然带 parentID，但重启后仍应由 taskType 投影进 sessions-index。
-        taskTypes: [...TASK_LIST_SESSION_TYPES],
-        workspaceID: parsedRemote ? (workspaceId as WorkspaceId) : null,
-      });
-      return stored.map((session) => ({
-        sessionId: String(session.id),
-        workspaceId,
-        ...(session.parentID ? { parentSessionId: String(session.parentID) } : {}),
-        title: session.title ?? "",
-        titleSource: normalizeStoredTitleSource(session.titleSource),
-        phase: "completedSuccess" as const,
-        sessionEnded: true,
-        hasBackgroundWork: false,
-        lastActivityAt: session.time?.updated ?? 0,
-        createdAt: session.time?.created ?? 0,
-      }));
+      // 查询精确旧目录而非放宽 identity；混合新旧记录后统一排序和限额。
+      const batches = await Promise.all(
+        directories.map((directory) =>
+          context.deps.sessionStore!.listSessions({
+            directory,
+            limit: 200,
+            taskTypes: [...TASK_LIST_SESSION_TYPES],
+            workspaceID: parsedRemote ? (workspaceId as WorkspaceId) : null,
+          }),
+        ),
+      );
+      const stored = [...new Map(batches.flat().map((session) => [session.id, session])).values()]
+        .sort((a, b) => b.time.updated - a.time.updated || (a.id < b.id ? 1 : a.id > b.id ? -1 : 0))
+        .slice(0, 200);
+      return stored.map((session) => storedSessionSummary(session, workspaceId));
     } catch (error) {
       context.logger?.warn("sessions-index stored summaries failed", {
         error: error instanceof Error ? error.message : String(error),
@@ -1428,7 +1757,45 @@ export function createConversationV4Gateway(
   };
   return new ConversationV4Gateway({
     cliVersion: context.deps.version,
-    sessionExists: (sessionId) => context.sessions.has(sessionId),
+    isSessionStopping: (sessionId) => context.sessionLifecycle?.isStopping(sessionId) ?? false,
+    sessionExists: (sessionId) =>
+      context.sessions.has(sessionId) && (context.sessionLifecycle?.isReady(sessionId) ?? true),
+    reconcileSessions: async ({ workspaceId, sessionIds }) => {
+      const store = context.deps.sessionStore;
+      if (!store) throw new Error("Session store is unavailable");
+      const remote = parseRemoteWorkspaceIdentity(workspaceId);
+      const directories = resolveStoredWorkspaceDirectories(workspaceId);
+      const directory = directories[0]!;
+      const sessions = await Promise.all(
+        [...new Set(sessionIds)].map(async (sessionId) => {
+          const session = await store.getSession(sessionId as SessionId);
+          // workspace 还包含 cwd 位于受管 worktree、映射回该目录的会话（§6.6.2）；本地与远程相同（§3.13）。
+          const sameWorkspace =
+            session &&
+            (remote
+              ? session.workspaceID === workspaceId &&
+                // 精确目录含 Windows 旧记录的 identity 路径；cwd 位于受管 worktree 时映射回该目录（§3.13）。
+                (directories.includes(session.directory) ||
+                  (await sessionBelongsToLocalWorkspace(session, directory)))
+              : (!session.workspaceID || session.workspaceID === workspaceId) &&
+                (await sessionBelongsToLocalWorkspace(session, directory)));
+          if (!sameWorkspace) return { sessionId, exists: false as const, deleted: false as const };
+          return {
+            sessionId,
+            exists: true as const,
+            // 首次 Host 镜像也可能由 reconcile 触发，不能丢掉 fork 的持久父身份。
+            ...(session.parentID ? { parentSessionId: String(session.parentID) } : {}),
+            deleted: session.time.deleted !== undefined,
+            title: session.title,
+            titleSource: normalizeStoredTitleSource(session.titleSource),
+            createdAt: session.time.created,
+            updatedAt: session.time.updated,
+            ...(session.lastOutcome ? { lastOutcome: session.lastOutcome } : {}),
+          };
+        }),
+      );
+      return { sessions };
+    },
     onDebug: (message) => log?.debug(message),
     onTargetCompleted: (sessionId) => {
       const record = context.sessions.get(sessionId);
@@ -1445,14 +1812,54 @@ export function createConversationV4Gateway(
           });
         });
     },
-    // Gateway 的单一 READY promise 负责并发与水位；binder 只恢复 runtime。
+    onHighspeedTurnTerminal: (sessionId, event, snapshot) => {
+      persistHighspeedTimingOnTurnTerminal(context, sessionId, event, snapshot);
+    },
+    // Gateway 的单一 READY promise 负责并发与水位；binder 只恢复 runtime 并返回 M0/M1。
+    retainSessionRuntime: async (sessionId) =>
+      (await context.sessionResidentPool?.acquireOperation(sessionId)) ?? (() => undefined),
+    loadPersistedMessages: async (sessionId) => {
+      const store = context.deps.sessionStore;
+      if (!store || !(await store.getSession(sessionId as SessionId)))
+        throw new Error("fault.subscribe.sessionNotFound");
+      return store.messages({ sessionID: sessionId as SessionId });
+    },
     resumePersistedSession: async (
       sessionId,
       resumeThoughtLevel,
       workspace?: ZCodeWorkspaceRef,
+      additionalDirectories?: string[],
+      persistedMessages?: MessageWithParts[],
     ) => {
-      const persisted = await context.deps.sessionStore?.getSession(sessionId as SessionId);
-      if (!persisted) {
+      const existingRecord = context.sessions.get(sessionId);
+      let activated: Awaited<ReturnType<typeof activateSessionRuntime>> | undefined;
+      try {
+        // 必须先登记生命周期，再读取启动信息。否则 restart 会等待旧 opening，
+        // 迟到的旧读取又加入 restart，双方永久等待。
+        await getSessionLifecycle(context).initialize(
+          sessionId,
+          async () => {
+            const persisted = await context.deps.sessionStore?.getSession(sessionId as SessionId);
+            if (!persisted || persisted.time.deleted !== undefined) {
+              throw new SessionLifecycleError("sessionNotFound", `Session not found: ${sessionId}`);
+            }
+            activated = await activateSessionRuntime(
+              context,
+              {
+                sessionId,
+                // attachment 的 workspace 身份与附加目录仍由原恢复入口传递。
+                ...(workspace ? { workspace } : {}),
+                ...(additionalDirectories !== undefined ? { additionalDirectories } : {}),
+                ...(resumeThoughtLevel ? { thoughtLevel: resumeThoughtLevel } : {}),
+              },
+              { reusePersistedMessages: true, persistedMessages },
+            );
+          },
+          workspace,
+        );
+      } catch (error) {
+        if (!(error instanceof SessionLifecycleError) || error.code !== "sessionNotFound")
+          throw error;
         context.logger?.warn("ZCode Protocol v4 cold resume has no persisted session", {
           activeSessionCount: context.sessions.size,
           event: "zcode_protocol.v4.resume_persisted_missing",
@@ -1461,20 +1868,14 @@ export function createConversationV4Gateway(
         });
         return { status: "notFound" };
       }
-      const activated = await activateSessionForResume(
-        context,
-        {
-          sessionId,
-          // session.path 可能是规范化后的执行 cwd，不能覆盖当前 attachment
-          // 已知的 workspace 身份。旧 session 没有 attachment 上下文时仍走原有持久化回退。
-          ...(workspace ? { workspace } : {}),
-          ...(resumeThoughtLevel ? { thoughtLevel: resumeThoughtLevel } : {}),
-        },
-        { reusePersistedMessages: true },
-      );
+      const record = activated?.record ?? context.sessions.get(sessionId);
+      if (!record) throw new Error("Session runtime unavailable after initialization");
       return {
         status: "resumed",
-        persistedMessages: activated.persistedMessages,
+        persistedMessages: activated?.persistedMessages,
+        ...(!existingRecord
+          ? { disposeOnFailure: () => discardFailedSessionResume(context, sessionId, record) }
+          : {}),
       };
     },
     emitWireFrame: (wire) =>
@@ -1489,6 +1890,14 @@ export function createConversationV4Gateway(
         method: V4_NOTIFICATIONS.conversationTelemetryFact,
         params: fact,
       }),
+    emitTurnAdmissionTelemetry: (fact) =>
+      context.notify({ method: V4_NOTIFICATIONS.turnAdmissionTelemetry, params: fact }),
+    emitTurnFailureTelemetry: (fact) =>
+      context.notify({ method: V4_NOTIFICATIONS.turnFailureTelemetry, params: fact }),
+    emitModelRequestMetrics: (fact) =>
+      context.notify({ method: V4_NOTIFICATIONS.modelRequestMetrics, params: fact }),
+    emitPluginUiToolResult: (result) =>
+      context.notify({ method: V4_NOTIFICATIONS.pluginUiToolResult, params: result }),
     emitCuaPermissionObservation: (observation) =>
       context.notify({
         method: V4_NOTIFICATIONS.cuaPermissionObservation,
@@ -1550,6 +1959,7 @@ export function createConversationV4Gateway(
       return {
         createdAt: record.createdAt,
         lastActivityAt: record.updatedAt,
+        ...(record.lastOutcome ? { lastOutcome: record.lastOutcome } : {}),
         ...(record.parentSessionId ? { parentSessionId: String(record.parentSessionId) } : {}),
       };
     },
@@ -1566,6 +1976,7 @@ export function createConversationV4Gateway(
     // ── workspace-config hook（配置目录订阅种子；live session 快路径，避免临时 app）──
     getWorkspaceConfig: (workspaceId) => buildLiveWorkspaceConfigStateV4(context, workspaceId),
     getStoredSessionSummaries: loadStoredSessionSummaries,
+    getWorktreeSessionSummaries: loadWorktreeSessionSummaries,
     refreshLegacySessionSummaries: (workspaceId, legacyTaskIds) =>
       parseRemoteWorkspaceIdentity(workspaceId)
         ? loadStoredSessionSummaries(workspaceId, legacyTaskIds)
@@ -1590,7 +2001,7 @@ export function createConversationV4Gateway(
         const taskType =
           context.sessions.get(envelope.sessionId)?.taskType ??
           (await context.deps.sessionStore?.getSession(envelope.sessionId as SessionId))?.taskType;
-        if (taskType === "subagent_child") {
+        if (isReadonlyAgentSessionKind(taskType)) {
           throw Object.assign(new Error("Subagent sessions are read-only"), {
             reasonCode: "guard.subagentReadOnly",
           });
@@ -1608,7 +2019,7 @@ export function createConversationV4Gateway(
       const record = context.sessions.get(sessionId);
       const controller = record?.activeAbortController;
       if (!controller || controller.signal.aborted) return;
-      // 投影越过 16MiB 后继续生成只会让所有后续 snapshot 都无法编码。
+      // 修复原因：投影越过 16MiB 后继续生成只会让所有后续 snapshot 都无法编码。
       // gateway 先原子拒绝越界事件并登记 protocol fault，再单次调用这里中止模型 turn；
       // abort 的正常终态负责释放 active lock，不能在 gateway 里越层伪造 TurnError。
       controller.abort(createExternalTurnFaultError(reasonCode));
@@ -1769,16 +2180,29 @@ export function createConversationV4Gateway(
       // 代价：contextWindow 分母会按父 record 的当前模型解析而不是 actor 模型，纯展示层偏差。
       const record = await resolveConversationBackingRecord(context, sessionId);
       if (!record) {
-        // 诊断：hydrate 预期在 runtime 已由 cold-resume 激活后执行；连父 record 兜底
-        // 都落空时，返回空事件会把真实的生命周期竞态伪装成“历史为空”，必须留下明确现场。
-        context.logger?.warn("ZCode Protocol v4 hydrate has no active runtime", {
-          activeSessionCount: context.sessions.size,
-          event: "zcode_protocol.v4.hydrate_runtime_missing",
-          module: "bootstrap.zcode_protocol",
-          phase: "loadPersistedEvents",
+        // detached live child 继续使用在线尾部；仅显式携带 M0 的冷打开可以独立物化历史。
+        if (persistedMessages === undefined)
+          return { events: [], synthesized: false, sourceEventSeq: 0 };
+        // 主对话历史只依赖持久化事实；旧路径在这里返回空数组会把冷会话误画成空白。
+        const store = context.deps.sessionStore;
+        if (!store) throw new Error("fault.subscribe.sessionNotFound");
+        const source = await loadPersistedConversationMaterialization({
           sessionId,
+          persistedMessages,
+          memoryEvents: [],
+          store,
         });
-        return { events: [], synthesized: false, sourceEventSeq: 0 };
+        const merged = mergeColdConversationEvents({ ...source, sessionId });
+        return {
+          events: merged.events,
+          synthesized: true,
+          sourceEventSeq: 0,
+          // 持久历史首帧尚未启动 runtime，也未读取完整 journal；不能把未读取误报为 0。
+          workflowActivityHistory: null,
+          ...(source.sharedContextImport
+            ? { sharedContextImport: source.sharedContextImport }
+            : {}),
+        };
       }
       // message/part 与 session_entry 的异步读取期间 live sink 仍可收到新事件。
       // gateway 必须知道 memory eventStore 取快照时的 raw cursor，才能只补 await 窗口内
@@ -1793,6 +2217,20 @@ export function createConversationV4Gateway(
       // workflow run 的冷回放：journal 回放出的进度
       // 事件前置到内存事件之前——cold merge 已把该类型归为 memory-only 权威（保序进 supplements），
       // 投影经同一个 reducer 归约，`workflowRuns` 因此在重启前后一致。
+      // 在回放和 live buffer 补回前读取完整轻量摘要；每 run 水位防止覆盖更新的内存事实。
+      const workflowActivityHistory =
+        context.sessions.get(sessionId) === record
+          ? await record.app.getWorkflowActivityHistory?.().catch((error) => {
+              // 摘要不是会话正文依赖；读取失败保留 transcript 和 live buffer。
+              context.logger?.warn("v4 hydrate activity history read failed", {
+                event: "zcode_protocol.v4.hydrate_activity_history_failed",
+                module: "bootstrap.zcode_protocol",
+                sessionId,
+                error: error instanceof Error ? error.message : String(error),
+              });
+              return null;
+            })
+          : undefined;
       const replayed = await replayDynamicWorkflowRunEvents(context, sessionId, record, liveEvents);
       const events = replayed.length === 0 ? liveEvents : [...replayed, ...liveEvents];
       const store = context.deps.sessionStore;
@@ -1879,11 +2317,15 @@ export function createConversationV4Gateway(
       // transcript 可恢复 Agent row，却不能证明 child session 已经落库。
       // 这里在 gateway 的 raw-event buffer 补回前生成校验种子，既排除旧幽灵引用，
       // 又避免异步查询覆盖 seed 之后新到达的 live spawn/stop。
-      const subagents = await listSessionSubagents(
-        context,
-        { sessionId, endedLimit: 1 },
-        persistedMessages,
-      );
+      const subagents = await listSessionSubagents(context, { sessionId }, persistedMessages, true);
+      log?.debug("v4 hydrate seeded persisted subagent outcomes", {
+        sessionId,
+        ended: subagents.ended.items.map(({ childSessionId, status, endedAt }) => ({
+          childSessionId,
+          status,
+          endedAt,
+        })),
+      });
       return {
         events: merged.events,
         // 与合成事件共用本次查询结果；不在后续回填阶段重新读取另一份容量。
@@ -1891,10 +2333,16 @@ export function createConversationV4Gateway(
         // gateway 旧字段名仍叫 synthesized；这里表示投影已由 durable
         // transcript 重物化，需替换 ingest 抢先建的 cold publisher。
         synthesized: merged.usedDurableTranscript,
+        ...(workflowActivityHistory !== undefined ? { workflowActivityHistory } : {}),
         subagentsSeed: {
           revision: subagents.revision,
           childSessionIds: subagents.childSessionIds,
+          parentMessageIdsByChildId: subagents.parentMessageIdsByChildId,
           running: subagents.running,
+          // lost 没有已确认的执行终态，不将它当作完成摘要。
+          ended: subagents.ended.items.flatMap((item) =>
+            item.status === "lost" ? [] : [{ ...item, status: item.status }],
+          ),
         },
         ...(source.sharedContextImport ? { sharedContextImport: source.sharedContextImport } : {}),
         sourceEventSeq,

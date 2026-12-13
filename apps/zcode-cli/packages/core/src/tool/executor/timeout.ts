@@ -1,10 +1,19 @@
 import {
   CoreErrorType,
+  isFileSystemPortError,
   SessionEventType,
   createCoreError,
+  isInputPreemptionAbortReason,
+  type InputPreemptionHandling,
   type SessionEvent,
 } from "@zcode/contracts";
-import type { ToolExecutionContext, ToolEntry, ToolExecutionModelContext } from "../types.js";
+import type {
+  FileMutationRecord,
+  InputPreemptionSlot,
+  ToolExecutionContext,
+  ToolEntry,
+  ToolExecutionModelContext,
+} from "../types.js";
 import { isRecord } from "./utils.js";
 
 /**
@@ -97,6 +106,8 @@ export async function executeWithTimeout<TInput, TOutput>(
   deadline: ToolDeadline,
   abortController: AbortController,
   entry: ToolEntry,
+  /** 本次调用的输入抢占接管点；context 上只放它的 register，decide 只在这里调用。 */
+  inputPreemption?: InputPreemptionSlot,
 ): Promise<TOutput> {
   return new Promise((resolve, reject) => {
     if (context.abortSignal.aborted) {
@@ -151,6 +162,15 @@ export async function executeWithTimeout<TInput, TOutput>(
 
     const abortHandler = () => {
       if (timedOut) return;
+      // 立即发送抢占时，工具注册的判断函数说 wait（前台 Agent 已转后台），就不在这里判取消，
+      // 等 handler 返回。runner 在同一次 abort 里调用同一个函数，两边结果一致；
+      // 没有注册、判断为 cancel 或其他停止原因时照旧立即取消。
+      if (
+        isInputPreemptionAbortReason(context.abortSignal.reason) &&
+        inputPreemption?.decide() === "wait"
+      ) {
+        return;
+      }
       rejectOnce(
         createCoreError(
           CoreErrorType.ToolCancelled,
@@ -176,6 +196,17 @@ export async function executeWithTimeout<TInput, TOutput>(
         rejectOnce(error);
       });
   });
+}
+
+/** 新建一次工具调用的输入抢占接管点；后注册的判断函数覆盖先注册的。 */
+export function createInputPreemptionSlot(): InputPreemptionSlot {
+  let registered: (() => InputPreemptionHandling) | undefined;
+  return {
+    register(decide) {
+      registered = decide;
+    },
+    decide: () => registered?.() ?? "cancel",
+  };
 }
 
 export function resolveTimeoutMs(
@@ -226,4 +257,55 @@ export function linkAbortSignal(
   return () => {
     parentSignal.removeEventListener("abort", abortChild);
   };
+}
+
+export function performFileMutation<T>(
+  context: ToolExecutionContext,
+  mutation: FileMutationRecord,
+  operation: () => Promise<T>,
+): Promise<T> {
+  const perform = async () => {
+    // 取消之后不能开始下一笔 IO；已提交的 IO 必须等待确认，不能用超时推断未写入。
+    context.abortSignal?.throwIfAborted();
+    try {
+      const result = await operation();
+      context.recordFileMutation?.(mutation);
+      return result;
+    } catch (error) {
+      // revision 冲突在写盘前拒绝；读回得到的是外部修改，不能登记为本工具的副作用。
+      if (isFileSystemPortError(error) && error.code === "stale_write") throw error;
+      // 其他端口错误可能发生在 rename 之后；读回只确认预期结果，不把外部内容当作撤销材料。
+      let afterContent: string | null;
+      let formatChanged = false;
+      try {
+        if (!context.fileSystemPort) throw error;
+        const read = await context.fileSystemPort.readTextFile({
+          path: mutation.path,
+          trace: context.traceContext,
+        });
+        afterContent = read.content;
+        formatChanged =
+          mutation.beforeContent !== null &&
+          ((mutation.beforeEncoding !== undefined && read.encoding !== mutation.beforeEncoding) ||
+            (mutation.beforeLineEndings !== undefined &&
+              read.lineEndings !== mutation.beforeLineEndings));
+      } catch (readError) {
+        if (isFileSystemPortError(readError) && readError.code === "not_found") afterContent = null;
+        else {
+          context.recordFileMutation?.({ ...mutation, checkpointMissing: true });
+          throw error;
+        }
+      }
+      if (afterContent !== mutation.beforeContent || formatChanged) {
+        context.recordFileMutation?.({
+          ...mutation,
+          ...(afterContent === mutation.afterContent && !formatChanged
+            ? { afterContent }
+            : { checkpointMissing: true }),
+        });
+      }
+      throw error;
+    }
+  };
+  return context.trackFileMutation ? context.trackFileMutation(perform) : perform();
 }

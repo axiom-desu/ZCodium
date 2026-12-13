@@ -1,3 +1,9 @@
+import {
+  createSessionId,
+  parseCheckpointCreatedPayload,
+  turnFileChangeSummarySchema,
+} from "@zcode/contracts";
+import { normalizeGenUiInput } from "@zcode/core";
 import { PERMISSION_FULL_ACCESS_OPTION_ID } from "@zcode/shared/zcode-protocol-v4";
 // ProductProjection —— CLI 权威投影第二 reducer。
 // 输入：CLI 事件日志（SessionEvent，权威事实源）；输出：ConversationDelta[]。
@@ -7,31 +13,36 @@ import { PERMISSION_FULL_ACCESS_OPTION_ID } from "@zcode/shared/zcode-protocol-v
 // 覆盖：session/turn 生命周期、流式文本/思考、tool call 状态机、
 // 权限交互、turn-steer 队列、usage、错误态、迟到终态拒收、
 // compact marker、goal 状态机、fork marker。传输外壳（TopicFrame/subscribe）在后续片。
-import {
-  projectToolActivity,
-  clearSettledOutputPreviews,
-} from "./product-projection-bash-progress.js";
+import { pluginInstallRequestPayloadSchema } from "@zcode/shared/zcode-protocol-v4";
 import type {
-  CompactLifecyclePayload,
   AssistantFeedbackUpdatedPayload,
+  HighspeedMetricsUpdatedPayload,
+  CompactLifecyclePayload,
   DynamicWorkflowRunProgressPayload,
   HookRunLifecyclePayload,
   ModelCompletePayload,
   ModelNetworkStatusPayload,
   ModelSelectedPayload,
+  TurnExecutionModelFallbackPayload,
   ModelStreamingPayload,
   ModelUsage,
   PermissionDeniedPayload,
   PermissionRequestedPayload,
   PermissionResolvedPayload,
+  PluginUiAppToolCallRequestedPayload,
+  PluginUiResourceListChangedPayload,
+  PluginUiResourceUpdatedPayload,
   SessionEvent,
   SessionForkedPayload,
+  WorktreeCreatedPayload,
   SessionInputPromotedPayload,
   StreamRecoveryRetryStartedPayload,
   StreamRecoveryStartedPayload,
+  StreamingToolLedgerPayload,
   TargetChangedPayload,
   TargetCompletionVerificationPayload,
   ToolCallErrorPayload,
+  ToolCallProgressPayload,
   ToolCallResultPayload,
   ToolCallScheduledPayload,
   ToolCallStartedPayload,
@@ -39,85 +50,116 @@ import type {
   TurnCompletePayload,
   TurnErrorPayload,
   TurnInputIntentMetadata,
-  TurnSteerDispatchChangedPayload,
-  TurnSteerDiscardedPayload,
   TurnSteerDeliveryChangedPayload,
+  TurnSteerDiscardedPayload,
+  TurnSteerDispatchChangedPayload,
   TurnSteerDrainedPayload,
+  TurnSteerEditLockChangedPayload,
   TurnSteerQueuedPayload,
   UserInputAutoResolutionUpdatedPayload,
+  WorkspaceHookAdmissionUpdatedPayload,
+  WorkspaceMcpAdmissionUpdatedPayload,
   WorkspaceHookReviewRequestedPayload,
   WorkspaceHookReviewSettledPayload,
   WorkspaceHookReviewSupersededPayload,
-  WorkspaceHookAdmissionUpdatedPayload,
 } from "@zcode/contracts";
 import {
-  CoreErrorType,
+  DEFERRED_TOOL_CALL_NAME,
   AMEND_WORKFLOW_TOOL_NAME,
   CREATE_WORKFLOW_TOOL_NAME,
+  CoreErrorType,
+  ModelErrorCode,
   SessionEventType,
   getModelUsageContextTokens,
 } from "@zcode/contracts";
+import {
+  clearSettledOutputPreviews,
+  projectToolActivity,
+} from "./product-projection-bash-progress.js";
 // review 单调性裁决单一来源；projection 只实现“应用策略”（advance/no_current 接受，
 // 其余忽略；跨 flow 等 onSessionResumed 清空）。
 // （改直连 monotonicity subpath；discovery barrel 的该 re-export
 // 会在 packages/ui 的 Desktop 构建链解析失败，App 重启后打不开。）
-import { verdictWorkspaceHookReviewRequest } from "@zcode/shared/workspace-hook-review-monotonicity";
 import {
-  extractPlanStepsFromToolInput,
-  extractPlanStepsFromToolOutput,
-  isZCodeModelRetryRecoveryProgressPayload,
-  isZCodeFileStreamingToolInputPreviewTool,
-  parseZCodeBackgroundTaskNotificationText,
-  resolveZCodeBackgroundTaskControlKind,
   WORKFLOW_REFINE_PERMISSION_OPTION_ID,
   ZCODE_FILE_STREAMING_TOOL_INPUT_PREVIEW_MIN_INTERVAL_MS,
+  extractPlanStepsFromToolInput,
+  extractPlanStepsFromToolOutput,
+  isHighspeedProviderId,
+  isZCodeFileStreamingToolInputPreviewTool,
+  isZCodeModelRetryRecoveryProgressPayload,
+  parseZCodeBackgroundTaskNotifications,
+  resolveZCodeBackgroundTaskControlKind,
   zcodeBackgroundTaskNotificationToolUpdateStatus,
+  type ZCodeParsedBackgroundTaskNotification,
 } from "@zcode/shared";
+import { verdictWorkspaceHookReviewRequest } from "@zcode/shared/workspace-hook-review-monotonicity";
 import type {
-  AssistantTextRow,
   ApiRetryState,
+  AssistantTextRow,
   BackgroundWorkSummary,
-  CuaAppIdentity,
   ConversationDelta,
   ConversationRow,
   ConversationRowTarget,
   ConversationSnapshot,
+  CuaAppIdentity,
   GoalState,
   HookExecutionProjection,
   HookInvocationRow,
+  MutableConversationSnapshotAccumulator,
   PendingInteraction,
+  QueueItem,
   ReasoningRow,
+  RowActions,
+  RunningSubagentSummary,
   SessionControl,
+  SessionUsageState,
   StatePatch,
+  SubagentProjectionState,
   SubagentRow,
   TimelineMarkerPayload,
   TimelineMarkerRow,
   ToolCallDisplay,
   ToolCallRow,
-  SessionUsageState,
-  RunningSubagentSummary,
-  SubagentProjectionState,
   TurnHeaderRow,
   TurnWorkSegment,
-  UserInputRow,
   UserInputQuestionPayload,
-  QueueItem,
-  MutableConversationSnapshotAccumulator,
+  UserInputRow,
   WorkflowRunProgressEnvelope,
 } from "@zcode/shared/zcode-protocol-v4";
+import {
+  PROTOCOL_V4_LIMITS,
+  applyConversationDeltas,
+  applyConversationDeltasMutable,
+  createMutableConversationSnapshotAccumulator,
+  diffWorkflowRunsState,
+  reduceWorkflowRunsState,
+  workspaceHookReviewRequestPayloadSchema,
+} from "@zcode/shared/zcode-protocol-v4";
+import {
+  SESSION_ALLOW_PERMISSION_OPTION_KIND,
+  buildProtocolPermissionOptions,
+} from "../permission-options.js";
+import { shouldHideInvalidToolCallFromProduct } from "../tool-call-product-visibility.js";
 import {
   parseListAppsSnapshot,
   readOfficialCuaAction,
   resolveCuaAppIdentity,
 } from "./cua-app-snapshot.js";
 import {
-  PROTOCOL_V4_LIMITS,
-  applyConversationDeltas,
-  applyConversationDeltasMutable,
-  createMutableConversationSnapshotAccumulator,
-  reduceWorkflowRunsState,
-  workspaceHookReviewRequestPayloadSchema,
-} from "@zcode/shared/zcode-protocol-v4";
+  normalizeConversationEvent,
+  type CanonicalAssistantSegmentFact,
+  type CanonicalConversationFact,
+  type CanonicalModelStream,
+  type CanonicalOpenSegmentIdentity,
+  type CanonicalUserIntentFact,
+  type ConversationNormalizationDiagnostic,
+} from "./event-normalizer.js";
+import {
+  MCP_ELICITATION_INTERACTION,
+  MCP_ELICITATION_TOOL_NAME,
+  mcpElicitationQuestions,
+} from "./mcp-elicitation.js";
 import {
   buildToolOutput,
   buildTurnHeaderRow,
@@ -125,28 +167,16 @@ import {
   mapCompactMarkerStatus,
   mapGoalStatus,
   mapTurnResultToHeaderState,
+  userInputSubmittedConfig,
 } from "./projection-rows.js";
 import {
   HYDRATION_TRACE_ID,
+  availabilityContextOf,
   computeAvailability,
   computeInputRouting,
   createInitialConversationSnapshot,
   deltaBumpsRevision,
 } from "./projection-state.js";
-import {
-  normalizeConversationEvent,
-  type CanonicalAssistantSegmentFact,
-  type CanonicalModelStream,
-  type CanonicalConversationFact,
-  type CanonicalOpenSegmentIdentity,
-  type CanonicalUserIntentFact,
-  type ConversationNormalizationDiagnostic,
-} from "./event-normalizer.js";
-import {
-  buildProtocolPermissionOptions,
-  SESSION_ALLOW_PERMISSION_OPTION_KIND,
-} from "../permission-options.js";
-import { shouldHideInvalidToolCallFromProduct } from "../tool-call-product-visibility.js";
 
 type HookInvocationRowContent = Omit<
   HookInvocationRow,
@@ -251,9 +281,42 @@ interface ContextWindowProjectionState {
 }
 
 export interface SessionSubagentsSeed {
+  parentMessageIdsByChildId?: Readonly<Record<string, readonly string[]>>;
   revision: number;
   childSessionIds: string[];
   running: RunningSubagentSummary[];
+  ended?: NonNullable<SubagentProjectionState["ended"]>;
+}
+
+const SUBAGENT_ENDED_PREVIEW_LIMIT = 100;
+const SUBAGENT_SUMMARY_PREVIEW_CHARS = 4096;
+const SUBAGENT_TITLE_PREVIEW_CHARS = 256;
+const SUBAGENT_TYPE_PREVIEW_CHARS = 128;
+
+function sameChildIds(before: ReadonlySet<string>, after: ReadonlySet<string>): boolean {
+  return before.size === after.size && [...before].every((id) => after.has(id));
+}
+
+// 结束结果是展示预览，不是历史目录；旧会话全量长结果曾撑爆 16 MiB 逻辑帧。
+// live 和 cold seed 共用容量边界，完整结果仍保存在 child session 中。
+function boundEndedSubagentPreviews(
+  items: NonNullable<SubagentProjectionState["ended"]>,
+): NonNullable<SubagentProjectionState["ended"]> {
+  return items
+    .sort(
+      (left, right) =>
+        (right.endedAt ?? 0) - (left.endedAt ?? 0) ||
+        right.childSessionId.localeCompare(left.childSessionId),
+    )
+    .slice(0, SUBAGENT_ENDED_PREVIEW_LIMIT)
+    .map((item) => ({
+      ...item,
+      title: item.title.slice(0, SUBAGENT_TITLE_PREVIEW_CHARS),
+      subagentType: item.subagentType.slice(0, SUBAGENT_TYPE_PREVIEW_CHARS),
+      ...(item.summary === undefined
+        ? {}
+        : { summary: item.summary.slice(0, SUBAGENT_SUMMARY_PREVIEW_CHARS) }),
+    }));
 }
 
 export interface StableForkCandidate {
@@ -302,6 +365,12 @@ export interface ConversationEditTarget {
   transcriptMessageId: string;
   coveredByStableCompact: boolean;
   intent: {
+    inputOrigin?: "desktop" | "mobile";
+    genUiContext?: import("@zcode/contracts").TurnInputIntentMetadata["genUiContext"];
+    sharedContextRefs?: TurnInputIntentMetadata["sharedContextRefs"];
+    source?: TurnInputIntentMetadata["source"];
+    conversationQuotes?: import("@zcode/contracts").TurnInputIntentMetadata["conversationQuotes"];
+    botGroupSource?: CanonicalUserIntentFact["botGroupSource"];
     kind: "sendText" | "sendGoalCommand";
     text: string;
     sourceCommandId?: string;
@@ -327,7 +396,8 @@ export type ConversationRowTargetAction =
   | "applyFileRewind"
   | "fileChanges"
   | "fileRewindPreview"
-  | "setAssistantFeedback";
+  | "setAssistantFeedback"
+  | "setHighspeedMetrics";
 
 export type ConversationRowTargetResolution =
   | {
@@ -402,16 +472,231 @@ interface FileToolInputPreviewState {
   pendingAppend: string;
 }
 
+interface HighspeedToolInterval {
+  startedAt: number;
+  endedAt?: number;
+}
+
 type TurnModelBaseline =
   | { kind: "silentInitial" }
   | { kind: "sourceLess" }
   | { kind: "known"; provider: string; model: string; thought: string };
 
+// 以下声明必须在 ProductProjection 之前：类字段初始值与方法会用到它们，放在类之后时一旦模块
+// 求值期就实例化（例如循环 import），会在声明前访问而抛 ReferenceError。
+type RowActionEntry = readonly [key: keyof RowActions, value: RowActions[keyof RowActions]];
+/** 一个 action 开启时写入的键值（按写入顺序）；关闭时这些键全部删除。 */
+type RowActionGroup = readonly RowActionEntry[];
+/** 一种行的全部 action 分组，与 nextRowActions 的开关参数按位置对应。 */
+type RowActionGroups = readonly [RowActionGroup] | readonly [RowActionGroup, RowActionGroup];
+
+// 每种行的 action 只在这里定义：快速判等和慢路径写入读同一份分组，两者不会不一致。分组与组内键的
+// 顺序就是写入顺序，决定 actions 的 JSON 键序，调整顺序会改变线上输出。
+const TURN_HEADER_ACTION_GROUPS: RowActionGroups = [[["canRewindFiles", true]]];
+const USER_INPUT_ACTION_GROUPS: RowActionGroups = [
+  [
+    ["canEdit", true],
+    ["editDisposition", "rewind"],
+  ],
+];
+/** 开关顺序：canRetry、canFork。 */
+const ASSISTANT_TEXT_ACTION_GROUPS: RowActionGroups = [[["canRetry", true]], [["canFork", true]]];
+const ROW_ACTIONS_UNCHANGED = Symbol("rowActionsUnchanged");
+
+/**
+ * 按分组开关算出一行的新 actions；不变时返回 ROW_ACTIONS_UNCHANGED。
+ *
+ * 先做快速判等，只在能证明结果不变时直接返回（不分配对象）：
+ * - 原来没有 actions：所有分组都关闭（慢路径得到空对象，归一为 undefined）。
+ * - 原来有 actions：至少一个分组开启（结果非空），开启分组的键已存在且值相同（赋同值不改变键序），
+ *   关闭分组的键不存在（delete 不改变对象）。
+ * 其余情况（例如要删掉一个键，或原对象带空值键）走慢路径：与原实现相同的展开、按组 set/delete、
+ * 空对象归一与 JSON 比较。
+ */
+function nextRowActions(
+  actions: RowActions | undefined,
+  groups: RowActionGroups,
+  firstOn: boolean,
+  secondOn = false,
+): RowActions | undefined | typeof ROW_ACTIONS_UNCHANGED {
+  // 只有一个分组时忽略 secondOn，避免多传的开关影响判等。
+  const anyOn = firstOn || (groups.length > 1 && secondOn);
+  if (actions === undefined) {
+    if (!anyOn) return ROW_ACTIONS_UNCHANGED;
+  } else if (anyOn && groupsAlreadyApplied(actions, groups, firstOn, secondOn)) {
+    return ROW_ACTIONS_UNCHANGED;
+  }
+  const next: Record<string, unknown> = { ...actions };
+  for (let index = 0; index < groups.length; index += 1) {
+    const on = index === 0 ? firstOn : secondOn;
+    for (const [key, value] of groups[index]!) {
+      if (on) next[key] = value;
+      else delete next[key];
+    }
+  }
+  const result = Object.keys(next).length > 0 ? (next as RowActions) : undefined;
+  return JSON.stringify(result) === JSON.stringify(actions) ? ROW_ACTIONS_UNCHANGED : result;
+}
+
+function groupsAlreadyApplied(
+  actions: RowActions,
+  groups: RowActionGroups,
+  firstOn: boolean,
+  secondOn: boolean,
+): boolean {
+  for (let index = 0; index < groups.length; index += 1) {
+    const on = index === 0 ? firstOn : secondOn;
+    for (const [key, value] of groups[index]!) {
+      if (
+        on ? !Object.hasOwn(actions, key) || actions[key] !== value : Object.hasOwn(actions, key)
+      ) {
+        return false;
+      }
+    }
+  }
+  return true;
+}
+
+/**
+ * 支持单层事务回滚的 Map，供 ProductProjection 的原子事件路径共享大侧表
+ * （docs/v4-refactor/02-projection.md「原子事件事务」）。
+ *
+ * 性能问题根因：原子路径每个事件都把候选投影的全部侧表复制一份，按行建的几张表随历史线性增长，
+ * 10800 行时每个工具事件约 1.7ms 花在复制上。改为候选与当前实例共享这些表，只在共享实例上记录
+ * 写入前的状态：拒绝或抛错时撤销，接受时丢弃记录。
+ *
+ * 回滚必须连迭代顺序一起恢复：rowIdForMessageId 等按插入顺序取第一个匹配。新增键与改写已有键的值
+ * 都不改变已有键的相对顺序，按记录撤销即可；删除事务开始前就存在的键（或 clear）会让它之后重新
+ * 插入时排到末尾，所以第一次发生这种删除时，先还原出事务开始时的完整内容并保存，回滚时整表恢复。
+ *
+ * 只拦截 set / delete / clear。值对象不复制，与原来的浅复制相同：调用方只能整体替换值，不能原地
+ * 修改值对象。
+ */
+export class TransactionalMap<K, V> extends Map<K, V> {
+  /** 事务未开启时为 null；键 → 事务内第一次写入前是否存在及旧值。 */
+  #firstWrites: Map<K, { existed: boolean; value: V | undefined }> | null = null;
+  /** 第一次删除事务前已有的键时保存的事务开始状态；保存后不再逐键记录。 */
+  #startState: Map<K, V> | null = null;
+
+  constructor(entries?: Iterable<readonly [K, V]> | null) {
+    // 不把 entries 交给 super：Map 构造函数会调用被覆盖的 set，而那时私有字段还没初始化。
+    super();
+    if (entries) for (const [key, value] of entries) super.set(key, value);
+  }
+
+  beginTransaction(): void {
+    if (this.#firstWrites !== null) throw new Error("TransactionalMap: transaction already open");
+    this.#firstWrites = new Map();
+    this.#startState = null;
+  }
+
+  commitTransaction(): void {
+    this.#firstWrites = null;
+    this.#startState = null;
+  }
+
+  rollbackTransaction(): void {
+    const firstWrites = this.#firstWrites;
+    const startState = this.#startState;
+    this.#firstWrites = null;
+    this.#startState = null;
+    if (startState !== null) {
+      super.clear();
+      for (const [key, value] of startState) super.set(key, value);
+      return;
+    }
+    if (firstWrites === null) return;
+    for (const [key, write] of firstWrites) {
+      if (write.existed) super.set(key, write.value as V);
+      else super.delete(key);
+    }
+  }
+
+  override set(key: K, value: V): this {
+    const firstWrites = this.#firstWrites;
+    if (firstWrites !== null && this.#startState === null && !firstWrites.has(key)) {
+      firstWrites.set(key, { existed: super.has(key), value: super.get(key) });
+    }
+    return super.set(key, value);
+  }
+
+  override delete(key: K): boolean {
+    const firstWrites = this.#firstWrites;
+    if (firstWrites !== null && this.#startState === null && super.has(key)) {
+      // 本事务里新增的键删掉后不影响已有键的顺序，回滚时再删一次即可；其余是事务前就有的键。
+      if (firstWrites.get(key)?.existed !== false) this.#saveStartState(firstWrites);
+    }
+    return super.delete(key);
+  }
+
+  override clear(): void {
+    const firstWrites = this.#firstWrites;
+    if (firstWrites !== null && this.#startState === null && super.size > 0) {
+      this.#saveStartState(firstWrites);
+    }
+    super.clear();
+  }
+
+  #saveStartState(firstWrites: ReadonlyMap<K, { existed: boolean; value: V | undefined }>): void {
+    // 到这里为止只发生过新增键和改写已有键，已有键的相对顺序没变；撤销这两类写入即得到开始状态。
+    const start = new Map<K, V>(this);
+    for (const [key, write] of firstWrites) {
+      if (write.existed) start.set(key, write.value as V);
+      else start.delete(key);
+    }
+    this.#startState = start;
+  }
+}
+
+/**
+ * 原子事件结束时逐张提交或回滚共享大侧表。
+ *
+ * 每张表单独 try：某张表回滚抛错时，其余表照常回滚，所有事务都会关闭（rollbackTransaction 先关事务
+ * 再恢复内容），不会因残留事务让之后每个事件都报 "transaction already open"、投影从此不可用。抛错那张
+ * 表的内容可能只恢复了一部分，所以处理完后统一抛出，由调用方按投影故障处理；归约或 accept 的原始错误
+ * 一并放进去，便于排查。
+ */
+function settleTransactions(
+  transactions: readonly TransactionalMap<unknown, unknown>[],
+  accepted: boolean,
+  failure: { error: unknown } | null,
+): void {
+  const errors: unknown[] = [];
+  for (const map of transactions) {
+    try {
+      if (accepted) map.commitTransaction();
+      else map.rollbackTransaction();
+    } catch (error) {
+      errors.push(error);
+    }
+  }
+  if (errors.length === 0) return;
+  if (failure) errors.push(failure.error);
+  throw new AggregateError(errors, "ProductProjection atomic event settle failed");
+}
+
+/**
+ * 原子事务里共享一张大侧表：已是 TransactionalMap 时开启事务并共享同一实例。
+ *
+ * 不是 TransactionalMap 时照原来的方式复制一次，候选拿到可事务化的副本，提交后当前实例也换成它。
+ * 正常路径不会走到：rewind 重建与冷恢复结束都直接生成 TransactionalMap，回归测试逐事件断言这一点。
+ * 保留它是为了这条不变量被破坏时退化为整份复制（只是变慢），而不是共享一张无法回滚的普通 Map。
+ */
+function shareForTransaction<K, V>(
+  map: Map<K, V>,
+  transactions: TransactionalMap<unknown, unknown>[],
+): Map<K, V> {
+  if (!(map instanceof TransactionalMap)) return new TransactionalMap(map);
+  map.beginTransaction();
+  transactions.push(map as TransactionalMap<unknown, unknown>);
+  return map;
+}
+
 export class ProductProjection {
   private snapshot: ConversationSnapshot;
   // reducer 内部的 rowId 查找必须与 rows.window 同步；冷恢复过去每次 find 都扫描全表，
   // tool/turn 终态越多退化越明显。普通归约增量维护，rewind 才重建。
-  private rowIndexById = new Map<number, number>();
+  private rowIndexById: Map<number, number> = new TransactionalMap<number, number>();
   private hydrationAccumulator: MutableConversationSnapshotAccumulator | null = null;
   private nextRowId = 1;
   private streamingTextRowId: number | null = null;
@@ -419,12 +704,30 @@ export class ProductProjection {
   // output-token Continue 是同一 product turn 内的请求级恢复，不应泄漏成新的正文行。
   // 这里只保留上一条满足 length/zero-tool/视觉紧邻条件的 text row，任何真实边界都会清空。
   private outputContinuationTextRowId: number | null = null;
-  private toolRowIdByCallId = new Map<string, number>();
+  // 上一条取出的 guide 之后还没有出现主模型 step：同一次取出的后续 guide 并入它开启的工作段。
+  private guideDrainOpen = false;
+  private toolRowIdByCallId: Map<string, number> = new TransactionalMap<string, number>();
   private latestListAppsSnapshot = new Map<number, CuaAppIdentity>();
   // snapshot 是权威状态；该 Set 只是 TurnComplete 缺终态兜底的派生索引，避免每轮扫描全表。
   private openForegroundToolCallIds = new Set<string>();
   private fileToolInputPreviewByCallId = new Map<string, FileToolInputPreviewState>();
+  private liveSubagentStopControlByChildId = new Map<
+    string,
+    { taskId: string; executionId: string }
+  >();
   private subagentRowIdByAgentId = new Map<string, number>();
+  // 完成数不能取有界预览；保留身份、终态、水位及持久来源，随投影事务提交并从权威事实重建。
+  private subagentOutcomeByChildId: Map<
+    string,
+    { status: string; endedAt: number; parentMessageIds?: readonly string[] }
+  > = new TransactionalMap();
+  private workflowOutcomeByRunId: Map<
+    string,
+    { status: string; sequence: number; replayedSequence?: number }
+  > = new TransactionalMap();
+  private workflowChildSessionIds: Map<string, true> = new TransactionalMap();
+  private completedActivityTotal = 0;
+
   private hookRowIdByInvocationId = new Map<string, number>();
   // resume SessionStart 没有 turnId；先保留在 CLI projection，下一条真实 user-intent
   // TurnStarted 到达后再分配 rowId/turnId。不得构造 session-hooks:* synthetic turn。
@@ -438,17 +741,20 @@ export class ProductProjection {
   // rowId → 权威 messageId 侧表。forkAssistant/editUserQuery 的命令载荷用 rowId
   // 定位，但旧 fork/rewind operations 用 messageId（history target）——桥接层经本表翻译。
   // 不进 row schema（客户端只发 rowId，messageId 是服务端内部锚点，避免污染冻结的行结构）。
-  private messageIdByRowId = new Map<number, string>();
+  private messageIdByRowId: Map<number, string> = new TransactionalMap<number, string>();
   // Continue 复用 rowId 后，动作锚点推进到最后一条 assistant message；旧 partial messageId
   // 仍需能命中同一 row，供 compact coverage、rewind 和整轮文件事实恢复使用。
   private outputContinuationRowIdByMessageId = new Map<string, number>();
-  private entityIdByRowId = new Map<number, string>();
+  private entityIdByRowId: Map<number, string> = new TransactionalMap<number, string>();
   // canonical command target 只按稳定实体身份寻址；rowId 仅是本次 materialization 的
   // transient lookup，刷新/replay 后变化也不会改变 target identity。
-  private editTargetByEntityId = new Map<string, ConversationEditTarget>();
+  private editTargetByEntityId: Map<string, ConversationEditTarget> = new TransactionalMap<
+    string,
+    ConversationEditTarget
+  >();
   private currentEditableEntityId: string | null = null;
   private stableCompactCoverageBoundaryRowId: number | null = null;
-  private turnHeaderRowIdByTurnId = new Map<string, number>();
+  private turnHeaderRowIdByTurnId: Map<string, number> = new TransactionalMap<string, number>();
   private compactMarkerRowIdByOperationId = new Map<string, number>();
   // goal verify boundary 身份 = targetId_goalIteration
   // （verificationId 仅 attempt alias——同 iteration 重试携带新 verificationId，
@@ -457,10 +763,19 @@ export class ProductProjection {
   // queue drain 在同一 runtimeTurn 内切出新的
   // product turn。runtimeTurnId → 当前 productTurnId 映射；后续事件行经 turnIdOf
   // 归入最新 productTurn。steer（guide）不切轮，内联当前轮。
-  private productTurnIdByRuntimeTurnId = new Map<string, string>();
-  private runtimeTurnIdByProductTurnId = new Map<string, string>();
+  private productTurnIdByRuntimeTurnId: Map<string, string> = new TransactionalMap<
+    string,
+    string
+  >();
+  private runtimeTurnIdByProductTurnId: Map<string, string> = new TransactionalMap<
+    string,
+    string
+  >();
   private productTurnSplitOrdinalByRuntimeTurnId = new Map<string, number>();
   private currentProductTurnStartedAtMs: number | null = null;
+  // Highspeed 分享需要的真实耗时由 CLI 事件聚合，避免 renderer 离场后丢失拆分数据。
+  private highspeedModelDurationByTurnId = new Map<string, number>();
+  private highspeedToolIntervalsByTurnId = new Map<string, Map<string, HighspeedToolInterval>>();
   // 投递语义侧表：TurnSteerQueued 时按事件 payload（或 followupMode 兜底）记录，
   // drain 时决定切轮 vs 内联；账本落地后以账本为准。
   private deliveryByPendingInputId = new Map<string, "guide" | "queue">();
@@ -480,6 +795,10 @@ export class ProductProjection {
   // silentInitial 保持普通 Main 首轮静默；sourceLess 表示显式 ∅→X；known 保存上一轮
   // 实际使用的 provider/model。thought 只随基线记录，不触发模型身份变化。
   private lastTurnModel: TurnModelBaseline = { kind: "silentInitial" };
+  // 新建 worktree 会话：WorktreeCreated 先于首轮到达，暂存到首个 TurnStarted 时在轮顶落行
+  // （docs/git/worktree.md §6.6.4）。已有轮次（fork 子会话）时直接落在当前轮尾。
+  private pendingWorktreeCreated: { event: SessionEvent; payload: WorktreeCreatedPayload } | null =
+    null;
   // 种子守卫：事件（权威日志）触碰过的 config 区块不再接受种子覆盖。
   private configModelTouchedByEvent = false;
   // 旧 ModelSelected 不含能力集合；独立守卫允许 runtime seed 补齐旧日志，
@@ -492,11 +811,42 @@ export class ProductProjection {
   private normalizationDiagnostics: ConversationNormalizationDiagnostic[] = [];
 
   constructor(sessionId: string, logEpoch: string) {
-    this.snapshot = createInitialConversationSnapshot(sessionId, logEpoch);
+    this.snapshot = {
+      ...createInitialConversationSnapshot(sessionId, logEpoch),
+      completedActivityCount: 0,
+      latestFileChanges: null,
+    };
   }
 
   getSnapshot(): ConversationSnapshot {
     return this.snapshot;
+  }
+
+  /** 生命周期状态独立于 run phase；更新必须推进水位，避免旧 base 漏掉门禁。 */
+  setRuntimeInitialization(
+    state: NonNullable<ConversationSnapshot["runtimeInitialization"]>,
+    minimumSeq = this.snapshot.seq + 1,
+    minimumRevision = this.snapshot.revision + 1,
+  ): void {
+    this.snapshot = {
+      ...this.snapshot,
+      runtimeInitialization: state,
+      seq: Math.max(this.snapshot.seq, minimumSeq),
+      revision: Math.max(this.snapshot.revision, minimumRevision),
+    };
+  }
+
+  /** 原 admission owner 的当前事实；不改变 CAS revision，也不作为冷启动恢复队列。 */
+  setPendingCommands(
+    pendingCommands: ConversationSnapshot["pendingCommands"],
+    minimumSeq = 0,
+  ): ConversationDelta[] {
+    this.snapshot = {
+      ...this.snapshot,
+      pendingCommands,
+      seq: Math.max(this.snapshot.seq + 1, minimumSeq),
+    };
+    return [{ op: "state.updated", patch: { pendingCommands } }];
   }
 
   /** assistant 守恒：被拒收的正文流事件数（>0 = 投影可能缺段，需重 hydration）。 */
@@ -508,7 +858,12 @@ export class ProductProjection {
     return this.normalizationDiagnostics;
   }
 
-  /** 仅供 publisher 的有界增量估算；返回 null 表示必须走候选快照精确校验。 */
+  /**
+   * 是否为对已打开流式行的追加：是则返回用于估算增量的追加文本（文件工具节流期间为空串），否则返回
+   * null。有两个使用方：publisher 的有界增量估算（null 时走候选快照精确校验），以及
+   * applyEventInternal 的 actions 物化准入（docs/v4-refactor/02-projection.md「命令 actions 的物化
+   * 时机」）。放宽这里的判定时，必须同时满足后者的约束。
+   */
   establishedStreamingAppend(event: SessionEvent): string | null {
     if (event.type !== SessionEventType.ModelStreaming || !this.isRunning()) return null;
     const payload = event.payload as ModelStreamingPayload;
@@ -699,6 +1054,51 @@ export class ProductProjection {
     };
   }
 
+  /** 完整 journal 摘要只补缺失／更新水位，不覆盖较新的 live 事实。 */
+  seedWorkflowActivityHistory(
+    seed: import("@zcode/contracts").DynamicWorkflowActivityHistory | null,
+  ): void {
+    // 读取失败不能把有界回放伪装成完整历史；新种子可解除未知状态。
+    this.snapshot = { ...this.snapshot, completedActivityCount: seed === null ? null : 0 };
+    if (seed === null) return;
+    // 详细回放只有八条 run；晚补完整种子时按持久化结算时间归档预览外历史。
+    // 不能用目录加载时刻，也不能让旧种子覆盖更新的 live 执行。
+    for (const key of ["activitySummaryDismissed", "activityAvatarDismissed"] as const) {
+      const boundary = this.snapshot[key];
+      if (!boundary) continue;
+      const archived = seed.runs
+        .filter(
+          (item) =>
+            item.status !== "running" &&
+            item.status !== "pending" &&
+            item.settledAt != null &&
+            item.settledAt <= boundary.at &&
+            item.sequence >= (this.workflowOutcomeByRunId.get(item.runId)?.sequence ?? -1),
+        )
+        .map((item) => item.runId);
+      this.snapshot = {
+        ...this.snapshot,
+        [key]: {
+          ...boundary,
+          workflowRunIds: [...new Set([...boundary.workflowRunIds, ...archived])],
+        },
+      };
+    }
+    for (const item of seed.runs) {
+      const prior = this.workflowOutcomeByRunId.get(item.runId);
+      if (!prior || item.sequence > prior.sequence) {
+        this.setWorkflowOutcome(item.runId, {
+          ...prior,
+          status: item.status,
+          sequence: item.sequence,
+        });
+      }
+    }
+    for (const childId of seed.childSessionIds) this.markWorkflowChild(childId);
+    this.completedActivityTotal = this.recountCompletedActivities();
+    this.snapshot = { ...this.snapshot, completedActivityCount: this.countCompletedActivities() };
+  }
+
   /**
    * 冷恢复的 subagent store 校验种子。transcript 可以恢复可见 row，但只有 session
    * store 能证明 child 已持久化为 subagent_child；因此在 candidate publisher 发布前
@@ -714,9 +1114,82 @@ export class ProductProjection {
           : [],
       ),
     );
-    const running = seed.running.filter((item) => allowed.has(item.childSessionId));
+    // 种子来自 strict 的旧版子代理查询，没有 parked：按 backgroundWorks 补上，与 materialize 同一个判断。
+    const parkedChildIds = this.parkedSubagentChildIds(this.snapshot.backgroundWorks);
+    const running = seed.running
+      .filter((item) => allowed.has(item.childSessionId))
+      .map((item) => {
+        const { stopControl: _stopControl, parked: _parked, ...display } = item;
+        return display.status === "running" && parkedChildIds.has(display.childSessionId)
+          ? { ...display, parked: true }
+          : display;
+      });
+    const runningIds = new Set(running.map((item) => item.childSessionId));
+    const endedById = new Map(
+      (this.snapshot.subagents?.ended ?? []).map((item) => [item.childSessionId, item]),
+    );
+    // SendMessage 的新终态不在父会话 Agent tool part 内；用同一持久化 child 查询补齐。
+    for (const item of seed.ended ?? []) {
+      const prior = endedById.get(item.childSessionId);
+      if (!prior || (item.endedAt ?? 0) > (prior.endedAt ?? 0))
+        endedById.set(item.childSessionId, item);
+    }
+    this.subagentOutcomeByChildId = new TransactionalMap(
+      childSessionIds.map((childSessionId) => {
+        const item = endedById.get(childSessionId);
+        return [
+          childSessionId,
+          {
+            status: runningIds.has(childSessionId) ? "running" : (item?.status ?? "lost"),
+            endedAt: runningIds.has(childSessionId) ? 0 : (item?.endedAt ?? 0),
+            ...(seed.parentMessageIdsByChildId?.[childSessionId]
+              ? { parentMessageIds: [...seed.parentMessageIdsByChildId[childSessionId]] }
+              : {}),
+          },
+        ];
+      }),
+    );
+    const dismissed = this.snapshot.activitySummaryDismissed;
+    // 冷恢复先回放输入，再补目录；旧 child 未出现在回放中时也必须归入历史，不能复活本轮结果。
+    const archivedSeedIds = (seed.ended ?? [])
+      .filter(
+        (item) =>
+          dismissed &&
+          allowed.has(item.childSessionId) &&
+          !runningIds.has(item.childSessionId) &&
+          (item.endedAt ?? 0) <= dismissed.at,
+      )
+      .map((item) => item.childSessionId);
     this.snapshot = {
       ...this.snapshot,
+      ...(dismissed && archivedSeedIds.length > 0
+        ? {
+            activitySummaryDismissed: {
+              ...dismissed,
+              subagentIds: [...new Set([...dismissed.subagentIds, ...archivedSeedIds])],
+            },
+          }
+        : {}),
+      ...(this.snapshot.activityAvatarDismissed
+        ? {
+            activityAvatarDismissed: {
+              ...this.snapshot.activityAvatarDismissed,
+              subagentIds: [
+                ...new Set([
+                  ...this.snapshot.activityAvatarDismissed.subagentIds,
+                  ...(seed.ended ?? [])
+                    .filter(
+                      (item) =>
+                        allowed.has(item.childSessionId) &&
+                        !runningIds.has(item.childSessionId) &&
+                        (item.endedAt ?? 0) <= this.snapshot.activityAvatarDismissed!.at,
+                    )
+                    .map((item) => item.childSessionId),
+                ]),
+              ],
+            },
+          }
+        : {}),
       subagents: {
         // 非空 cold manifest 必须至少从 1 开始；renderer 用 0 区分尚未建立权威态，
         // 否则旧 session 的 stateRevision=0 会让 child tab 失效同步被永久跳过。
@@ -724,8 +1197,17 @@ export class ProductProjection {
         childSessionIds,
         running,
         endedTotal: Math.max(0, childSessionIds.length - running.length),
+        // 冷恢复先回放结束事件，再校验持久化目录；整体替换曾丢掉有效的 ended 摘要。
+        // 只保留合法且未重新运行的 child，会话内结束记录继续可见。
+        ended: boundEndedSubagentPreviews(
+          [...endedById.values()].filter(
+            (item) => allowed.has(item.childSessionId) && !runningIds.has(item.childSessionId),
+          ),
+        ),
       },
     };
+    this.completedActivityTotal = this.recountCompletedActivities();
+    this.snapshot = { ...this.snapshot, completedActivityCount: this.countCompletedActivities() };
   }
 
   /**
@@ -798,7 +1280,8 @@ export class ProductProjection {
     }
     if (action === "forkAssistant") {
       const messageId = this.messageIdByRowId.get(row.rowId);
-      if (row.actions?.canFork !== true || !messageId) {
+      // 行级资格与 session 锁分开下发（02-projection「会话锁与行级资格」），这里取两者的与。
+      if (row.actions?.canFork !== true || !this.snapshot.availability.fork.allowed || !messageId) {
         return {
           ok: false,
           status: "rejected",
@@ -818,6 +1301,17 @@ export class ProductProjection {
       }
       return { ok: true, action, row, messageId };
     }
+    if (action === "setHighspeedMetrics") {
+      const messageId = this.messageIdByRowId.get(row.rowId);
+      if (row.kind !== "userInput" || !row.highspeed || !messageId) {
+        return {
+          ok: false,
+          status: "rejected",
+          reasonCode: "guard.actionUnavailable",
+        };
+      }
+      return { ok: true, action, row, messageId };
+    }
     if (row.kind !== "turnHeader") {
       return {
         ok: false,
@@ -827,7 +1321,10 @@ export class ProductProjection {
     }
     if (
       (action === "applyFileRewind" || action === "fileRewindPreview") &&
-      (!row.fileChanges || row.actions?.canRewindFiles !== true)
+      (!row.fileChanges ||
+        row.actions?.canRewindFiles !== true ||
+        // CLI 自己的快照总带 rewindFiles；schema 的 optional 只为客户端兼容旧 CLI。
+        this.snapshot.availability.rewindFiles?.allowed !== true)
     ) {
       return {
         ok: false,
@@ -967,6 +1464,8 @@ export class ProductProjection {
    */
   beginHydrationReplay(): void {
     if (this.hydrationAccumulator) throw new Error("hydration replay already active");
+    // 冷恢复只能重建展示，历史 spawn 不能重新授予内存执行的停止能力。
+    this.liveSubagentStopControlByChildId.clear();
     this.hydrationAccumulator = createMutableConversationSnapshotAccumulator(this.snapshot);
     this.snapshot = this.hydrationAccumulator.snapshot;
     this.rowIndexById = this.hydrationAccumulator.rowIndexById;
@@ -986,7 +1485,50 @@ export class ProductProjection {
     const deltas = this.materializeCommandRowActions([]);
     applyConversationDeltasMutable(this.hydrationAccumulator, deltas);
     this.hydrationAccumulator = null;
+    // 批量回放期间 rowIndexById 与 accumulator 共用同一个普通 Map（mutable apply 直接改它）。结束后换成
+    // TransactionalMap，保持“hydration 之外共享表始终是 TransactionalMap”（02-projection「原子事件事务」）。
+    this.rowIndexById = new TransactionalMap(this.rowIndexById);
     return deltas;
+  }
+
+  private onFileChanges(event: SessionEvent): ConversationDelta[] {
+    if (String(event.sessionId) !== this.snapshot.sessionId) return [];
+    const checkpoint =
+      event.type === SessionEventType.CheckpointCreated
+        ? parseCheckpointCreatedPayload(event.payload)
+        : undefined;
+    const summary = checkpoint
+      ? checkpoint.fileChanges
+      : turnFileChangeSummarySchema.parse(event.payload);
+    if (!summary || summary.files === 0) return [];
+    const messageId = checkpoint
+      ? String(checkpoint.targetMessageId ?? checkpoint.messageId)
+      : (summary as { messageId?: string }).messageId;
+    if (!messageId) return [];
+    // 按稳定消息归属，不能把迟到 checkpoint 归到当前 runtime 的新 queue 轮。
+    const target = [...this.messageIdByRowId].find(([, id]) => id === messageId);
+    const turnId = target ? this.findRow(target[0])?.turnId : undefined;
+    const rowId = turnId ? this.turnHeaderRowIdByTurnId.get(turnId) : undefined;
+    const row = rowId === undefined ? undefined : this.findRow(rowId);
+    if (row?.kind !== "turnHeader") return [];
+    if ((row.fileChanges?.version ?? 0) >= (summary.version ?? 0)) return [];
+    return [
+      {
+        op: "row.upserted",
+        // 收尾可能晚于 Stop/TurnError，不重开结束行，也不清除已撤销状态。
+        row: {
+          ...row,
+          fileChanges: {
+            files: summary.files,
+            additions: summary.additions,
+            deletions: summary.deletions,
+            version: summary.version,
+            ...(summary.discontinuous ? { discontinuous: true } : {}),
+            state: row.fileChanges?.state ?? "active",
+          },
+        },
+      },
+    ];
   }
 
   private applyEventInternal(
@@ -1007,27 +1549,240 @@ export class ProductProjection {
       event.type === SessionEventType.TurnStarted
         ? undefined
         : (this.productTurnIdByRuntimeTurnId.get(runtimeTurnId) ?? runtimeTurnId);
+    // 在归约前取，与 publisher 快路径（ingest）对同一状态判定“是否为已打开流式行的追加”。
+    const streamingAppend = materializeActions && this.establishedStreamingAppend(event) !== null;
+    const firstNewRowId = this.nextRowId;
     const reduced =
-      event.type === SessionEventType.AssistantFeedbackUpdated
-        ? this.onAssistantFeedbackUpdated(event)
-        : (() => {
-            const fact = normalizeConversationEvent(event, {
-              productTurnId,
-              openAssistantSegments: this.openAssistantSegments(),
-            });
-            this.normalizationDiagnostics.push(...fact.diagnostics);
-            return this.reduce(fact);
-          })();
-    const subagentDeltas = this.shouldMaterializeSubagentProjection(reduced)
-      ? this.materializeSubagentProjection(reduced)
-      : [];
-    const reducedWithSubagents = [...reduced, ...subagentDeltas];
+      event.type === SessionEventType.CheckpointCreated ||
+      event.type === SessionEventType.WorkspaceFileChangeSummary
+        ? this.onFileChanges(event)
+        : event.type === SessionEventType.AssistantFeedbackUpdated
+          ? this.onAssistantFeedbackUpdated(event)
+          : event.type === SessionEventType.HighspeedMetricsUpdated
+            ? this.onHighspeedMetricsUpdated(event)
+            : event.type === SessionEventType.TurnExecutionModelFallback
+              ? this.onTurnExecutionModelFallback(event)
+              : (() => {
+                  const fact = normalizeConversationEvent(event, {
+                    productTurnId,
+                    openAssistantSegments: this.openAssistantSegments(),
+                  });
+                  this.normalizationDiagnostics.push(...fact.diagnostics);
+                  return this.reduce(fact);
+                })();
+    // 只有真实输入已接纳才收起上一轮结束明细；保留权威记录和运行项，供目录与冷恢复使用。
+    // Goal/Todo 属于会话常驻状态，不随 Activity 的展示阶段变化。
+    const hasNewUserInput = reduced.some(
+      (delta) =>
+        (delta.op === "row.upserted" || delta.op === "row.appended") &&
+        delta.row.kind === "userInput" &&
+        delta.row.origin === "realUser" &&
+        delta.row.rowId >= firstNewRowId,
+    );
+    if (hasNewUserInput) {
+      const runningChildren = new Set(
+        this.snapshot.subagents?.running.map((item) => item.childSessionId),
+      );
+      reduced.push({
+        op: "state.updated",
+        patch: {
+          activitySummaryDismissed: {
+            at: this.ms(event),
+            workIds: this.snapshot.backgroundWorks
+              .filter((work) => work.status !== "running")
+              .map((work) => work.workId),
+            subagentIds: (this.snapshot.subagents?.childSessionIds ?? []).filter(
+              (id) => !runningChildren.has(id),
+            ),
+            workflowRunIds: [...this.workflowOutcomeByRunId]
+              .filter(([, run]) => run.status !== "running" && run.status !== "pending")
+              .map(([runId]) => runId),
+          },
+        },
+      });
+    }
+    // child 生命周期还会修改持久身份校验/停止控制侧表；重复行可无 delta，但合法 spawn
+    // 仍须解除 cold seed 的幽灵排除，不能仅按可见行变化判断。
+    const rewind = event.payload as {
+      scope?: string;
+      branchGeneration?: number;
+      branchCutAfterMessageId?: string;
+      removedMessageIds?: string[];
+    };
+    const removedMessageIds =
+      event.type === SessionEventType.RewindTriggered &&
+      (rewind.scope === "conversation" || rewind.scope === "both") &&
+      rewind.branchGeneration !== undefined &&
+      rewind.branchCutAfterMessageId !== undefined
+        ? rewind.removedMessageIds
+        : undefined;
+    const subagentDeltas =
+      removedMessageIds !== undefined ||
+      event.type === SessionEventType.SubagentSpawned ||
+      event.type === SessionEventType.SubagentStopped ||
+      this.shouldMaterializeSubagentProjection(reduced)
+        ? this.materializeSubagentProjection(reduced, removedMessageIds)
+        : [];
+    // 接纳先于 TurnStarted；只在同一归约事务已有执行/队列事实或明确失败时移除，
+    // 不能在 ACK 后补 pending，否则快速完成会留下永久幽灵条目。
+    const payload = event.payload as {
+      inputId?: string;
+      sourceCommandId?: string;
+      intent?: { sourceCommandId?: string };
+    };
+    const pendingCommandId =
+      payload.inputId ?? payload.sourceCommandId ?? payload.intent?.sourceCommandId;
+    const resolvesPending =
+      event.type === SessionEventType.TurnStarted ||
+      event.type === SessionEventType.TurnSteerQueued ||
+      event.type === SessionEventType.TurnError ||
+      event.type === SessionEventType.TurnComplete ||
+      event.type === SessionEventType.CompactStarted ||
+      event.type === SessionEventType.CompactCompleted ||
+      event.type === SessionEventType.CompactFailed;
+    const pendingCommands =
+      resolvesPending && pendingCommandId
+        ? this.snapshot.pendingCommands.filter((command) => command.commandId !== pendingCommandId)
+        : this.snapshot.pendingCommands;
+    const pendingDeltas: ConversationDelta[] =
+      pendingCommands.length !== this.snapshot.pendingCommands.length
+        ? [{ op: "state.updated", patch: { pendingCommands } }]
+        : [];
+    const reducedWithSubagents = [...reduced, ...subagentDeltas, ...pendingDeltas];
     // row、命令 target 与 actions 必须属于同一个 materialization transaction。
     // 旧实现只维护 side-map/最新行判断，UI action 由别处推断，cold/tool-only/failed
     // 轮会出现“入口可见但 target 不可解析”，新目标出现后旧入口也不会撤销。
-    const deltas = materializeActions
-      ? [...reducedWithSubagents, ...this.materializeCommandRowActions(reducedWithSubagents)]
-      : reducedWithSubagents;
+    const deltas =
+      materializeActions &&
+      this.shouldMaterializeCommandRowActions(streamingAppend, reducedWithSubagents)
+        ? [...reducedWithSubagents, ...this.materializeCommandRowActions(reducedWithSubagents)]
+        : reducedWithSubagents;
+    // 最近记录属于完整会话投影；前端尾部窗口和虚拟行卸载不能改变它。
+    let latest = this.snapshot.latestFileChanges ?? null;
+    if (deltas.some((delta) => delta.op === "row.removed")) {
+      latest =
+        applyConversationDeltas(this.snapshot, deltas).rows.window.findLast(
+          (row): row is TurnHeaderRow =>
+            row.kind === "turnHeader" && (row.fileChanges?.files ?? 0) > 0,
+        ) ?? null;
+    } else {
+      for (const delta of deltas) {
+        if (
+          (delta.op === "row.upserted" || delta.op === "row.appended") &&
+          delta.row.kind === "turnHeader" &&
+          (delta.row.fileChanges?.files ?? 0) > 0 &&
+          (!latest || delta.row.rowId >= latest.rowId)
+        )
+          latest = delta.row;
+      }
+    }
+    if (latest !== (this.snapshot.latestFileChanges ?? null)) {
+      deltas.push({ op: "state.updated", patch: { latestFileChanges: latest } });
+    }
+    // 发送空轮不能清头像；只有真实新活动/恢复开始，才把输入边界升级为头像边界。
+    // 从同一事务的投影 delta 识别启动，重放和双端无需另存 UI 轮次状态。
+    // BackgroundTask* 仅在内存，冷恢复需读取持久化工具启动；不能把排队/待审批算作启动。
+    const startsBackgroundBash = deltas.some(
+      (delta) =>
+        (delta.op === "row.upserted" || delta.op === "row.appended") &&
+        delta.row.kind === "toolCall" &&
+        delta.row.toolName === "Bash" &&
+        delta.row.status === "running" &&
+        typeof delta.row.input === "object" &&
+        delta.row.input !== null &&
+        "run_in_background" in delta.row.input &&
+        delta.row.input.run_in_background === true,
+    );
+    // SubagentSpawned 仅在内存；成功恢复回执持久化，冷重放据此还原批次。
+    // 只认工具固定回执，不把 queued/steered、待审批或失败误判为恢复启动。
+    const resumedChildren = deltas.flatMap((delta) => {
+      if (
+        (delta.op !== "row.upserted" && delta.op !== "row.appended") ||
+        delta.row.kind !== "toolCall" ||
+        delta.row.toolName !== "SendMessage" ||
+        delta.row.status !== "success"
+      )
+        return [];
+      const receipt =
+        /^Agent "([^"]+)" was stopped \([^)]+\); resumed it in the background with your message\./.exec(
+          delta.row.output?.text ?? "",
+        );
+      return receipt ? [createSessionId(`subagent_${receipt[1]}`)] : [];
+    });
+    if (
+      resumedChildren.length > 0 ||
+      startsBackgroundBash ||
+      deltas.some(
+        (delta) =>
+          delta.op === "workflowRun.updated" ||
+          (delta.op === "state.updated" && (delta.patch.backgroundWorks || delta.patch.subagents)),
+      )
+    ) {
+      let avatarBoundary = this.snapshot.activitySummaryDismissed;
+      let newActivity = startsBackgroundBash || resumedChildren.length > 0;
+      const activeChildren = new Set([
+        ...(this.snapshot.subagents?.running.map((item) => item.childSessionId) ?? []),
+        ...resumedChildren,
+      ]);
+      const activeRuns = new Set(
+        (this.snapshot.workflowRuns?.runs ?? [])
+          .filter((run) => run.status === "running" || run.status === "pending")
+          .map((run) => run.runId),
+      );
+      for (const delta of deltas) {
+        if (delta.op === "state.updated") {
+          if (delta.patch.activitySummaryDismissed)
+            avatarBoundary = delta.patch.activitySummaryDismissed;
+          if (
+            delta.patch.backgroundWorks?.some(
+              (work) =>
+                work.status === "running" &&
+                !this.snapshot.backgroundWorks.some(
+                  (old) => old.workId === work.workId && old.status === "running",
+                ),
+            )
+          )
+            newActivity = true;
+          if (delta.patch.subagents) {
+            for (const child of delta.patch.subagents.running) {
+              if (!activeChildren.has(child.childSessionId)) newActivity = true;
+              activeChildren.add(child.childSessionId);
+            }
+          }
+        } else if (
+          delta.op === "workflowRun.updated" &&
+          (delta.run?.status === "running" || delta.run?.status === "pending")
+        ) {
+          if (!activeRuns.has(delta.runId)) newActivity = true;
+          activeRuns.add(delta.runId);
+        }
+      }
+      if (newActivity && avatarBoundary) {
+        const next = {
+          ...avatarBoundary,
+          subagentIds: avatarBoundary.subagentIds.filter((id) => !activeChildren.has(id)),
+          workflowRunIds: avatarBoundary.workflowRunIds.filter((id) => !activeRuns.has(id)),
+        };
+        if (JSON.stringify(next) !== JSON.stringify(this.snapshot.activityAvatarDismissed)) {
+          deltas.push({ op: "state.updated", patch: { activityAvatarDismissed: next } });
+        }
+      }
+    }
+    // 旧计数跨批累计；只在新活动推进头像边界时重建，空轮不清除数字。
+    const batchBoundary = deltas.findLast(
+      (delta) => delta.op === "state.updated" && delta.patch.activityAvatarDismissed,
+    );
+    if (batchBoundary?.op === "state.updated") {
+      this.completedActivityTotal = this.recountCompletedActivities(
+        batchBoundary.patch.activityAvatarDismissed,
+      );
+    }
+    // 预览外 child 的结果也会改变完整数，不能用有界预览是否变化决定是否发布。
+    // 派生标量读取为常数成本，并与索引一起在当前候选事务中提交或回滚。
+    const completedActivityCount = this.countCompletedActivities();
+    if (completedActivityCount !== this.snapshot.completedActivityCount) {
+      deltas.push({ op: "state.updated", patch: { completedActivityCount } });
+    }
     const finalDeltas = this.attachRevision(clearSettledOutputPreviews(deltas));
     if (this.hydrationAccumulator) {
       applyConversationDeltasMutable(this.hydrationAccumulator, finalDeltas);
@@ -1048,31 +1803,59 @@ export class ProductProjection {
    * 在独立候选投影上归约事件，校验通过后才原子提交。
    *
    * projection 超过 logical frame assembly 上限时，如果先修改当前实例再等
-   * wire encoder 报错，权威内存态会永久停在“无法发 snapshot”的状态。候选实例同时
-   * 隔离 snapshot 与 reducer 的各类 side-map；拒绝时当前实例完全不变，客户端仍可从
-   * 最后一个可传输 snapshot 恢复。
+   * wire encoder 报错，权威内存态会永久停在“无法发 snapshot”的状态。拒绝、accept 抛错或
+   * 归约抛错时，当前实例的所有状态（含与候选共享的大侧表）都不变，客户端仍可从最后一个
+   * 可传输 snapshot 恢复。
+   *
+   * `accept` 同时拿到这条事件**实际产出**的 delta：有些事件类别可以只按 delta 的字节数给出
+   * 一个可靠上界，不必把整份候选快照再序列化一遍（publisher 的 ingest 快路径）。传的是实际
+   * 产出而不是预演，正是因为预演算不准——投影在 reducer 之上还叠了 subagent 镜像与命令
+   * actions 的 materialization，少算一条就把 16MiB 闸门算松了。
+   *
+   * 按行/轮增长的八张侧表及三张完整活动索引不再复制，由候选与当前实例共享，在共享实例上开事务
+   * （TransactionalMap）：拒绝、accept 抛错或归约抛错时回滚，接受时提交，逐张处理见
+   * settleTransactions。效果与复制相同：拒绝后当前实例的这些表内容与迭代顺序都不变。其余字段照旧
+   * 复制，其中 hook 调用、subagent、compact/goal 标记与诊断数组也随历史增长，但通常很小。
+   *
+   * 约束：accept 只能读传入的 snapshot 与 deltas，不能调用本投影的查询方法（findRow、
+   * resolveRowActionTarget 等）。accept 执行时共享大侧表已带上候选的写入，当前实例的 snapshot 却仍是
+   * 旧的，二者不一致。accept 若读投影，判断依据就是新旧混合的状态，不论最终返回 true 还是 false
+   * 都可能判错。
    */
   applyEventAtomically(
     event: SessionEvent,
-    accept: (snapshot: ConversationSnapshot) => boolean,
+    accept: (snapshot: ConversationSnapshot, deltas: readonly ConversationDelta[]) => boolean,
   ): ConversationDelta[] | null {
-    const candidate = this.cloneProjection();
-    const deltas = candidate.applyEvent(event);
-    if (!accept(candidate.snapshot)) return null;
-    this.adoptProjection(candidate);
-    return deltas;
+    const transactions: TransactionalMap<unknown, unknown>[] = [];
+    let accepted = false;
+    let failure: { error: unknown } | null = null;
+    try {
+      const candidate = this.cloneProjection(transactions);
+      const deltas = candidate.applyEvent(event);
+      if (!accept(candidate.snapshot, deltas)) return null;
+      this.adoptProjection(candidate);
+      accepted = true;
+      return deltas;
+    } catch (error) {
+      failure = { error };
+      throw error;
+    } finally {
+      settleTransactions(transactions, accepted, failure);
+    }
   }
 
-  private cloneProjection(): ProductProjection {
+  private cloneProjection(transactions: TransactionalMap<unknown, unknown>[]): ProductProjection {
+    const share = <K, V>(map: Map<K, V>): Map<K, V> => shareForTransaction(map, transactions);
     const clone = Object.create(ProductProjection.prototype) as ProductProjection;
     clone.snapshot = this.snapshot;
-    clone.rowIndexById = new Map(this.rowIndexById);
+    clone.rowIndexById = share(this.rowIndexById);
     clone.hydrationAccumulator = null;
     clone.nextRowId = this.nextRowId;
     clone.streamingTextRowId = this.streamingTextRowId;
     clone.streamingReasoningRowId = this.streamingReasoningRowId;
     clone.outputContinuationTextRowId = this.outputContinuationTextRowId;
-    clone.toolRowIdByCallId = new Map(this.toolRowIdByCallId);
+    clone.guideDrainOpen = this.guideDrainOpen;
+    clone.toolRowIdByCallId = share(this.toolRowIdByCallId);
     // 实时发布逐事件走原子 clone；遗漏该侧表会让成功的 list_apps 快照在提交时丢失。
     clone.latestListAppsSnapshot = new Map(this.latestListAppsSnapshot);
     clone.openForegroundToolCallIds = new Set(this.openForegroundToolCallIds);
@@ -1083,6 +1866,11 @@ export class ProductProjection {
       ]),
     );
     clone.subagentRowIdByAgentId = new Map(this.subagentRowIdByAgentId);
+    clone.subagentOutcomeByChildId = share(this.subagentOutcomeByChildId);
+    clone.workflowOutcomeByRunId = share(this.workflowOutcomeByRunId);
+    clone.workflowChildSessionIds = share(this.workflowChildSessionIds);
+    clone.completedActivityTotal = this.completedActivityTotal;
+    clone.liveSubagentStopControlByChildId = new Map(this.liveSubagentStopControlByChildId);
     clone.hookRowIdByInvocationId = new Map(this.hookRowIdByInvocationId);
     clone.pendingSessionHookInvocations = new Map(
       [...this.pendingSessionHookInvocations].map(([invocationId, pending]) => [
@@ -1098,26 +1886,34 @@ export class ProductProjection {
     );
     clone.rewoundHookInvocationIds = new Set(this.rewoundHookInvocationIds);
     clone.invalidSubagentChildSessionIds = new Set(this.invalidSubagentChildSessionIds);
-    clone.messageIdByRowId = new Map(this.messageIdByRowId);
+    clone.messageIdByRowId = share(this.messageIdByRowId);
     clone.outputContinuationRowIdByMessageId = new Map(this.outputContinuationRowIdByMessageId);
-    clone.entityIdByRowId = new Map(this.entityIdByRowId);
-    clone.editTargetByEntityId = new Map(this.editTargetByEntityId);
+    clone.entityIdByRowId = share(this.entityIdByRowId);
+    clone.editTargetByEntityId = share(this.editTargetByEntityId);
     clone.currentEditableEntityId = this.currentEditableEntityId;
     clone.stableCompactCoverageBoundaryRowId = this.stableCompactCoverageBoundaryRowId;
-    clone.turnHeaderRowIdByTurnId = new Map(this.turnHeaderRowIdByTurnId);
+    clone.turnHeaderRowIdByTurnId = share(this.turnHeaderRowIdByTurnId);
     clone.compactMarkerRowIdByOperationId = new Map(this.compactMarkerRowIdByOperationId);
     clone.goalVerifyMarkerRowIdByLifecycleKey = new Map(this.goalVerifyMarkerRowIdByLifecycleKey);
-    clone.productTurnIdByRuntimeTurnId = new Map(this.productTurnIdByRuntimeTurnId);
-    clone.runtimeTurnIdByProductTurnId = new Map(this.runtimeTurnIdByProductTurnId);
+    clone.productTurnIdByRuntimeTurnId = share(this.productTurnIdByRuntimeTurnId);
+    clone.runtimeTurnIdByProductTurnId = share(this.runtimeTurnIdByProductTurnId);
     clone.productTurnSplitOrdinalByRuntimeTurnId = new Map(
       this.productTurnSplitOrdinalByRuntimeTurnId,
     );
     clone.currentProductTurnStartedAtMs = this.currentProductTurnStartedAtMs;
+    clone.highspeedModelDurationByTurnId = new Map(this.highspeedModelDurationByTurnId);
+    clone.highspeedToolIntervalsByTurnId = new Map(
+      [...this.highspeedToolIntervalsByTurnId].map(([turnId, intervals]) => [
+        turnId,
+        new Map([...intervals].map(([toolCallId, interval]) => [toolCallId, { ...interval }])),
+      ]),
+    );
     clone.deliveryByPendingInputId = new Map(this.deliveryByPendingInputId);
     clone.currentTurnId = this.currentTurnId;
     clone.currentTurnStartedModelOnly = this.currentTurnStartedModelOnly;
     clone.contextWindowState = { ...this.contextWindowState };
     clone.lastTurnModel = { ...this.lastTurnModel };
+    clone.pendingWorktreeCreated = this.pendingWorktreeCreated;
     clone.configModelTouchedByEvent = this.configModelTouchedByEvent;
     clone.configThoughtLevelsTouchedByEvent = this.configThoughtLevelsTouchedByEvent;
     clone.configModeTouchedByEvent = this.configModeTouchedByEvent;
@@ -1134,11 +1930,17 @@ export class ProductProjection {
     this.streamingTextRowId = candidate.streamingTextRowId;
     this.streamingReasoningRowId = candidate.streamingReasoningRowId;
     this.outputContinuationTextRowId = candidate.outputContinuationTextRowId;
+    this.guideDrainOpen = candidate.guideDrainOpen;
     this.toolRowIdByCallId = candidate.toolRowIdByCallId;
     this.latestListAppsSnapshot = candidate.latestListAppsSnapshot;
     this.openForegroundToolCallIds = candidate.openForegroundToolCallIds;
     this.fileToolInputPreviewByCallId = candidate.fileToolInputPreviewByCallId;
     this.subagentRowIdByAgentId = candidate.subagentRowIdByAgentId;
+    this.subagentOutcomeByChildId = candidate.subagentOutcomeByChildId;
+    this.workflowOutcomeByRunId = candidate.workflowOutcomeByRunId;
+    this.workflowChildSessionIds = candidate.workflowChildSessionIds;
+    this.completedActivityTotal = candidate.completedActivityTotal;
+    this.liveSubagentStopControlByChildId = candidate.liveSubagentStopControlByChildId;
     this.hookRowIdByInvocationId = candidate.hookRowIdByInvocationId;
     this.pendingSessionHookInvocations = candidate.pendingSessionHookInvocations;
     this.rewoundHookInvocationIds = candidate.rewoundHookInvocationIds;
@@ -1156,11 +1958,14 @@ export class ProductProjection {
     this.runtimeTurnIdByProductTurnId = candidate.runtimeTurnIdByProductTurnId;
     this.productTurnSplitOrdinalByRuntimeTurnId = candidate.productTurnSplitOrdinalByRuntimeTurnId;
     this.currentProductTurnStartedAtMs = candidate.currentProductTurnStartedAtMs;
+    this.highspeedModelDurationByTurnId = candidate.highspeedModelDurationByTurnId;
+    this.highspeedToolIntervalsByTurnId = candidate.highspeedToolIntervalsByTurnId;
     this.deliveryByPendingInputId = candidate.deliveryByPendingInputId;
     this.currentTurnId = candidate.currentTurnId;
     this.currentTurnStartedModelOnly = candidate.currentTurnStartedModelOnly;
     this.contextWindowState = candidate.contextWindowState;
     this.lastTurnModel = candidate.lastTurnModel;
+    this.pendingWorktreeCreated = candidate.pendingWorktreeCreated;
     this.configModelTouchedByEvent = candidate.configModelTouchedByEvent;
     this.configThoughtLevelsTouchedByEvent = candidate.configThoughtLevelsTouchedByEvent;
     this.configModeTouchedByEvent = candidate.configModeTouchedByEvent;
@@ -1169,24 +1974,54 @@ export class ProductProjection {
   }
 
   /**
-   * 基于本事件归约后的 prospective rows 原子生成 edit/retry actions。
+   * live 事件的 actions 物化准入（docs/v4-refactor/02-projection.md「命令 actions 的物化时机」）。
+   *
+   * 性能问题根因：每个 token 都整窗物化 actions（建全行 Map、倒序扫描、逐行 JSON 比较），长会话
+   * 流式输出时 CLI 每个事件的成本随历史线性增长（8000 行时每个事件超过 1ms）。
+   *
+   * 物化读取：prospective 行的种类、状态、轮次、userInput.origin、rowId 顺序与现有 actions，
+   * turnHeader 的 fileChanges.state，control 的 phase 与 activeWorks，goal.status、queue 与
+   * pendingInteractions，以及 messageIdByRowId / entityIdByRowId / editTargetByEntityId /
+   * turnHeaderRowIdByTurnId 侧表；输出行 actions、availability 并写 currentEditableEntityId。
+   * row.delta 只追加文本字段，流式追加路径也不写这些侧表，所以当本事件归约结果全是 row.delta
+   * （或为空）时，物化结果必为空、可编辑目标不变。
+   * 流式追加也可能附带其他增量（清除 apiRetry 的 state.updated、subagent 增量），这时照常物化。
+   *
+   * 前提：事件到达前 actions 已与当前状态一致。其他 live 事件都会物化，cold batch 结束时收敛一次；
+   * 新增只产生 row.delta 却改写上述输入的 reducer，或在事件之外改写这些输入的写入方，必须自己物化。
+   */
+  private shouldMaterializeCommandRowActions(
+    streamingAppend: boolean,
+    reduced: readonly ConversationDelta[],
+  ): boolean {
+    return !streamingAppend || reduced.some((delta) => delta.op !== "row.delta");
+  }
+
+  /**
+   * 基于本事件归约后的 prospective rows 原子生成行 actions 与 session availability。
    * action=true 必须蕴含命令层同 revision 下能解析出持久 message target；最新目标
    * 改变时同时 upsert 旧、新两行，客户端不需要按数组位置补推断。
+   *
+   * fork / 文件撤销的 session 锁（compact、active work、pending interaction）只写进
+   * availability，不写进 canFork / canRewindFiles。性能问题根因：锁写在行上时，每轮开始/结束、
+   * compact 开始/结束都要给全部历史行各发一条 row.upserted，长会话（8100 行）单次归约
+   * 150–330ms，并超过订阅缓冲上限退化为 snapshot 重发（02-projection「会话锁与行级资格」）。
+   *
+   * 函数名沿用只产出行 actions 时的旧名。现在它也产出 availability；暂不改名，避免牵动
+   * product-projection-streaming-actions.test.ts 里按方法名观察物化的回归断言。
+   *
+   * 性能问题根因：整窗物化每个事件都为全部行建 rowId Map、再从头扫一遍找本轮用户行，并对每行
+   * 展开 actions、做两次 JSON.stringify 比较；Node 合成回放 10800 行、运行中时单次约 4.6ms
+   * （02-projection）。现在一遍正向扫描收集 turnHeader、每轮最新 assistant 和 retry 所需的本轮
+   * 首条 realUser 行；逐行由 nextRowActions 先证明不变，证明不了才走原来的展开 + JSON 比较，
+   * 所以输出与原实现逐字节一致。
    */
   private materializeCommandRowActions(reduced: ConversationDelta[]): ConversationDelta[] {
     const prospective = applyConversationDeltas(this.snapshot, reduced);
     const rows = prospective.rows.window;
-    const rowById = new Map(rows.map((row) => [row.rowId, row]));
-    const latestAssistantRowIdByTurn = new Map<string, number>();
-    for (const row of rows) {
-      if (row.kind !== "assistantText") continue;
-      const current = latestAssistantRowIdByTurn.get(row.turnId);
-      if (current === undefined || row.rowId > current) {
-        latestAssistantRowIdByTurn.set(row.turnId, row.rowId);
-      }
-    }
-    const compactActive = prospective.control.activeWorks.some((work) => work.kind === "compact");
-    const completionBlockingActive = prospective.control.activeWorks.length > 0;
+    const availabilityContext = availabilityContextOf(prospective);
+    const compactActive = availabilityContext.compacting;
+    const completionBlockingActive = availabilityContext.activeWorkCount > 0;
     let latestEditable: ConversationRow | undefined;
     let latestAssistant: AssistantTextRow | undefined;
     for (let index = rows.length - 1; index >= 0; index -= 1) {
@@ -1204,35 +2039,59 @@ export class ProductProjection {
       }
       if (latestEditable && latestAssistant) break;
     }
+    // retry 的前置条件不依赖下面的正向扫描。满足时，正向扫描顺带找本轮第一条 realUser 行：
+    // 与原来的 rows.find 同一顺序、同一条件，结果相同，省掉一次全窗扫描。
+    const retryCandidate =
+      !completionBlockingActive &&
+      latestAssistant?.state === "complete" &&
+      this.messageIdByRowId.has(latestAssistant.rowId)
+        ? latestAssistant
+        : undefined;
+    const retryTurnId = retryCandidate?.turnId;
+    // header 只经 turnHeaderRowIdByTurnId 按 rowId 查，原来的全行 Map 只用到这一种行。
+    const headerByRowId = new Map<number, TurnHeaderRow>();
+    const latestAssistantRowIdByTurn = new Map<string, number>();
+    let canonicalUserRow: ConversationRow | undefined;
+    for (const row of rows) {
+      if (row.kind === "turnHeader") {
+        headerByRowId.set(row.rowId, row);
+        continue;
+      }
+      if (row.kind === "userInput") {
+        if (
+          canonicalUserRow === undefined &&
+          row.turnId === retryTurnId &&
+          row.origin === "realUser"
+        ) {
+          canonicalUserRow = row;
+        }
+        continue;
+      }
+      if (row.kind !== "assistantText") continue;
+      const current = latestAssistantRowIdByTurn.get(row.turnId);
+      if (current === undefined || row.rowId > current) {
+        latestAssistantRowIdByTurn.set(row.turnId, row.rowId);
+      }
+    }
+    const headerOfTurn = (turnId: string): TurnHeaderRow | undefined => {
+      const headerId = this.turnHeaderRowIdByTurnId.get(turnId);
+      return headerId === undefined ? undefined : headerByRowId.get(headerId);
+    };
     // 旧逻辑只按“最新完整 assistant”挑 retry，background result 的
     // synthetic turn 因此会错误获得入口；若只在 find 条件里过滤 synthetic，又会跳过
     // 最新 background assistant，让更早真实用户轮的 retry 复活。这里必须先锁定全时间线
     // 最新 assistant，再校验同轮 realUser canonical cause，保证普通 retry 不跨轮回退。
     const latestRetryable = (() => {
-      if (
-        completionBlockingActive ||
-        !latestAssistant ||
-        latestAssistant.state !== "complete" ||
-        !this.messageIdByRowId.has(latestAssistant.rowId)
-      ) {
-        return undefined;
-      }
-      const headerId = this.turnHeaderRowIdByTurnId.get(latestAssistant.turnId);
-      const header = headerId === undefined ? undefined : rowById.get(headerId);
-      if (header?.kind !== "turnHeader" || header.state === "running") return undefined;
-      const canonicalUserRow = rows.find(
-        (row) =>
-          row.turnId === latestAssistant.turnId &&
-          row.kind === "userInput" &&
-          row.origin === "realUser",
-      );
+      if (!retryCandidate) return undefined;
+      const header = headerOfTurn(retryCandidate.turnId);
+      if (header === undefined || header.state === "running") return undefined;
       const canonicalUserEntityId = canonicalUserRow
         ? this.entityIdByRowId.get(canonicalUserRow.rowId)
         : undefined;
       if (!canonicalUserEntityId || !this.editTargetByEntityId.has(canonicalUserEntityId)) {
         return undefined;
       }
-      return latestAssistant;
+      return retryCandidate;
     })();
     const latestEditableEntityId =
       latestEditable === undefined
@@ -1255,45 +2114,43 @@ export class ProductProjection {
     const deltas: ConversationDelta[] = [];
 
     for (const row of rows) {
-      if (row.kind !== "turnHeader" && row.kind !== "userInput" && row.kind !== "assistantText")
-        continue;
-      const nextActions = { ...row.actions };
+      let nextActions: RowActions | undefined | typeof ROW_ACTIONS_UNCHANGED;
       if (row.kind === "turnHeader") {
-        const canRewindFiles =
-          !completionBlockingActive &&
-          prospective.pendingInteractions.length === 0 &&
-          row.state !== "running" &&
-          row.fileChanges?.state === "active";
-        if (canRewindFiles) nextActions.canRewindFiles = true;
-        else delete nextActions.canRewindFiles;
+        nextActions = nextRowActions(
+          row.actions,
+          TURN_HEADER_ACTION_GROUPS,
+          row.state !== "running" && row.fileChanges?.state === "active",
+        );
       } else if (row.kind === "userInput") {
-        if (row.rowId === latestEditableRowId) {
-          nextActions.canEdit = true;
-          nextActions.editDisposition = "rewind";
-        } else {
-          delete nextActions.canEdit;
-          delete nextActions.editDisposition;
-        }
-      } else {
-        if (row.rowId === latestRetryableRowId) nextActions.canRetry = true;
-        else delete nextActions.canRetry;
-        const headerId = this.turnHeaderRowIdByTurnId.get(row.turnId);
-        const header = headerId === undefined ? undefined : rowById.get(headerId);
+        nextActions = nextRowActions(
+          row.actions,
+          USER_INPUT_ACTION_GROUPS,
+          row.rowId === latestEditableRowId,
+        );
+      } else if (row.kind === "assistantText") {
+        const header = headerOfTurn(row.turnId);
         const canFork =
-          !compactActive &&
           row.state === "complete" &&
-          header?.kind === "turnHeader" &&
-          header.state === "completedSuccess" &&
+          header?.state === "completedSuccess" &&
           latestAssistantRowIdByTurn.get(row.turnId) === row.rowId &&
           this.messageIdByRowId.has(row.rowId);
-        if (canFork) nextActions.canFork = true;
-        else delete nextActions.canFork;
+        nextActions = nextRowActions(
+          row.actions,
+          ASSISTANT_TEXT_ACTION_GROUPS,
+          row.rowId === latestRetryableRowId,
+          canFork,
+        );
+      } else {
+        continue;
       }
-      const actions = Object.keys(nextActions).length > 0 ? nextActions : undefined;
-      if (JSON.stringify(actions) === JSON.stringify(row.actions)) continue;
-      const nextRow: ConversationRow = { ...row, actions };
-      if (!actions) delete nextRow.actions;
+      if (nextActions === ROW_ACTIONS_UNCHANGED) continue;
+      const nextRow: ConversationRow = { ...row, actions: nextActions };
+      if (!nextActions) delete nextRow.actions;
       deltas.push({ op: "row.upserted", row: nextRow });
+    }
+    const availability = computeAvailability(availabilityContext);
+    if (JSON.stringify(availability) !== JSON.stringify(prospective.availability)) {
+      deltas.push({ op: "state.updated", patch: { availability } });
     }
     return deltas;
   }
@@ -1331,6 +2188,7 @@ export class ProductProjection {
         ];
       case SessionEventType.ModelStreaming: {
         if (fact.semanticKind !== "assistantSegment") return [];
+        this.guideDrainOpen = false;
         const shouldClearApiRetry =
           this.acceptsActiveModelEvent(event) &&
           isZCodeModelRetryRecoveryProgressPayload(
@@ -1355,19 +2213,76 @@ export class ProductProjection {
         return this.onModelComplete(event);
       case SessionEventType.ToolCallScheduled:
         return this.onToolCallScheduled(event);
+      case SessionEventType.StreamingToolLedgerUpdated:
+        return this.onStreamingToolIdentity(event);
       case SessionEventType.ToolCallStarted:
-      case SessionEventType.ToolCallProgress:
         return this.onToolCallActivity(event);
+      case SessionEventType.ToolCallProgress:
+        return this.onToolCallProgress(event);
       case SessionEventType.ToolCallResult:
         return this.onToolCallResult(event);
       case SessionEventType.ToolCallError:
         return this.onToolCallError(event);
       case SessionEventType.PermissionRequested:
         return this.onPermissionRequested(event);
+      case SessionEventType.PluginInstallRequested:
+        return this.onPluginInstallRequested(event);
+      case SessionEventType.PluginInstallResolved:
+        return this.acceptsActiveModelEvent(event)
+          ? this.settlePermission(
+              String((event.payload as { toolCallId: string }).toolCallId),
+              "running",
+            )
+          : [];
       case SessionEventType.PermissionResolved:
         return this.onPermissionResolved(event);
       case SessionEventType.PermissionDenied:
         return this.onPermissionDenied(event);
+      case SessionEventType.PluginUiResourceUpdated: {
+        // live-only，不改快照；renderer 按 subscribers 派发给沙箱实例。
+        const payload = event.payload as PluginUiResourceUpdatedPayload;
+        return [
+          {
+            op: "pluginUi.resourceUpdated",
+            pluginId: payload.pluginId,
+            serverName: payload.serverName,
+            uri: payload.uri,
+            subscribers: payload.subscribers,
+          },
+        ];
+      }
+      case SessionEventType.PluginUiResourceListChanged: {
+        const payload = event.payload as PluginUiResourceListChangedPayload;
+        return [
+          {
+            op: "pluginUi.resourceListChanged",
+            pluginId: payload.pluginId,
+            serverName: payload.serverName,
+            subscribers: payload.subscribers,
+          },
+        ];
+      }
+      case SessionEventType.PluginUiInstanceClosed: {
+        const payload = event.payload as PluginUiResourceListChangedPayload;
+        return [{ op: "pluginUi.instanceClosed", ...payload }];
+      }
+      case SessionEventType.PluginUiAppToolCallRequested: {
+        // App-Provided Tools 信箱：live-only，投递给 subscribers 里唯一的实例。
+        const payload = event.payload as PluginUiAppToolCallRequestedPayload;
+        return [
+          {
+            op: "pluginUi.appToolCall",
+            activity: payload.activity,
+            ...(payload.cancelled ? { cancelled: true } : {}),
+            pluginId: payload.pluginId,
+            serverName: payload.serverName,
+            subscribers: payload.subscribers,
+            callId: payload.callId,
+            toolName: payload.toolName,
+            arguments: payload.arguments,
+          },
+        ];
+      }
       case SessionEventType.UserInputAutoResolutionUpdated:
         return this.onUserInputAutoResolutionUpdated(event);
       case SessionEventType.WorkspaceHookReviewRequested:
@@ -1378,6 +2293,11 @@ export class ProductProjection {
         return this.onWorkspaceHookReviewSuperseded(event);
       case SessionEventType.WorkspaceHookAdmissionUpdated:
         return this.onWorkspaceHookAdmissionUpdated(event);
+      case SessionEventType.WorkspaceMcpAdmissionUpdated: {
+        const payload = event.payload as WorkspaceMcpAdmissionUpdatedPayload;
+        const workspaceMcpAdmission = payload.pendingCount > 0 ? payload : null;
+        return [{ op: "state.updated", patch: { workspaceMcpAdmission } }];
+      }
       case SessionEventType.HookRunStarted:
       case SessionEventType.HookRunProgress:
       case SessionEventType.HookRunCompleted:
@@ -1390,6 +2310,8 @@ export class ProductProjection {
         return this.onTurnSteerDeliveryChanged(event);
       case SessionEventType.TurnSteerDispatchChanged:
         return this.onTurnSteerDispatchChanged(event);
+      case SessionEventType.TurnSteerEditLockChanged:
+        return this.onTurnSteerEditLockChanged(event);
       case SessionEventType.TurnSteerDrained:
         return this.onTurnSteerDrained(event);
       case SessionEventType.TurnSteerDiscarded:
@@ -1418,6 +2340,8 @@ export class ProductProjection {
         return this.onTargetVerification(event);
       case SessionEventType.SessionForked:
         return this.onSessionForked(event);
+      case SessionEventType.WorktreeCreated:
+        return this.onWorktreeCreated(event);
       case SessionEventType.RewindTriggered:
         return this.onRewindTriggered(event);
       case SessionEventType.BackgroundTaskStarted:
@@ -1470,7 +2394,9 @@ export class ProductProjection {
       });
     }
     const pendingInteractions = this.snapshot.pendingInteractions.filter(
-      (interaction) => interaction.payload.kind !== "workspaceHookReview",
+      (interaction) =>
+        interaction.payload.kind !== "workspaceHookReview" &&
+        interaction.payload.kind !== "pluginInstall",
     );
     if (pendingInteractions.length !== this.snapshot.pendingInteractions.length) {
       // reviewFlowId/generation 只在单个 Runtime controller 内单调。
@@ -1482,6 +2408,10 @@ export class ProductProjection {
     // epoch 清理时置 null,避免旧 Runtime 的提示条残留到新 Runtime 接管前。
     if (this.snapshot.workspaceHookAdmission !== null) {
       deltas.push({ op: "state.updated", patch: { workspaceHookAdmission: null } });
+    }
+    // 冷恢复的旧提示不是当前授权事实，等新 gate 重读后再显示。
+    if (this.snapshot.workspaceMcpAdmission) {
+      deltas.push({ op: "state.updated", patch: { workspaceMcpAdmission: null } });
     }
     return deltas;
   }
@@ -1919,6 +2849,7 @@ export class ProductProjection {
     this.streamingTextRowId = null;
     this.streamingReasoningRowId = null;
     this.outputContinuationTextRowId = null;
+    this.guideDrainOpen = false;
 
     // background Agent 的 ToolCallResult 只是 launch ACK，先把工具行收口成
     // success；子 Agent 的真实终态随后只作为 model-only task-notification 开新轮。
@@ -1946,6 +2877,14 @@ export class ProductProjection {
     // 生成“正在使用”marker。思考深度变化只更新 config.thought，不是模型身份变化。
     // Bug 背景：旧实现在 onModelSelected（切换动作时）即落 marker，草稿态预热会话
     // 切一次模型就会在首条消息上方挂出 [modelChange]。
+    if (this.pendingWorktreeCreated) {
+      const pending = this.pendingWorktreeCreated;
+      this.pendingWorktreeCreated = null;
+      deltas.push({
+        op: "row.appended",
+        row: this.worktreeCreatedRow(pending.event, turnId, pending.payload, "lightBoundary"),
+      });
+    }
     const config = this.snapshot.config;
     const hasModel = config.provider !== "" && config.model !== "";
     if (hasModel && this.lastTurnModel.kind === "sourceLess") {
@@ -1981,7 +2920,7 @@ export class ProductProjection {
             `model-change:${turnId}:${this.lastTurnModel.provider}/${this.lastTurnModel.model}->${config.provider}/${config.model}`,
           ),
           kind: "timelineMarker",
-        // lane 由投影裁决（UI 不得按 marker type 自行推断落位语义）。
+          // lane 由投影裁决（UI 不得按 marker type 自行推断落位语义）。
           lane: "lightBoundary",
           marker: {
             type: "modelChange",
@@ -2028,14 +2967,24 @@ export class ProductProjection {
       const row: UserInputRow = {
         ...rowBase,
         kind: "userInput",
-        text: fact.input,
+        ...(fact.intentKind === "sendGoalCommand" ? { inputKind: "sendGoalCommand" as const } : {}),
+        text:
+          fact.conversationQuotes || fact.botGroupSource
+            ? (fact.intentText ?? fact.input)
+            : fact.input,
         origin: fact.origin,
         ...(fact.sourceCommandId ? { sourceCommandId: fact.sourceCommandId } : {}),
         ...(rootSourceCommandId ? { rootSourceCommandId } : {}),
+        ...(fact.inputOrigin ? { inputOrigin: fact.inputOrigin } : {}),
+        ...(fact.conversationQuotes ? { conversationQuotes: fact.conversationQuotes } : {}),
+        ...userInputSubmittedConfig(fact),
+        ...(fact.botGroupSource ? { botGroupSource: fact.botGroupSource } : {}),
         ...(fact.clientId ? { clientId: fact.clientId } : {}),
+        ...(fact.highspeed ? { highspeed: fact.highspeed } : {}),
         ...(fact.workflowLaunch ? { workflowLaunch: fact.workflowLaunch } : {}),
         ...(fact.epilogueStart === undefined ? {} : { epilogueStart: fact.epilogueStart }),
         ...(attachments && attachments.length > 0 ? { attachments } : {}),
+        ...(fact.source ? { source: fact.source } : {}),
       };
       // workspace checkpoint 以 user messageId 为 targetMessageId。
       // 普通 TurnStarted 也要登记 userInput row 的内部锚点，否则文件摘要 query
@@ -2052,7 +3001,13 @@ export class ProductProjection {
               intent: {
                 kind: fact.intentKind,
                 text: fact.intentText,
+                genUiContext: fact.genUiContext,
+                sharedContextRefs: fact.sharedContextRefs ? [...fact.sharedContextRefs] : undefined,
+                source: fact.source,
                 ...(fact.sourceCommandId ? { sourceCommandId: fact.sourceCommandId } : {}),
+                ...(fact.inputOrigin ? { inputOrigin: fact.inputOrigin } : {}),
+                ...(fact.conversationQuotes ? { conversationQuotes: fact.conversationQuotes } : {}),
+                ...(fact.botGroupSource ? { botGroupSource: fact.botGroupSource } : {}),
                 ...(fact.clientId ? { clientId: fact.clientId } : {}),
                 ...(fact.attachments ? { attachments: fact.attachments } : {}),
                 ...(fact.queueItemId ? { queueItemId: fact.queueItemId } : {}),
@@ -2076,6 +3031,7 @@ export class ProductProjection {
     }
 
     if (fact.executionKind === "agent") {
+      const workKind = fact.origin === "goalContinuation" ? "goalContinuation" : "primaryTurn";
       deltas.push({
         op: "state.updated",
         patch: this.controlPatch({
@@ -2086,10 +3042,14 @@ export class ProductProjection {
           stopTargetKind: "assistant",
           activeWorks: [
             {
-              kind: fact.origin === "goalContinuation" ? "goalContinuation" : "primaryTurn",
+              kind: workKind,
               ...(fact.foregroundExecutionId
                 ? { foregroundExecutionId: fact.foregroundExecutionId }
                 : {}),
+              // 自动中断必须关联实际执行输入，不能由客户端按最后一条消息猜测。
+              ...(fact.sourceCommandId ? { sourceCommandId: fact.sourceCommandId } : {}),
+              // 发起方只认启动本轮的输入事实，供 sessions-index 派生 activeInputClientId。
+              ...(workKind === "primaryTurn" && fact.clientId ? { clientId: fact.clientId } : {}),
               startedAt: this.ms(event),
             },
           ],
@@ -2106,8 +3066,17 @@ export class ProductProjection {
   }
 
   private applyBackgroundTaskNotification(fact: CanonicalUserIntentFact): ConversationDelta[] {
-    const parsed = parseZCodeBackgroundTaskNotificationText(fact.input);
-    if (!parsed) return [];
+    // 终态与失败原文优先取本轮 originMeta 的结构化结果，不解析 summary 文本。
+    // 合并轮的每条通知各自更新自己的工具行。
+    return parseZCodeBackgroundTaskNotifications(fact.input, fact.originMeta).flatMap((parsed) =>
+      this.applyBackgroundTaskNotificationBlock(fact, parsed),
+    );
+  }
+
+  private applyBackgroundTaskNotificationBlock(
+    fact: CanonicalUserIntentFact,
+    parsed: ZCodeParsedBackgroundTaskNotification,
+  ): ConversationDelta[] {
     const row = this.findToolRow(parsed.toolUseId);
     if (!row) return [];
 
@@ -2170,6 +3139,7 @@ export class ProductProjection {
           ? "completedInterrupted"
           : "error";
     const streamClose = payload.resultType === "success" ? "complete" : "interrupted";
+    const activeMs = this.activeMsForCompletion(event, payload.duration);
 
     // stopPausesActiveGoalTarget：stop 作用于任何 foreground work 时，
     // active/verifying 的 goal 强制进入 paused，等待显式 resumeGoal。
@@ -2202,8 +3172,9 @@ export class ProductProjection {
       ...this.upsertTurnHeader(
         event,
         headerState,
-        this.activeMsForCompletion(event, payload.duration),
+        activeMs,
         payload.historyRoundCount,
+        this.highspeedTimingForTurn(this.turnIdOf(event), activeMs),
       ),
       ...(payload.resultType === "success" ? this.markStableForkAssistant(event) : []),
       {
@@ -2287,7 +3258,13 @@ export class ProductProjection {
     return [
       ...this.closeStreamingRows("interrupted"),
       ...this.closeOpenToolRows(event, "error"),
-      ...this.upsertTurnHeader(event, "failed"),
+      ...this.upsertTurnHeader(
+        event,
+        "failed",
+        undefined,
+        undefined,
+        this.highspeedTimingForTurn(this.turnIdOf(event)),
+      ),
       {
         op: "state.updated",
         patch: this.controlPatch(
@@ -2331,6 +3308,22 @@ export class ProductProjection {
   private onModelNetworkStatus(event: SessionEvent): ConversationDelta[] {
     if (!this.acceptsActiveModelEvent(event)) return [];
     const payload = event.payload as ModelNetworkStatusPayload;
+    if (
+      (payload.querySource === undefined || payload.querySource === "main_turn") &&
+      (payload.type === "model_request_completed" || payload.type === "model_request_failed") &&
+      // 加速卡按 family 拆成了多个隐藏 Provider（zai/bigmodel），不能再和单个常量比较，
+      // 否则 BigModel 账号的加速轮会被判成普通轮、节省时间恒为 0。
+      isHighspeedProviderId(payload.providerId) &&
+      payload.durationMs !== undefined
+    ) {
+      // Bug 根因：混合 Turn 卡过期后会切到普通 provider，旧逻辑把普通模型的重试/超时
+      // 也累计进 Highspeed modelDurationMs，导致节省时间按高速倍率放大数小时。
+      const turnId = this.turnIdOf(event);
+      this.highspeedModelDurationByTurnId.set(
+        turnId,
+        (this.highspeedModelDurationByTurnId.get(turnId) ?? 0) + Math.max(0, payload.durationMs),
+      );
+    }
     switch (payload.type) {
       case "model_retry_scheduled": {
         const attempt = positiveInteger(payload.attempt, 1);
@@ -2342,7 +3335,10 @@ export class ProductProjection {
           attempt,
           maxAttempts,
           nextRetryAt: this.ms(event) + nonNegativeInteger(payload.delayMs, 0),
-          reasonCode: modelRetryReasonCode(payload.reason),
+          reasonCode:
+            payload.errorCode === ModelErrorCode.ModelRequestVerificationConfigNetwork
+              ? ModelErrorCode.ModelRequestVerificationConfigNetwork
+              : modelRetryReasonCode(payload.reason),
         });
       }
       case "model_request_started":
@@ -2371,6 +3367,7 @@ export class ProductProjection {
       // 不映射成重试/等待标签。
       case "model_request_queued":
       case "model_request_admitted":
+      case "model_request_observation":
         return [];
     }
   }
@@ -2607,7 +3604,9 @@ export class ProductProjection {
 
   private onAssistantFeedbackUpdated(event: SessionEvent): ConversationDelta[] {
     const payload = event.payload as AssistantFeedbackUpdatedPayload;
-    const row = this.snapshot.rows.window.find(
+    // 一条消息有多个文字块时，live 与冷恢复都是一块一行；UI 从最后一个文字行读反馈，
+    // 写到第一行会让反馈在多行时不显示（docs/chat/assistant-latest-part-actions.md）。
+    const row = this.snapshot.rows.window.findLast(
       (candidate): candidate is AssistantTextRow =>
         candidate.kind === "assistantText" && candidate.entityId === payload.entityId,
     );
@@ -2619,6 +3618,65 @@ export class ProductProjection {
     }
     if (row.feedback === payload.feedback) return [];
     return [{ op: "row.upserted", row: { ...row, feedback: payload.feedback } }];
+  }
+
+  private onHighspeedMetricsUpdated(event: SessionEvent): ConversationDelta[] {
+    const payload = event.payload as HighspeedMetricsUpdatedPayload;
+    const row = this.snapshot.rows.window.find(
+      (candidate): candidate is UserInputRow =>
+        candidate.kind === "userInput" && candidate.entityId === payload.entityId,
+    );
+    if (!row) return [];
+    // Bug 根因：终态指标更新曾整体替换 row.highspeed。payload 来自 transcript 原始 metadata + 耗时字段，
+    // 不含 live 投影刚由 TurnExecutionModelFallback 写入的 fallbackAt；降级 Toast 依赖的字段被清空，
+    // live 与 cold/replay 的结果也不一致。指标更新是增量补充：字段级合并、只增不删（spec §5）。
+    return [
+      {
+        op: "row.upserted",
+        row: { ...row, highspeed: { ...row.highspeed, ...payload.highspeed } },
+      },
+    ];
+  }
+
+  private onTurnExecutionModelFallback(event: SessionEvent): ConversationDelta[] {
+    const payload = event.payload as TurnExecutionModelFallbackPayload;
+    // Bug 根因：fallback 会作废当前 assistant attempt，但旧投影只更新输入行元数据，仍把旧模型的
+    // text/reasoning row 留在 streaming；原模型续流时这些内容会被误标 complete，缺少 text_start 时
+    // 甚至直接拼到同一行。未定稿的 tool input 同样不会收到 tool_call，必须随废弃 attempt 一起收口。
+    // 已提交执行的工具不在这里处理，它们由 core 的 tool_abandoned 事件收口。
+    const discardedStreamDeltas = this.acceptsActiveModelEvent(event)
+      ? [
+          ...this.closeStreamingRows("interrupted"),
+          ...this.closeOpenToolRows(event, "cancelled", (row) => row.status === "inputStreaming"),
+        ]
+      : [];
+    // 卡过期与其他加速请求失败都投影到同一张加速输入行：fallbackAt 触发一次性提示，
+    // fallbackReason 让 Renderer 区分“卡已到期”与“加速服务不可用”两种文案。
+    const turnId = this.turnIdOf(event);
+    const row = this.snapshot.rows.window.find(
+      (candidate): candidate is UserInputRow =>
+        candidate.kind === "userInput" &&
+        // Bug 根因：cold hydration 会重建 product turnId，不能再拿 runtime turnId
+        // 关联已持久化的输入；inputId/sourceCommandId 才是跨恢复稳定身份。
+        (candidate.turnId === turnId ||
+          (payload.inputId !== undefined && candidate.sourceCommandId === payload.inputId)) &&
+        candidate.highspeed !== undefined,
+    );
+    if (!row?.highspeed) return discardedStreamDeltas;
+    return [
+      ...discardedStreamDeltas,
+      {
+        op: "row.upserted",
+        row: {
+          ...row,
+          highspeed: {
+            ...row.highspeed,
+            fallbackAt: event.timestamp.getTime(),
+            fallbackReason: payload.reason,
+          },
+        },
+      },
+    ];
   }
 
   private openReasoningRow(
@@ -2702,7 +3760,9 @@ export class ProductProjection {
     const pendingInteractions = this.snapshot.pendingInteractions.filter(
       (interaction) =>
         !(
-          (interaction.payload.kind === "permission" || interaction.payload.kind === "userInput") &&
+          (interaction.payload.kind === "permission" ||
+            interaction.payload.kind === "userInput" ||
+            interaction.payload.kind === "pluginInstall") &&
           typeof interaction.payload.toolCallId === "string" &&
           closedToolCallIds.has(interaction.payload.toolCallId)
         ),
@@ -2797,7 +3857,7 @@ export class ProductProjection {
   ): ConversationDelta[] {
     const toolCallId = String(payload.toolCallId ?? "");
     const rowId = this.toolRowIdByCallId.get(toolCallId);
-    if (rowId === undefined) return [];
+    if (rowId === undefined || this.findToolRow(toolCallId)?.input !== undefined) return [];
     const state = this.fileToolInputPreviewByCallId.get(toolCallId);
     if (!state) {
       return [{ op: "row.delta", rowId, path: "inputText", append: payload.delta }];
@@ -2841,6 +3901,8 @@ export class ProductProjection {
     if (shouldHideInvalidToolCallFromProduct(payload.toolName)) return [];
     const inputText = stringifyToolInput(payload.input);
     const existing = this.findToolRow(toolCallId);
+    // scheduled 或完整 tool_call 已定稿输入；迟到原始流不能覆盖执行身份。
+    if (existing?.input !== undefined) return [];
     if (existing) {
       return [
         {
@@ -2872,6 +3934,33 @@ export class ProductProjection {
     return [{ op: "row.appended", row }];
   }
 
+  private onStreamingToolIdentity(event: SessionEvent): ConversationDelta[] {
+    if (this.isMirroredSubagentToolEvent(event) || !this.acceptsActiveModelEvent(event)) return [];
+    const payload = event.payload as StreamingToolLedgerPayload;
+    if (
+      payload.status !== "tool_call_closed" ||
+      payload.input === undefined ||
+      payload.toolName === DEFERRED_TOOL_CALL_NAME ||
+      shouldHideInvalidToolCallFromProduct(payload.toolName)
+    )
+      return [];
+    const row = this.findToolRow(String(payload.toolCallId));
+    if (row?.toolName !== DEFERRED_TOOL_CALL_NAME) return [];
+    // 断流恢复可能直接提交工具错误而不经过 scheduled；目标身份取 Core 已闭合的调用，
+    // 只补齐包装行，不触发 scheduled 的 Todo 等业务更新，也不重置已有状态和错误。
+    return [
+      {
+        op: "row.upserted",
+        row: {
+          ...row,
+          toolName: payload.toolName,
+          input: payload.input,
+          inputText: stringifyToolInput(payload.input),
+        },
+      },
+    ];
+  }
+
   private onToolCallScheduled(event: SessionEvent): ConversationDelta[] {
     if (this.isMirroredSubagentToolEvent(event) || !this.isRunning()) return [];
     const payload = event.payload as ToolCallScheduledPayload;
@@ -2901,6 +3990,7 @@ export class ProductProjection {
           op: "row.upserted",
           row: {
             ...existing,
+            toolName: payload.toolName,
             ...(payload.assistantMessageId
               ? { assistantResponseId: String(payload.assistantMessageId) }
               : {}),
@@ -2934,15 +4024,68 @@ export class ProductProjection {
   private onToolCallActivity(event: SessionEvent): ConversationDelta[] {
     if (this.isMirroredSubagentToolEvent(event) || !this.isRunning()) return [];
     const payload = event.payload as ToolCallStartedPayload;
+    this.recordHighspeedToolStarted(
+      this.turnIdOf(event),
+      String(payload.toolCallId),
+      this.ms(event),
+    );
     const row = this.findToolRow(String(payload.toolCallId));
     if (!row) return [];
     return projectToolActivity(event, row);
+  }
+
+  /**
+   * MCP `notifications/progress`（A8）→ 行上的 progress。只在 running 时写：
+   * 终态之后迟到的进度通知不能把 success/error 行重新点亮；bash 的 stdout 字节进度不在这里消费。
+   */
+  private onToolCallProgress(event: SessionEvent): ConversationDelta[] {
+    if (this.isMirroredSubagentToolEvent(event) || !this.isRunning()) return [];
+    const payload = event.payload as ToolCallProgressPayload;
+    const row = this.findToolRow(String(payload.toolCallId));
+    if (!row || row.status !== "running") return [];
+    // 两个分支共用 ToolCallProgress：Bash 尾窗与 MCP 百分比必须分别投影，避免合并后互相覆盖。
+    if (row.toolName === "Bash") return projectToolActivity(event, row);
+    const total =
+      typeof payload.total === "number" && Number.isFinite(payload.total) && payload.total > 0
+        ? payload.total
+        : undefined;
+    const fraction =
+      total !== undefined &&
+      typeof payload.progress === "number" &&
+      Number.isFinite(payload.progress)
+        ? Math.min(1, Math.max(0, payload.progress / total))
+        : undefined;
+    const message =
+      typeof payload.message === "string" && payload.message.trim().length > 0
+        ? payload.message.trim().slice(0, 200)
+        : undefined;
+    if (fraction === undefined && message === undefined && total === undefined) return [];
+    return [
+      {
+        op: "row.upserted",
+        row: {
+          ...row,
+          progress: {
+            ...(fraction !== undefined ? { fraction } : {}),
+            ...(total !== undefined ? { total } : {}),
+            ...(message !== undefined ? { message } : {}),
+            updatedAt: this.ms(event),
+          },
+        },
+      },
+    ];
   }
 
   private onToolCallResult(event: SessionEvent): ConversationDelta[] {
     if (this.isMirroredSubagentToolEvent(event) || !this.isRunning()) return [];
     const payload = event.payload as ToolCallResultPayload;
     const toolCallId = String(payload.toolCallId);
+    this.recordHighspeedToolEnded(
+      this.turnIdOf(event),
+      toolCallId,
+      this.ms(event),
+      payload.duration,
+    );
     const row = this.findToolRow(toolCallId);
     if (!row) return [];
     const success = payload.result.success;
@@ -2955,6 +4098,8 @@ export class ProductProjection {
     const next: ToolCallRow = {
       ...row,
       status: success ? "success" : "error",
+      // 终态清除运行中进度（R7）。
+      progress: undefined,
       output: buildToolOutput(payload.result, toolCallId),
       ...(display ? { display } : {}),
       endedAt: this.ms(event),
@@ -3026,6 +4171,7 @@ export class ProductProjection {
   private onToolCallError(event: SessionEvent): ConversationDelta[] {
     if (this.isMirroredSubagentToolEvent(event) || !this.isRunning()) return [];
     const payload = event.payload as ToolCallErrorPayload;
+    this.recordHighspeedToolEnded(this.turnIdOf(event), String(payload.toolCallId), this.ms(event));
     const row = this.findToolRow(String(payload.toolCallId));
     if (!row) return [];
     const cancelled =
@@ -3038,6 +4184,7 @@ export class ProductProjection {
           // Stop 会先产生 tool_cancelled，再产生 cancelled turn；若先把工具
           // 终态写成 error，后续只收口 running row 的 turn reducer 无法纠正为 stopped。
           status: cancelled ? "cancelled" : "error",
+          progress: undefined,
           ...(cancelled
             ? { error: undefined }
             : { error: { code: payload.error.type, message: payload.error.message } }),
@@ -3048,6 +4195,46 @@ export class ProductProjection {
   }
 
   // ── 权限交互（阻塞交互 → 状态）──
+
+  private onPluginInstallRequested(event: SessionEvent): ConversationDelta[] {
+    // 旧 turn 的异步目录解析/确认收尾不能覆盖新 turn 的交互投影。
+    if (!this.acceptsActiveModelEvent(event)) return [];
+    const payload = event.payload as { interactionId: string; request: unknown };
+    const request = pluginInstallRequestPayloadSchema.parse(payload.request);
+    const row = this.findToolRow(request.toolCallId);
+    const interaction: PendingInteraction = {
+      interactionId: payload.interactionId,
+      kind: "pluginInstall",
+      anchorRowId: row?.rowId ?? null,
+      createdAt: this.ms(event),
+      payload: request,
+    };
+    return [
+      ...(row
+        ? [
+            {
+              op: "row.upserted" as const,
+              row: {
+                ...row,
+                status: "pendingApproval" as const,
+                approvalInteractionId: interaction.interactionId,
+              },
+            },
+          ]
+        : []),
+      {
+        op: "state.updated",
+        patch: {
+          pendingInteractions: [
+            ...this.snapshot.pendingInteractions.filter(
+              (item) => item.interactionId !== interaction.interactionId,
+            ),
+            interaction,
+          ],
+        },
+      },
+    ];
+  }
 
   private onPermissionRequested(event: SessionEvent): ConversationDelta[] {
     const payload = event.payload as PermissionRequestedPayload;
@@ -3108,6 +4295,33 @@ export class ProductProjection {
         },
       };
     }
+    if (payload.toolName === MCP_ELICITATION_TOOL_NAME) {
+      // MCP elicitation：requestedSchema → 结构化问题，
+      // 与 broker 用同一映射，v4 UI 复用 ElicitationDialog。
+      const elicitation = isPlainRecord(payload.input) ? payload.input : {};
+      return {
+        interactionId,
+        kind: "userInput",
+        anchorRowId: this.toolRowIdByCallId.get(toolCallId) ?? null,
+        createdAt: this.ms(event),
+        payload: {
+          kind: "userInput",
+          prompt: payload.reason,
+          freeText: true,
+          toolCallId,
+          toolName: payload.toolName,
+          traceId: event.traceId,
+          input: payload.input,
+          schema: {
+            interaction: MCP_ELICITATION_INTERACTION,
+            serverName: elicitation.serverName,
+            requestedSchema: elicitation.requestedSchema,
+          },
+          questions: mcpElicitationQuestions(payload.reason, elicitation.requestedSchema),
+          ...(payload.origin ? { origin: payload.origin } : {}),
+        },
+      };
+    }
     if (isExitPlanModeToolName(payload.toolName)) {
       // ExitPlanMode 复用 userInput/elicitation 通道承载计划审批反馈；
       // 普通 permission payload 无法表达 approve/custom feedback 的业务语义。
@@ -3144,19 +4358,26 @@ export class ProductProjection {
         detail: payload.input,
         freeText: true,
         ...(payload.fullAccessSupported === true && !payload.origin && !payload.optionsPolicy
-          ? {
-              fullAccessOption: {
-                optionId: PERMISSION_FULL_ACCESS_OPTION_ID,
-                label: "Full access",
-                kind: "custom" as const,
-                response: { decision: "deny" as const, reason: "Full access requires V4 approval" },
-              },
-            }
+          ? payload.approvalMode === "user-once"
+            ? { modeSwitch: "fullAccessOnly" as const }
+            : {
+                modeSwitch: "choose" as const,
+                fullAccessOption: {
+                  optionId: PERMISSION_FULL_ACCESS_OPTION_ID,
+                  label: "Full access",
+                  kind: "custom" as const,
+                  response: {
+                    decision: "deny" as const,
+                    reason: "Full access requires V4 approval",
+                  },
+                },
+              }
           : {}),
         ...(payload.origin ? { origin: payload.origin } : {}),
         ...(askDisplay ? { display: askDisplay } : {}),
         options: [
           ...buildProtocolPermissionOptions({
+            approvalMode: payload.approvalMode,
             input: payload.input,
             suggestedPermissionUpdates: payload.suggestedPermissionUpdates,
             ...(payload.optionsPolicy ? { optionsPolicy: payload.optionsPolicy } : {}),
@@ -3312,7 +4533,9 @@ export class ProductProjection {
     const remaining = this.snapshot.pendingInteractions.filter(
       (item) =>
         !(
-          (item.payload.kind === "permission" || item.payload.kind === "userInput") &&
+          (item.payload.kind === "permission" ||
+            item.payload.kind === "userInput" ||
+            item.payload.kind === "pluginInstall") &&
           item.payload.toolCallId === toolCallId
         ),
     );
@@ -3349,6 +4572,8 @@ export class ProductProjection {
       payload.intent?.requestedDelivery ?? existing?.delivery.requested ?? admittedDelivery;
     const fallbackReasonCode =
       payload.intent?.fallbackReasonCode ?? existing?.delivery.fallbackReasonCode;
+    // Bug 根因：队列投影曾漏掉 intent.highspeed，自动和手动提升都因此把有效卡误判为不存在。
+    const highspeed = payload.intent?.highspeed ?? existing?.highspeed;
     const nextItem: QueueItem = {
       queueItemId,
       kind:
@@ -3357,7 +4582,7 @@ export class ProductProjection {
           : payload.intent?.kind === "sendGoalCommand" || payload.commandKind === "sendGoalCommand"
             ? ("sendGoalCommand" as const)
             : (existing?.kind ?? ("sendText" as const)),
-      text: payload.input,
+      ...normalizeGenUiInput(payload.input, payload.intent?.genUiContext ?? existing?.genUiContext),
       sourceCommandId:
         payload.intent?.sourceCommandId ??
         existing?.sourceCommandId ??
@@ -3365,6 +4590,9 @@ export class ProductProjection {
         payload.pendingInputId,
       clientId: payload.intent?.clientId ?? existing?.clientId ?? "cli",
       attachments: payload.intent?.attachmentRefs ?? existing?.attachments ?? [],
+      ...((payload.intent?.source ?? existing?.source)
+        ? { source: payload.intent?.source ?? existing?.source }
+        : {}),
       // QueueItem 同时是提升执行的输入，不只是 UI 展示；漏字段会让新 Turn 沿用旧权限／模型。
       // 旧的正文编辑事件可能没有 intent，只能保留同项原事实，不能读取当前 Session 补值。
       modelSelection: payload.intent?.modelSelection ?? existing?.modelSelection,
@@ -3372,6 +4600,16 @@ export class ProductProjection {
       planEnabled: payload.intent?.planEnabled ?? existing?.planEnabled,
       sharedContextRefs: payload.intent?.sharedContextRefs ?? existing?.sharedContextRefs,
       provenance: payload.intent?.provenance ?? existing?.provenance,
+      // 排队事件和原地编辑都必须保留可信接入来源，不能在 UI 投影时丢掉发送者。
+      ...((payload.intent?.inputOrigin ?? existing?.inputOrigin)
+        ? { inputOrigin: payload.intent?.inputOrigin ?? existing?.inputOrigin }
+        : {}),
+      ...((payload.intent?.conversationQuotes ?? existing?.conversationQuotes)
+        ? { conversationQuotes: payload.intent?.conversationQuotes ?? existing?.conversationQuotes }
+        : {}),
+      ...((payload.intent?.botGroupSource ?? existing?.botGroupSource)
+        ? { botGroupSource: payload.intent?.botGroupSource ?? existing?.botGroupSource }
+        : {}),
       delivery: {
         requested: requestedDelivery,
         admitted: admittedDelivery,
@@ -3394,13 +4632,16 @@ export class ProductProjection {
               ? { state: "steering" }
               : { state: "notRequested" },
       dispatch: { state: "queued" },
+      ...(highspeed ? { highspeed } : {}),
+      // 编辑锁由独立事件裁决；同 id 重发 queued（例如权限批量改写）不能顺带解锁。
+      ...(existing?.editLock ? { editLock: existing.editLock } : {}),
+      automationId: payload.automationId ?? existing?.automationId,
       ...(payload.toolDisallowlist ? { toolDisallowlist: [...payload.toolDisallowlist] } : {}),
       admittedAt: payload.intent?.admittedAt ?? existing?.admittedAt ?? this.ms(event),
     };
     // 投递语义侧表：payload 未带（旧 runtime 事件）时按当前 followupMode 兜底。
     this.deliveryByPendingInputId.set(payload.pendingInputId, admittedDelivery);
-    // 同 id 重入 = editQueueItem 原地更新（保位）；新 id = 追加。旧逻辑 filter+append
-    // 会把编辑项移到队尾，破坏 queueContentIndependence 的位置语义。
+    // 同 id 编辑原地保位；filter+append 会把它移到队尾，破坏 queueContentIndependence。
     const items =
       existingIndex >= 0
         ? this.snapshot.queue.items.map((item, index) =>
@@ -3441,6 +4682,26 @@ export class ProductProjection {
               ? { ...candidate, dispatch }
               : candidate,
           ),
+        }),
+      },
+    ];
+  }
+
+  private onTurnSteerEditLockChanged(event: SessionEvent): ConversationDelta[] {
+    const payload = event.payload as TurnSteerEditLockChangedPayload;
+    if (!this.snapshot.queue.items.some((item) => item.queueItemId === payload.pendingInputId)) {
+      return [];
+    }
+    return [
+      {
+        op: "state.updated",
+        patch: this.queuePatch({
+          ...this.snapshot.queue,
+          items: this.snapshot.queue.items.map((item) => {
+            if (item.queueItemId !== payload.pendingInputId) return item;
+            const { editLock: _released, ...unlocked } = item;
+            return payload.editLock ? { ...unlocked, editLock: { ...payload.editLock } } : unlocked;
+          }),
         }),
       },
     ];
@@ -3512,6 +4773,7 @@ export class ProductProjection {
             ? { fallbackReasonCode: queueItem.delivery.fallbackReasonCode }
             : {}),
           attachmentRefs: queueItem.attachments,
+          genUiContext: queueItem.genUiContext,
         };
         return [
           {
@@ -3525,7 +4787,12 @@ export class ProductProjection {
       });
 
     const deltas: ConversationDelta[] = [];
+    // 同一次取出的多条 guide（中间没有主模型 step）只由第一条开启工作段，后续并入。
+    // 修复原因：原来每条取出的 guide 都开启一个工作段。runtime 现在在一个边界按 FIFO 取出全部
+    // 已等待的 guide，逐条开段会把一次取出拆成多段。改为按模型 step 判定边界：live 由主模型流事件和
+    // ModelComplete 关闭，cold 由每条 assistant 消息合成的 start 事件关闭，两边得到同一份工作段。
     for (const item of items) {
+      const normalizedInput = normalizeGenUiInput(item.text, item.intent?.genUiContext);
       const delivery =
         item.delivery ?? this.deliveryByPendingInputId.get(item.pendingInputId) ?? "queue";
       // queue 消费 = product turn 边界（每条一轮：收口上一段
@@ -3547,13 +4814,26 @@ export class ProductProjection {
       const row = {
         ...this.rowBase(event, productTurnId, entityId),
         kind: "userInput" as const,
-        text: item.text,
+        text:
+          item.intent?.conversationQuotes || item.intent?.botGroupSource
+            ? normalizeGenUiInput(item.intent.text ?? item.text, item.intent.genUiContext).text
+            : normalizedInput.text,
         origin: "realUser" as const,
         ...(delivery === "guide" ? { guided: true as const } : {}),
         ...(item.intent?.sourceCommandId ? { sourceCommandId: item.intent.sourceCommandId } : {}),
         ...(rootSourceCommandId ? { rootSourceCommandId } : {}),
+        ...(item.intent?.inputOrigin ? { inputOrigin: item.intent.inputOrigin } : {}),
+        ...(item.intent?.conversationQuotes
+          ? { conversationQuotes: item.intent.conversationQuotes }
+          : {}),
+        ...(item.intent?.botGroupSource ? { botGroupSource: item.intent.botGroupSource } : {}),
+        // Bug 根因：queue/guide drain 的 real-user 行同样可编辑，曾漏投影提交配置，编辑时被当作
+        // 旧消息沿用当前工具栏，重跑会静默换模型/权限（MR 3454 评审 CR-01）。与 TurnStarted 共用投影。
+        ...userInputSubmittedConfig(item.intent),
         ...(item.intent?.clientId ? { clientId: item.intent.clientId } : {}),
+        ...(item.intent?.highspeed ? { highspeed: item.intent.highspeed } : {}),
         ...(item.intent?.attachmentRefs?.length ? { attachments: item.intent.attachmentRefs } : {}),
+        ...(item.intent?.source ? { source: item.intent.source } : {}),
       };
       // queue/guide 消费后的 real-user row 与普通 TurnStarted 共用完整 canonical target；
       // 缺 messageId 的旧事件仍只可展示，不暴露无法执行的 edit action。
@@ -3568,9 +4848,20 @@ export class ProductProjection {
               coveredByStableCompact: false,
               intent: {
                 kind: item.intent?.kind === "sendGoalCommand" ? "sendGoalCommand" : "sendText",
-                text: item.intent?.text ?? item.text,
+                text: normalizeGenUiInput(item.intent?.text ?? item.text, item.intent?.genUiContext)
+                  .text,
+                genUiContext: normalizedInput.genUiContext,
+                sharedContextRefs: item.intent?.sharedContextRefs,
+                source: item.intent?.source,
                 ...(item.intent?.sourceCommandId
                   ? { sourceCommandId: item.intent.sourceCommandId }
+                  : {}),
+                ...(item.intent?.inputOrigin ? { inputOrigin: item.intent.inputOrigin } : {}),
+                ...(item.intent?.conversationQuotes
+                  ? { conversationQuotes: item.intent.conversationQuotes }
+                  : {}),
+                ...(item.intent?.botGroupSource
+                  ? { botGroupSource: item.intent.botGroupSource }
                   : {}),
                 ...(item.intent?.clientId ? { clientId: item.intent.clientId } : {}),
                 ...(item.intent?.attachmentRefs ? { attachments: item.intent.attachmentRefs } : {}),
@@ -3602,10 +4893,11 @@ export class ProductProjection {
             }
           : undefined,
       );
-      if (delivery === "guide") {
+      if (delivery === "guide" && !this.guideDrainOpen) {
         deltas.push(...this.openGuidedWorkSegment(event, row.entityId ?? item.pendingInputId));
       }
       deltas.push({ op: "row.appended", row });
+      this.guideDrainOpen = delivery === "guide";
       this.deliveryByPendingInputId.delete(item.pendingInputId);
     }
     return [...deltas, ...this.removeQueueItems(payload.pendingInputIds)];
@@ -3749,7 +5041,7 @@ export class ProductProjection {
   }
 
   // setFollowupMode：config.followupMode 翻转。followupMode 是 running 时
-  // enqueue vs guide 的路由授权位（computeInputRouting）→ 改 config 后同步重算 A 区。
+  // enqueue vs guide 的路由授权位（computeInputRouting）→ 改 config 后同步重算 inputRouting。
   private onFollowupModeChanged(event: SessionEvent): ConversationDelta[] {
     const payload = event.payload as { mode?: "queue" | "guide" };
     const mode: "queue" | "guide" = payload.mode === "guide" ? "guide" : "queue";
@@ -3758,13 +5050,12 @@ export class ProductProjection {
       ...this.snapshot.config,
       followupMode: mode,
     };
-    const context = this.deriveContext({});
+    const context = availabilityContextOf(this.snapshot);
     return [
       {
         op: "state.updated",
         patch: {
           config: nextConfig,
-          availability: computeAvailability(context),
           inputRouting: computeInputRouting(context, mode),
         },
       },
@@ -3804,12 +5095,12 @@ export class ProductProjection {
       {
         op: "state.updated",
         patch: {
-          ...(payload.permissionGrant
+          ...(payload.permissionGrant && (mode === "guarded" || mode === "yolo")
             ? this.queuePatch({
                 ...this.snapshot.queue,
                 items: this.snapshot.queue.items.map((item) =>
                   payload.permissionGrant!.queueItemIds.includes(item.queueItemId)
-                    ? { ...item, mode: "yolo" as const }
+                    ? { ...item, mode }
                     : item,
                 ),
               })
@@ -3835,11 +5126,10 @@ export class ProductProjection {
    * 只消费这里随 row 一起提交的完整态，不再存在事件/查询双时钟。
    */
   private shouldMaterializeSubagentProjection(reduced: readonly ConversationDelta[]): boolean {
-    // 性能问题根因：cold hydration 曾让 checkpoint 等无关事件也扫描全部历史 rows。
-    // 这里只在尚未发布的 batch accumulator 内按 materializer 的真实输入准入；live 与
-    // strict fallback 仍走原路径，batch 之后直接写权威 manifest 的 store seed 不受影响。
-    if (!this.hydrationAccumulator) return true;
-
+    // Bug 原因：仅 batch 按真实输入筛选，live 文本/工具流也反复物化全部 child 历史。
+    // 三条路径共用同一依赖判定；无关行和 Workflow 进度不改变 child 行或执行/权限状态。
+    let backgroundWorks = this.snapshot.backgroundWorks;
+    let pendingInteractions = this.snapshot.pendingInteractions;
     for (const delta of reduced) {
       switch (delta.op) {
         case "row.appended":
@@ -3855,12 +5145,18 @@ export class ProductProjection {
           // 后缀删除可能同时移除 subagent row；不为判定再预扫描一次 rows。
           return true;
         case "state.updated":
-          if (
-            delta.patch.pendingInteractions !== undefined ||
-            delta.patch.backgroundWorks !== undefined
-          ) {
-            return true;
-          }
+          if (delta.patch.pendingInteractions !== undefined)
+            pendingInteractions = delta.patch.pendingInteractions;
+          if (delta.patch.backgroundWorks !== undefined)
+            backgroundWorks = delta.patch.backgroundWorks;
+          break;
+        case "pluginUi.resourceUpdated":
+        case "pluginUi.resourceListChanged":
+        case "pluginUi.instanceClosed":
+        case "pluginUi.appToolCall":
+        // 非行 op：只动 workflowRuns 状态键，与 subagent 行投影的输入没有交集。
+        case "workflowRun.updated":
+        case "workflowRun.removed":
           break;
         default: {
           const exhaustiveDelta: never = delta;
@@ -3868,20 +5164,81 @@ export class ProductProjection {
         }
       }
     }
-    return false;
+    // 普通审批不改变 child 等待状态；不能因为主代理审批扫描完整历史索引。
+    if (pendingInteractions !== this.snapshot.pendingInteractions) {
+      const before = this.waitingSubagentChildIds(this.snapshot.pendingInteractions);
+      const after = this.waitingSubagentChildIds(pendingInteractions);
+      if (before.size !== after.size || [...before].some((id) => !after.has(id))) return true;
+    }
+    if (backgroundWorks === this.snapshot.backgroundWorks) return false;
+    // Bash 也更新后台列表，但 child 摘要只依赖受阻与 parked 的身份集合；列表变化不等于依赖变化。
+    // parked（07-subagent.md「子代理自己的后台工作」）只改后台列表，不比较它，等待后台任务的显示就不会更新。
+    return (
+      !sameChildIds(
+        this.blockedSubagentChildIds(this.snapshot.backgroundWorks),
+        this.blockedSubagentChildIds(backgroundWorks),
+      ) ||
+      !sameChildIds(
+        this.parkedSubagentChildIds(this.snapshot.backgroundWorks),
+        this.parkedSubagentChildIds(backgroundWorks),
+      )
+    );
+  }
+
+  private waitingSubagentChildIds(interactions: readonly PendingInteraction[]): Set<string> {
+    return new Set(
+      interactions.flatMap((interaction) => {
+        // hook review 等交互没有 origin，不能将其误判为 child 审批。
+        const origin = "origin" in interaction.payload ? interaction.payload.origin : undefined;
+        return origin?.kind === "subagent" ? [origin.childSessionId] : [];
+      }),
+    );
+  }
+
+  private blockedSubagentChildIds(works: readonly BackgroundWorkSummary[]): Set<string> {
+    return new Set(
+      works.flatMap((work) =>
+        work.kind === "subagent" && work.status === "running" && work.blocked && work.childSessionId
+          ? [work.childSessionId]
+          : [],
+      ),
+    );
+  }
+
+  // 后台子代理 parked：这一轮已结束，在等它自己的后台工作（07-subagent.md「子代理自己的后台工作」）。
+  // subagents.running 的 parked 只从 backgroundWorks 推出；live、重新计算的判断和 cold seed 共用这一个判断，调用方
+  // 只给 status 为 running 的项加 parked（waiting、blocked 不显示 parked）。
+  private parkedSubagentChildIds(works: readonly BackgroundWorkSummary[]): Set<string> {
+    return new Set(
+      works.flatMap((work) =>
+        work.kind === "subagent" && work.status === "running" && work.parked && work.childSessionId
+          ? [work.childSessionId]
+          : [],
+      ),
+    );
   }
 
   private materializeSubagentProjection(
     reduced: readonly ConversationDelta[],
+    removedMessageIds?: readonly string[],
   ): ConversationDelta[] {
-    const previous: SubagentProjectionState = this.snapshot.subagents ?? {
+    let previous: SubagentProjectionState = this.snapshot.subagents ?? {
       revision: 0,
       childSessionIds: [],
       running: [],
       endedTotal: 0,
     };
+    // 读取本事务的权威子会话状态。
+    for (const delta of reduced) {
+      if (delta.op !== "state.updated") continue;
+      if (delta.patch.subagents !== undefined) previous = delta.patch.subagents;
+    }
     const previousRunningById = new Map(
       previous.running.map((item) => [item.childSessionId, item]),
+    );
+    // 按身份索引上一版摘要，避免每个 child 都扫描 ended 列表。
+    const previousEndedById = new Map(
+      (previous.ended ?? []).map((item) => [item.childSessionId, item]),
     );
     const latestRowByChildId = new Map<string, SubagentRow>();
     const collectSubagentRow = (row: SubagentRow | null): void => {
@@ -3929,38 +5286,82 @@ export class ProductProjection {
         backgroundWorks = delta.patch.backgroundWorks;
       }
     }
-    const waitingChildIds = new Set<string>();
-    // workspace-hook-trust 新增的 hook review 交互 payload 没有 origin 字段，跳过守卫避免误读。
-    for (const interaction of pendingInteractions) {
-      if (!("origin" in interaction.payload)) continue;
-      const origin = interaction.payload.origin;
-      if (origin?.kind === "subagent") waitingChildIds.add(origin.childSessionId);
-    }
-    const blockedChildIds = new Set(
-      backgroundWorks.flatMap((work) =>
-        work.kind === "subagent" && work.status === "running" && work.blocked && work.childSessionId
-          ? [work.childSessionId]
-          : [],
-      ),
-    );
+    const waitingChildIds = this.waitingSubagentChildIds(pendingInteractions);
+    const blockedChildIds = this.blockedSubagentChildIds(backgroundWorks);
+    const parkedChildIds = this.parkedSubagentChildIds(backgroundWorks);
 
-    const childSessionIds = [...latestRowByChildId.keys()];
+    // 回退旧逻辑把“无投影行”当成身份已撤销，误删较早的持久化成功项。
+    // 只撤销明确移除的行／来源；同一 child 还有保留来源时继续计数。
+    const removedFrom = reduced.reduce(
+      (from, delta) => (delta.op === "row.removed" ? Math.min(from, delta.fromRowId) : from),
+      Infinity,
+    );
+    const revokedChildIds = new Set(
+      removedFrom === Infinity
+        ? []
+        : this.snapshot.rows.window.flatMap((row) =>
+            row.rowId >= removedFrom && row.kind === "subagent" && row.childSessionId
+              ? [row.childSessionId]
+              : [],
+          ),
+    );
+    const removedMessages = new Set(removedMessageIds);
+    if (removedFrom !== Infinity || removedMessageIds !== undefined) {
+      for (const [childId, outcome] of this.subagentOutcomeByChildId) {
+        if (!outcome.parentMessageIds?.length) continue;
+        const remaining = outcome.parentMessageIds.filter((id) => !removedMessages.has(id));
+        if (remaining.length !== outcome.parentMessageIds.length) {
+          this.subagentOutcomeByChildId.set(childId, { ...outcome, parentMessageIds: remaining });
+        }
+        if (remaining.length > 0) revokedChildIds.delete(childId);
+        else revokedChildIds.add(childId);
+      }
+    }
+    for (const childId of latestRowByChildId.keys()) revokedChildIds.delete(childId);
+    const retainedEnded = (previous.ended ?? []).filter(
+      (item) =>
+        !latestRowByChildId.has(item.childSessionId) &&
+        !revokedChildIds.has(item.childSessionId) &&
+        !this.invalidSubagentChildSessionIds.has(item.childSessionId),
+    );
+    const childSessionIds = [
+      ...new Set([
+        ...latestRowByChildId.keys(),
+        ...previous.childSessionIds.filter(
+          (id) => !revokedChildIds.has(id) && !this.invalidSubagentChildSessionIds.has(id),
+        ),
+      ]),
+    ];
+    for (const childId of this.liveSubagentStopControlByChildId.keys()) {
+      if (
+        !latestRowByChildId.has(childId) ||
+        latestRowByChildId.get(childId)?.status !== "running"
+      ) {
+        this.liveSubagentStopControlByChildId.delete(childId);
+      }
+    }
     const running: RunningSubagentSummary[] = [];
     for (const [childSessionId, row] of latestRowByChildId) {
       if (row.status !== "running") continue;
       const previousItem = previousRunningById.get(childSessionId);
       const title = previousItem?.title || row.summaryText.trim() || row.subagentType;
+      const status: RunningSubagentSummary["status"] = waitingChildIds.has(childSessionId)
+        ? "waiting"
+        : blockedChildIds.has(childSessionId)
+          ? "blocked"
+          : "running";
       running.push({
         childSessionId,
+        ...(this.liveSubagentStopControlByChildId.get(childSessionId)
+          ? { stopControl: this.liveSubagentStopControlByChildId.get(childSessionId) }
+          : {}),
         agentId: row.entityId,
         ...(row.parentToolCallId ? { toolCallId: row.parentToolCallId } : {}),
         subagentType: row.subagentType,
         title,
-        status: waitingChildIds.has(childSessionId)
-          ? "waiting"
-          : blockedChildIds.has(childSessionId)
-            ? "blocked"
-            : "running",
+        status,
+        // parked 是可选字段，不是 status 新值：旧桌面拒收不认识的 status，丢掉不认识的字段。
+        ...(status === "running" && parkedChildIds.has(childSessionId) ? { parked: true } : {}),
         ...(row.startedAt !== undefined ? { startedAt: row.startedAt } : {}),
       });
     }
@@ -3970,18 +5371,79 @@ export class ProductProjection {
         right.childSessionId.localeCompare(left.childSessionId),
     );
     const endedTotal = childSessionIds.length - running.length;
-    const semanticState = { childSessionIds, running, endedTotal };
+    const ended = [...latestRowByChildId.entries()].flatMap(([childSessionId, row]) => {
+      if (row.status === "running") return [];
+      const prior =
+        previousRunningById.get(childSessionId) ?? previousEndedById.get(childSessionId);
+      // 冷恢复的持久化 child 结果可能晚于父会话首次 Agent 行；无关事件不能降级它。
+      const priorEnded = previousEndedById.get(childSessionId);
+      if (priorEnded && (priorEnded.endedAt ?? 0) > (row.endedAt ?? 0)) return [priorEnded];
+      return [
+        {
+          childSessionId,
+          agentId: row.entityId,
+          subagentType: row.subagentType,
+          title: prior?.title || row.subagentType,
+          summary: row.summaryText,
+          status: row.status,
+          ...(row.startedAt !== undefined ? { startedAt: row.startedAt } : {}),
+          ...(row.endedAt !== undefined ? { endedAt: row.endedAt } : {}),
+        },
+      ];
+    });
+    const allowedChildIds = new Set(childSessionIds);
+    for (const childId of this.subagentOutcomeByChildId.keys()) {
+      if (!allowedChildIds.has(childId)) this.setSubagentOutcome(childId, undefined);
+    }
+    // 恢复只是改变结果，不是移除身份；删除已有键会触发事务 Map 的整表顺序备份。
+    // 用非终态点更新撤销成功贡献，真实回退的身份清理仍走上面的删除路径。
+    for (const item of running)
+      this.setSubagentOutcome(item.childSessionId, { status: "running", endedAt: 0 });
+    for (const item of ended) {
+      const prior = this.subagentOutcomeByChildId.get(item.childSessionId);
+      if (!prior || (item.endedAt ?? 0) >= prior.endedAt) {
+        this.setSubagentOutcome(item.childSessionId, {
+          status: item.status,
+          endedAt: item.endedAt ?? 0,
+        });
+      }
+    }
+    const semanticState = {
+      childSessionIds,
+      running,
+      endedTotal,
+      ended: boundEndedSubagentPreviews([...ended, ...retainedEnded]),
+    };
+    const dismissed = this.snapshot.activitySummaryDismissed;
+    const resumedIds = new Set(running.map((item) => item.childSessionId));
+    const visibilityDeltas: ConversationDelta[] = dismissed?.subagentIds.some((id) =>
+      resumedIds.has(id),
+    )
+      ? [
+          {
+            op: "state.updated",
+            patch: {
+              activitySummaryDismissed: {
+                ...dismissed,
+                subagentIds: dismissed.subagentIds.filter((id) => !resumedIds.has(id)),
+              },
+            },
+          },
+        ]
+      : [];
     if (
       JSON.stringify(semanticState) ===
       JSON.stringify({
         childSessionIds: previous.childSessionIds,
         running: previous.running,
         endedTotal: previous.endedTotal,
+        ended: previous.ended ?? [],
       })
     ) {
-      return [];
+      return visibilityDeltas;
     }
     return [
+      ...visibilityDeltas,
       {
         op: "state.updated",
         patch: {
@@ -4005,6 +5467,13 @@ export class ProductProjection {
       switch (delta.op) {
         case "row.appended":
         case "state.updated":
+        case "pluginUi.resourceUpdated":
+        case "pluginUi.resourceListChanged":
+        case "pluginUi.instanceClosed":
+        case "pluginUi.appToolCall":
+        // 非行 op：改不了这一行的 prospective 形态。
+        case "workflowRun.updated":
+        case "workflowRun.removed":
           break;
         case "row.upserted":
           if (delta.row.rowId === prospective.rowId) prospective = delta.row;
@@ -4043,6 +5512,15 @@ export class ProductProjection {
     const existing = this.findSubagentLifecycleRow(agentId, payload, event);
     if (existing) this.subagentRowIdByAgentId.set(agentId, existing.rowId);
     const childSessionId = this.stringPayload(payload, "childSessionId");
+    const taskId = this.stringPayload(payload, "taskId");
+    const executionId = this.stringPayload(payload, "executionId");
+    if (childSessionId) {
+      if (!this.hydrationAccumulator && taskId && executionId) {
+        this.liveSubagentStopControlByChildId.set(childSessionId, { taskId, executionId });
+      } else {
+        this.liveSubagentStopControlByChildId.delete(childSessionId);
+      }
+    }
     const parentToolCallId = this.stringPayload(payload, "parentToolCallId");
     const resumedBackgroundWork = this.resumedSubagentBackgroundWorkDelta(
       event,
@@ -4164,6 +5642,15 @@ export class ProductProjection {
     const payload = event.payload as Record<string, unknown>;
     const agentId = this.subagentAgentId(payload, event);
     const existing = this.findSubagentLifecycleRow(agentId, payload, event);
+    const stoppedChildSessionId =
+      this.stringPayload(payload, "childSessionId") ?? existing?.childSessionId;
+    const executionId = this.stringPayload(payload, "executionId");
+    const liveControl = stoppedChildSessionId
+      ? this.liveSubagentStopControlByChildId.get(stoppedChildSessionId)
+      : undefined;
+    // 同一 child 恢复后会复用 row；旧执行的迟到终态不能清除新执行的控制能力。
+    if (executionId && liveControl && executionId !== liveControl.executionId) return [];
+    if (stoppedChildSessionId) this.liveSubagentStopControlByChildId.delete(stoppedChildSessionId);
     const parentToolCallId = this.stringPayload(payload, "parentToolCallId");
     const status = this.mapSubagentStatus(this.stringPayload(payload, "status"));
     const summaryText =
@@ -4220,7 +5707,10 @@ export class ProductProjection {
       status?: string;
       cancellable?: boolean;
       blocked?: boolean;
+      parked?: boolean;
       childSessionId?: string;
+      outputTail?: string;
+      stderrTail?: string;
     };
     const workId = payload.taskId;
     if (!workId) return [];
@@ -4261,6 +5751,9 @@ export class ProductProjection {
       payload.toolName ||
       workId;
     const next: BackgroundWorkSummary = {
+      ...(status !== "running" && (payload.stderrTail || payload.outputTail)
+        ? { resultSummary: (payload.stderrTail || payload.outputTail)!.slice(-4096) }
+        : {}),
       workId,
       kind,
       title,
@@ -4277,6 +5770,11 @@ export class ProductProjection {
         : existing?.blocked !== undefined
           ? { blocked: existing.blocked }
           : {}),
+      // 只在 running 时保留：parked 是运行中的状态，进入终态后不再有意义。
+      ...(status === "running" &&
+      (typeof payload.parked === "boolean" ? payload.parked : existing?.parked) === true
+        ? { parked: true }
+        : {}),
       anchorRowId: existing?.anchorRowId ?? null,
       ...(payload.childSessionId
         ? { childSessionId: payload.childSessionId }
@@ -4292,14 +5790,108 @@ export class ProductProjection {
       existing.kind === next.kind &&
       existing.cancellable === next.cancellable &&
       existing.blocked === next.blocked &&
-      existing.childSessionId === next.childSessionId
+      existing.parked === next.parked &&
+      existing.childSessionId === next.childSessionId &&
+      existing.resultSummary === next.resultSummary
     ) {
       return [];
     }
     const backgroundWorks = existing
       ? prev.map((work) => (work.workId === workId ? next : work))
       : [...prev, next];
-    return [{ op: "state.updated", patch: { backgroundWorks } }];
+    return [
+      {
+        op: "state.updated",
+        patch: {
+          backgroundWorks,
+          ...(status === "running" &&
+          this.snapshot.activitySummaryDismissed?.workIds.includes(workId)
+            ? {
+                activitySummaryDismissed: {
+                  ...this.snapshot.activitySummaryDismissed,
+                  workIds: this.snapshot.activitySummaryDismissed.workIds.filter(
+                    (id) => id !== workId,
+                  ),
+                },
+              }
+            : {}),
+        },
+      },
+    ];
+  }
+
+  // Bug 原因：每条原子进度都复制并重数完整历史，长会话成本随历史线性增长。
+  // 复用事务索引，只按身份贡献变化更新标量；拒绝候选时标量不被采用，索引按原事务回滚。
+  private setSubagentOutcome(
+    childId: string,
+    outcome: { status: string; endedAt: number } | undefined,
+  ): void {
+    const prior = this.subagentOutcomeByChildId.get(childId);
+    // 相关权限/执行状态可能要求重建摘要，但未变的 outcome 不应再创建事务写入。
+    if (prior?.status === outcome?.status && prior?.endedAt === outcome?.endedAt) return;
+    if (!this.workflowChildSessionIds.has(childId)) {
+      this.completedActivityTotal +=
+        Number(this.isCurrentSubagentSuccess(childId, outcome)) -
+        Number(this.isCurrentSubagentSuccess(childId, prior));
+    }
+    if (outcome) this.subagentOutcomeByChildId.set(childId, { ...prior, ...outcome });
+    else this.subagentOutcomeByChildId.delete(childId);
+  }
+
+  private setWorkflowOutcome(
+    runId: string,
+    outcome: { status: string; sequence: number; replayedSequence?: number },
+  ): void {
+    this.completedActivityTotal +=
+      Number(this.isCurrentWorkflowSuccess(runId, outcome)) -
+      Number(this.isCurrentWorkflowSuccess(runId, this.workflowOutcomeByRunId.get(runId)));
+    this.workflowOutcomeByRunId.set(runId, outcome);
+  }
+
+  private markWorkflowChild(childId: string): void {
+    if (this.workflowChildSessionIds.has(childId)) return;
+    if (this.isCurrentSubagentSuccess(childId, this.subagentOutcomeByChildId.get(childId)))
+      this.completedActivityTotal--;
+    this.workflowChildSessionIds.set(childId, true);
+  }
+
+  private countCompletedActivities(): number | null {
+    return this.snapshot.completedActivityCount === null ? null : this.completedActivityTotal;
+  }
+
+  private isCurrentSubagentSuccess(
+    childId: string,
+    outcome: { status: string; endedAt: number } | undefined,
+    boundary = this.snapshot.activityAvatarDismissed,
+  ): boolean {
+    return (
+      outcome?.status === "success" &&
+      (!boundary?.subagentIds.includes(childId) || outcome.endedAt > boundary.at)
+    );
+  }
+
+  private isCurrentWorkflowSuccess(
+    runId: string,
+    outcome: { status: string } | undefined,
+    boundary = this.snapshot.activityAvatarDismissed,
+  ): boolean {
+    return outcome?.status === "completed" && !boundary?.workflowRunIds.includes(runId);
+  }
+
+  /** 仅完整种子替换或批次边界改变时重建；流式文本和普通 Bash 不扫描历史。 */
+  private recountCompletedActivities(boundary = this.snapshot.activityAvatarDismissed): number {
+    let count = 0;
+    for (const [childId, outcome] of this.subagentOutcomeByChildId) {
+      if (
+        this.isCurrentSubagentSuccess(childId, outcome, boundary) &&
+        !this.workflowChildSessionIds.has(childId)
+      )
+        count++;
+    }
+    for (const [runId, outcome] of this.workflowOutcomeByRunId) {
+      if (this.isCurrentWorkflowSuccess(runId, outcome, boundary)) count++;
+    }
+    return count;
   }
 
   // ── dwf 实时运行态：DynamicWorkflowRunProgress → workflowRuns 状态键 ──
@@ -4307,17 +5899,74 @@ export class ProductProjection {
   // 所以持久、可回放、冷恢复免费（先例：subagents 键）。
   //
   // 归约本体在 @zcode/shared 的 workflow-runs-reducer（与状态 schema 同居）：TUI 镜像要用
-  // 同一份归约，两处各写一份就是两个时钟。
-  // 留在这里的只有投影的非纯部分——从事件信封取载荷、把新状态发成 state.updated。
+  // 同一份归约，两处各写一份就是两个时钟（docs/dynamic-workflow/launch.md「The inline card」）。
+  // 留在这里的只有投影的非纯部分——从事件信封取载荷、把新旧状态之差发成键级增量。
   private onDynamicWorkflowRunProgress(event: SessionEvent): ConversationDelta[] {
     // 先转 contracts 的有界 payload、再赋给 shared 的结构化入参：这行赋值就是"两边形状不漂移"
     // 的编译期闸（shared 不得反向依赖 contracts，所以入参类型只能结构化定义）。
     const envelope: WorkflowRunProgressEnvelope =
       event.payload as DynamicWorkflowRunProgressPayload;
-    const workflowRuns = reduceWorkflowRunsState(this.snapshot.workflowRuns, envelope);
+    const synthetic =
+      (event.payload as DynamicWorkflowRunProgressPayload).syntheticSettlement === true;
+    const known = envelope.runId ? this.workflowOutcomeByRunId.get(envelope.runId) : undefined;
+    const prior = this.snapshot.workflowRuns;
+    // journal 摘要水位只保护计数；只有实际消费过的事件水位才可拒绝 buffer 重放。
+    if (
+      known?.replayedSequence !== undefined &&
+      (synthetic
+        ? (envelope.sequence ?? 0) < known.replayedSequence
+        : (envelope.sequence ?? 0) <= known.replayedSequence)
+    )
+      return [];
+    const workflowRuns = reduceWorkflowRunsState(prior, envelope);
     // null = 语义无变化（无效事件或同一条事件重放）：不产 delta，revision 不抬。
     if (workflowRuns === null) return [];
-    return [{ op: "state.updated", patch: { workflowRuns } }];
+    // 发**差**而不是整键：一条引擎事件只动一个节点，整键重发是每事件 O(N) 字节、一条 run
+    // 全程 O(N²)（workflow-runs-delta.ts 的文件头讲了这笔账怎么变成节点上界和 UI 卡死的）。
+    // `applyAll(prior, diff(prior, next))` 与 next **逐字节**一致是被 property 测试钉住的契约，
+    // 所以 applyEventInternal 把这串 delta 应用回去之后，this.snapshot.workflowRuns 仍是 next。
+    const deltas = diffWorkflowRunsState(prior, workflowRuns);
+    const dismissed = this.snapshot.activitySummaryDismissed;
+    const run = workflowRuns.runs.find((item) => item.runId === envelope.runId);
+    if (run) {
+      const advancesOutcome =
+        !known ||
+        (envelope.sequence ?? 0) > known.sequence ||
+        (synthetic && (envelope.sequence ?? 0) === known.sequence);
+      this.setWorkflowOutcome(run.runId, {
+        // 预览淘汰后的辅助事件不能把已有成功改回 pending；只认生命周期事件。
+        status:
+          advancesOutcome &&
+          (!known || envelope.eventType === "run-started" || envelope.eventType === "run-settled")
+            ? run.status
+            : known!.status,
+        sequence: synthetic
+          ? (known?.sequence ?? -1)
+          : Math.max(known?.sequence ?? -1, envelope.sequence ?? 0),
+        replayedSequence: synthetic ? known?.replayedSequence : (envelope.sequence ?? 0),
+      });
+      for (const actor of run.actors) {
+        if (actor.sessionId) this.markWorkflowChild(actor.sessionId);
+      }
+      if (envelope.actorSessionId) this.markWorkflowChild(envelope.actorSessionId);
+    }
+    // 恢复沿用 runId：不撤销旧清除标记会让新一轮结束结果也被隐藏。
+    // 仅处理有效运行更新，避免重复旧事件复活历史结果，并保留其他活动的边界。
+    if (
+      (run?.status === "running" || run?.status === "pending") &&
+      dismissed?.workflowRunIds.includes(run.runId)
+    ) {
+      deltas.push({
+        op: "state.updated",
+        patch: {
+          activitySummaryDismissed: {
+            ...dismissed,
+            workflowRunIds: dismissed.workflowRunIds.filter((id) => id !== run.runId),
+          },
+        },
+      });
+    }
+    return deltas;
   }
 
   private removeQueueItems(ids: readonly string[]): ConversationDelta[] {
@@ -4463,7 +6112,10 @@ export class ProductProjection {
       payload.querySource !== undefined
         ? payload.querySource === "main_turn"
         : payload.stopReason !== "tool_internal";
-    if (isMainTurn) this.outputContinuationTextRowId = null;
+    if (isMainTurn) {
+      this.outputContinuationTextRowId = null;
+      this.guideDrainOpen = false;
+    }
     if (
       isMainTurn &&
       payload.stopReason?.trim().toLowerCase() === "length" &&
@@ -4481,28 +6133,47 @@ export class ProductProjection {
     // subagent ModelComplete 的 usage 仍不是主会话水位，但它携带的
     // fileChanges 是 child session 自己的 workspace 事实，必须独立投影到 child turn header。
     const supportsFileChangeSummary = isMainTurn || payload.querySource === "subagent";
+    const usage = payload.usage as ModelUsage;
     const deltas: ConversationDelta[] = [];
-    if (supportsFileChangeSummary && payload.fileChanges && payload.fileChanges.files > 0) {
-      const turnId = this.turnIdOf(event);
-      const headerRowId = this.turnHeaderRowIdByTurnId.get(turnId);
-      const headerRow = headerRowId !== undefined ? this.findRow(headerRowId) : undefined;
-      if (headerRow?.kind === "turnHeader") {
+    const turnId = this.turnIdOf(event);
+    const headerRowId = this.turnHeaderRowIdByTurnId.get(turnId);
+    const headerRow = headerRowId !== undefined ? this.findRow(headerRowId) : undefined;
+    if (headerRow?.kind === "turnHeader") {
+      const fileChanges =
+        supportsFileChangeSummary &&
+        payload.fileChanges &&
+        payload.fileChanges.files > 0 &&
+        (!headerRow.fileChanges?.version ||
+          (payload.fileChanges.version ?? 0) > headerRow.fileChanges.version)
+          ? {
+              fileChanges: {
+                version: payload.fileChanges.version,
+                ...(payload.fileChanges.discontinuous ? { discontinuous: true } : {}),
+                additions: payload.fileChanges.additions,
+                deletions: payload.fileChanges.deletions,
+                files: payload.fileChanges.files,
+                // Bug 根因：该条件对象随后与 headerRow 展开合并，TS 会把字面量扩宽为
+                // string，导致 CLI 启动前构建无法满足 TurnFileChangeSummary 契约。
+                state: "active" as const,
+              },
+            }
+          : {};
+      if (isMainTurn || "fileChanges" in fileChanges) {
         deltas.push({
           op: "row.upserted",
           row: {
             ...headerRow,
-            fileChanges: {
-              additions: payload.fileChanges.additions,
-              deletions: payload.fileChanges.deletions,
-              files: payload.fileChanges.files,
-              state: "active",
-            },
+            ...fileChanges,
+            // Bug 根因：Renderer 观察 running 快照的时机不可靠，continuous 可合并更新，
+            // replayable 也可能首次恢复即终态。单 Turn token 必须在权威事件投影中累计。
+            ...(isMainTurn
+              ? { outputTokens: (headerRow.outputTokens ?? 0) + (usage.outputTokens ?? 0) }
+              : {}),
           },
         });
       }
     }
     if (!isMainTurn) return [...deltas, ...retryClearDeltas];
-    const usage = payload.usage as ModelUsage;
     const usedTokens = getModelUsageContextTokens(usage) ?? 0;
     this.contextWindowState.usedTokens = usedTokens;
     const maxTokens = payload.contextWindow ?? this.contextWindowState.maxTokens;
@@ -4698,11 +6369,11 @@ export class ProductProjection {
           verifications: [],
           iterations: [],
         };
-        return [{ op: "state.updated", patch: this.goalPatch(goal) }];
+        return [{ op: "state.updated", patch: { goal } }];
       }
       case "cleared": {
         if (!this.snapshot.goal) return [];
-        return [{ op: "state.updated", patch: this.goalPatch(null) }];
+        return [{ op: "state.updated", patch: { goal: null } }];
       }
       default: {
         // status_updated / run_started / run_finished / usage_accounted / summary_updated：
@@ -4729,7 +6400,7 @@ export class ProductProjection {
         ) {
           return [];
         }
-        return [{ op: "state.updated", patch: this.goalPatch(nextGoal) }];
+        return [{ op: "state.updated", patch: { goal: nextGoal } }];
       }
     }
   }
@@ -4952,7 +6623,7 @@ export class ProductProjection {
             nextGoal,
             heldQueue,
           )
-        : this.goalPatch(nextGoal),
+        : { goal: nextGoal },
     });
     return deltas;
   }
@@ -5019,68 +6690,74 @@ export class ProductProjection {
     return [{ op: "row.appended", row }];
   }
 
+  // ── worktree marker（受管 worktree 创建结果，docs/git/worktree.md §6.6.4）──
+
+  private onWorktreeCreated(event: SessionEvent): ConversationDelta[] {
+    const payload = event.payload as WorktreeCreatedPayload;
+    if (this.turnHeaderRowIdByTurnId.size === 0) {
+      this.pendingWorktreeCreated = { event, payload };
+      return [];
+    }
+    return [
+      {
+        op: "row.appended",
+        row: this.worktreeCreatedRow(event, this.turnIdOf(event), payload, "turnTailBoundary"),
+      },
+    ];
+  }
+
+  private worktreeCreatedRow(
+    event: SessionEvent,
+    turnId: string,
+    payload: WorktreeCreatedPayload,
+    lane: "lightBoundary" | "turnTailBoundary",
+  ): TimelineMarkerRow {
+    return {
+      ...this.rowBase(event, turnId, `worktree-created:${payload.path}`),
+      kind: "timelineMarker",
+      lane,
+      marker: {
+        type: "worktreeCreated",
+        path: payload.path,
+        sha: payload.sha,
+        ref: payload.ref,
+        output: payload.output,
+      },
+    };
+  }
+
   // ── 内部工具 ──
 
-  // goal 传 undefined = 不动 goal；传 null/对象 = 随本 patch 一并替换（availability 同源派生）。
+  // goal 传 undefined = 不动 goal；传 null/对象 = 随本 patch 一并替换。
   // queue 传 undefined = 不动 queue；held 派生（heldQueueInputRequiresChoice）依赖
-  // queue.items.length + autoDrain，所以任何 control/goal/queue 变化都从同一处重算 A 区。
+  // queue.items.length + autoDrain，所以 control/queue 变化时同步重算 inputRouting。
+  // availability 不在这里算：它在物化时从本事件归约后的完整状态派生（materializeCommandRowActions）。
   private controlPatch(
     control: Partial<SessionControl>,
     goal?: GoalState | null,
     queue?: ConversationSnapshot["queue"],
   ): StatePatch {
     const next: SessionControl = { ...this.snapshot.control, ...control };
-    const nextGoal = goal === undefined ? this.snapshot.goal : goal;
-    const nextQueue = queue ?? this.snapshot.queue;
-    const context = {
-      phase: next.phase,
-      goalStatus: nextGoal?.status ?? null,
-      // compacting 不是独立 phase（封闭枚举），从 activeWorks 派生。
-      compacting: next.activeWorks.some((work) => work.kind === "compact"),
-      goalVerifying: next.activeWorks.some((work) => work.kind === "goalVerifier"),
-      queueLength: nextQueue.items.length,
-      autoDrain: nextQueue.autoDrain,
-    };
+    const context = availabilityContextOf({
+      control: next,
+      goal: goal === undefined ? this.snapshot.goal : goal,
+      queue: queue ?? this.snapshot.queue,
+      pendingInteractions: this.snapshot.pendingInteractions,
+    });
     return {
       control: next,
       ...(goal === undefined ? {} : { goal }),
       ...(queue === undefined ? {} : { queue }),
-      availability: computeAvailability(context),
       inputRouting: computeInputRouting(context, this.snapshot.config.followupMode),
     };
   }
 
-  // goal 单独变化时的 patch（availability 与 goal 同源，phase/activeWorks 不变）。
-  private goalPatch(goal: GoalState | null): StatePatch {
-    return {
-      goal,
-      availability: computeAvailability(this.deriveContext({ goal })),
-    };
-  }
-
-  // queue 单独变化时的 patch：queue 长度/autoDrain 影响 held 派生 → 同步重算 A 区。
+  // queue 单独变化时的 patch：queue 长度/autoDrain 影响 held 派生 → 同步重算 inputRouting。
   private queuePatch(queue: ConversationSnapshot["queue"]): StatePatch {
-    const context = this.deriveContext({ queue });
+    const context = availabilityContextOf({ ...this.snapshot, queue });
     return {
       queue,
-      availability: computeAvailability(context),
       inputRouting: computeInputRouting(context, this.snapshot.config.followupMode),
-    };
-  }
-
-  private deriveContext(overrides: {
-    goal?: GoalState | null;
-    queue?: ConversationSnapshot["queue"];
-  }) {
-    const goal = overrides.goal === undefined ? this.snapshot.goal : overrides.goal;
-    const queue = overrides.queue ?? this.snapshot.queue;
-    return {
-      phase: this.snapshot.control.phase,
-      goalStatus: goal?.status ?? null,
-      compacting: this.snapshot.control.activeWorks.some((work) => work.kind === "compact"),
-      goalVerifying: this.snapshot.control.activeWorks.some((work) => work.kind === "goalVerifier"),
-      queueLength: queue.items.length,
-      autoDrain: queue.autoDrain,
     };
   }
 
@@ -5089,6 +6766,11 @@ export class ProductProjection {
     state: "completedSuccess" | "completedInterrupted" | "failed",
     activeMs?: number,
     historyRoundCount?: number,
+    highspeedTiming?: {
+      modelDurationMs: number;
+      toolDurationMs: number;
+      otherDurationMs: number;
+    },
   ): ConversationDelta[] {
     const row = this.turnHeaderForEvent(event);
     if (!row) return [];
@@ -5101,6 +6783,7 @@ export class ProductProjection {
           state,
           endedAt,
           ...(activeMs !== undefined ? { activeMs } : {}),
+          ...highspeedTiming,
           ...(historyRoundCount !== undefined ? { historyRoundCount } : {}),
           ...(row.workSegments
             ? {
@@ -5110,6 +6793,60 @@ export class ProductProjection {
         },
       },
     ];
+  }
+
+  private recordHighspeedToolStarted(turnId: string, toolCallId: string, startedAt: number): void {
+    const intervals = this.highspeedToolIntervalsByTurnId.get(turnId) ?? new Map();
+    intervals.set(toolCallId, { startedAt });
+    this.highspeedToolIntervalsByTurnId.set(turnId, intervals);
+  }
+
+  private recordHighspeedToolEnded(
+    turnId: string,
+    toolCallId: string,
+    endedAt: number,
+    durationMs?: number,
+  ): void {
+    const intervals = this.highspeedToolIntervalsByTurnId.get(turnId) ?? new Map();
+    const existing = intervals.get(toolCallId);
+    const startedAt = existing?.startedAt ?? Math.max(0, endedAt - Math.max(0, durationMs ?? 0));
+    intervals.set(toolCallId, {
+      startedAt,
+      endedAt: Math.max(
+        startedAt,
+        existing && durationMs !== undefined ? startedAt + durationMs : endedAt,
+      ),
+    });
+    this.highspeedToolIntervalsByTurnId.set(turnId, intervals);
+  }
+
+  private highspeedTimingForTurn(
+    turnId: string,
+    activeMs?: number,
+  ): { modelDurationMs: number; toolDurationMs: number; otherDurationMs: number } | undefined {
+    const modelDurationMs = this.highspeedModelDurationByTurnId.get(turnId);
+    const intervals = this.highspeedToolIntervalsByTurnId.get(turnId);
+    if (modelDurationMs === undefined && intervals === undefined) return undefined;
+    const sorted = [...(intervals?.values() ?? [])]
+      .filter((interval) => interval.endedAt !== undefined)
+      .sort((left, right) => left.startedAt - right.startedAt);
+    let toolDurationMs = 0;
+    let unionEnd = -1;
+    for (const interval of sorted) {
+      const start = Math.max(0, interval.startedAt);
+      const end = Math.max(start, interval.endedAt ?? start);
+      if (start > unionEnd) toolDurationMs += end - start;
+      else if (end > unionEnd) toolDurationMs += end - unionEnd;
+      unionEnd = Math.max(unionEnd, end);
+    }
+    const model = Math.max(0, modelDurationMs ?? 0);
+    const otherDurationMs = Math.max(
+      0,
+      (activeMs ?? model + toolDurationMs) - model - toolDurationMs,
+    );
+    this.highspeedModelDurationByTurnId.delete(turnId);
+    this.highspeedToolIntervalsByTurnId.delete(turnId);
+    return { modelDurationMs: model, toolDurationMs, otherDurationMs };
   }
 
   private openGuidedWorkSegment(event: SessionEvent, triggerEntityId: string): ConversationDelta[] {
@@ -5253,7 +6990,8 @@ export class ProductProjection {
     deltas: readonly ConversationDelta[],
   ): void {
     if (deltas.some((delta) => delta.op === "row.removed")) {
-      this.rowIndexById = new Map(
+      // 重建的索引直接用 TransactionalMap：之后的原子事件共享它，而不是先退回普通 Map 再复制一次。
+      this.rowIndexById = new TransactionalMap<number, number>(
         this.snapshot.rows.window.map((row, index) => [row.rowId, index]),
       );
       return;

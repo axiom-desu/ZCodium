@@ -2,12 +2,15 @@
 import { access, lstat, mkdir, readFile, readdir, rm, writeFile } from "node:fs/promises";
 import { basename, dirname, isAbsolute, join, relative, resolve } from "node:path";
 import {
+  BUILT_IN_MODEL_DEFAULTS_REVISION,
   createAgentStateId,
   createPluginAgentStateId,
+  parseBuiltInModelInheritParent,
   parsePluginSubagentModelSelectionOverrides,
   DEFAULT_ENABLED_OFFICIAL_PLUGIN_IDS,
   ZCODE_OFFICIAL_PLUGIN_MARKETPLACE_ID,
   modelSelectionSchema,
+  type SubagentRuntimeConfig,
   type AgentCreateParams,
   type AgentDeleteParams,
   type AgentDiagnostic,
@@ -18,6 +21,7 @@ import {
   type AgentsListResult,
   type BuiltInSubagentModelOverrideParams,
   type BuiltInSubagentModelSelectionOverrides,
+  type BuiltInSubagentName,
   type PluginSubagentModelOverrideParams,
   type PluginSubagentModelSelectionOverrides,
   type SubAgentConfig,
@@ -43,10 +47,16 @@ import {
 } from "@zcode/shared/node";
 import { createServiceLogger } from "#src/logger/serviceLogger.js";
 
+import { createSubagentRuntimeConfigCache } from "./subagentRuntimeConfig.js";
+
 const subagentLogger = createServiceLogger("subagents");
 
 interface AgentsStateFile {
+  /** 内置模型默认值修订标记；缺失时由存储迁移清空一次内置覆盖。 */
+  builtInModelDefaultsRevision?: number;
   builtInModelSelectionOverrides: BuiltInSubagentModelSelectionOverrides;
+  /** 选了「跟随主模型」的内置 agent；与 builtInModelSelectionOverrides 互斥。 */
+  builtInModelInheritParent: BuiltInSubagentName[];
   pluginAgentModelSelectionOverrides: PluginSubagentModelSelectionOverrides;
   disabledAgentIds: string[];
   // 仅供旧版本回滚保留；新版存在选择字段后，禁止再从这两个字段恢复覆盖。
@@ -81,6 +91,8 @@ interface PluginAgentDiscovery {
 }
 
 const BUILT_IN_AGENT_NAMES = new Set(["general-purpose", "Explore"]);
+/** 保留名比较用：落盘文件名会转小写，所以任何大小写写法都算同一个保留名。 */
+const BUILT_IN_AGENT_NAMES_LOWERCASE = new Set([...BUILT_IN_AGENT_NAMES].map((n) => n.toLowerCase()));
 const PLUGIN_MANIFEST_PATHS = [
   join(".zcode-plugin", "plugin.json"),
   join(".claude-plugin", "plugin.json"),
@@ -89,6 +101,7 @@ const PLUGIN_MANIFEST_PATHS = [
 
 function createBuiltInAgents(
   modelSelectionOverrides: BuiltInSubagentModelSelectionOverrides = {},
+  inheritParent: readonly BuiltInSubagentName[] = [],
 ): AgentSummary[] {
   const generalPurposeOverride = modelSelectionOverrides["general-purpose"];
   const exploreOverride = modelSelectionOverrides.Explore;
@@ -107,6 +120,7 @@ function createBuiltInAgents(
       injectAgentsMd: true,
       modelSelection: generalPurposeOverride,
       modelSelectionOverride: generalPurposeOverride,
+      ...(inheritParent.includes("general-purpose") ? { inheritParentModel: true } : {}),
       systemPrompt: "",
       tools: ["*"],
       path: "built-in:general-purpose",
@@ -127,6 +141,7 @@ function createBuiltInAgents(
       injectAgentsMd: false,
       modelSelection: exploreOverride,
       modelSelectionOverride: exploreOverride,
+      ...(inheritParent.includes("Explore") ? { inheritParentModel: true } : {}),
       systemPrompt: "",
       tools: ["Bash", "Glob", "Grep", "Read", "WebFetch", "WebSearch", "TodoWrite"],
       path: "built-in:Explore",
@@ -140,7 +155,10 @@ function createBuiltInAgents(
 
 function emptyAgentsState(): AgentsStateFile {
   return {
+    // 新建文件直接带修订标记，否则下次迁移会把用户刚存的内置选择当作旧覆盖清掉。
+    builtInModelDefaultsRevision: BUILT_IN_MODEL_DEFAULTS_REVISION,
     builtInModelSelectionOverrides: {},
+    builtInModelInheritParent: [],
     pluginAgentModelSelectionOverrides: {},
     disabledAgentIds: [],
   };
@@ -156,11 +174,16 @@ async function exists(path: string): Promise<boolean> {
 }
 
 async function readAgentStateFile(options?: SubagentsServiceOptions): Promise<AgentsStateFile> {
-  await migrateSubagentStateFile(await resolveSubagentStateFile(options));
+  return readAgentStateAtPath(await resolveSubagentStateFile(options));
+}
+
+async function readAgentStateAtPath(stateFile: string): Promise<AgentsStateFile> {
+  await migrateSubagentStateFile(stateFile);
   try {
-    const raw = await readFile(await resolveSubagentStateFile(options), "utf-8");
+    const raw = await readFile(stateFile, "utf-8");
     const parsed = JSON.parse(raw) as {
       builtInModelSelectionOverrides?: unknown;
+      builtInModelInheritParent?: unknown;
       pluginAgentModelSelectionOverrides?: unknown;
       builtInModelOverrides?: unknown;
       builtInThoughtLevelOverrides?: unknown;
@@ -170,6 +193,10 @@ async function readAgentStateFile(options?: SubagentsServiceOptions): Promise<Ag
     return {
       ...parsed,
       builtInModelSelectionOverrides: selections,
+      // 与具体覆盖互斥；两者同时出现（手改文件）时以具体模型为准，列表里不保留重复来源。
+      builtInModelInheritParent: parseBuiltInModelInheritParent(
+        parsed.builtInModelInheritParent,
+      ).filter((name) => !selections[name]),
       pluginAgentModelSelectionOverrides: parsePluginSubagentModelSelectionOverrides(
         parsed.pluginAgentModelSelectionOverrides,
       ),
@@ -179,8 +206,11 @@ async function readAgentStateFile(options?: SubagentsServiceOptions): Promise<Ag
           )
         : [],
     };
-  } catch {
-    return emptyAgentsState();
+  } catch (error) {
+    // 文件缺失/损坏沿用既有空覆盖语义；IO 失败不能伪装为空配置并重新启用已禁用 agent。
+    if (error instanceof SyntaxError || (error as NodeJS.ErrnoException).code === "ENOENT")
+      return emptyAgentsState();
+    throw error;
   }
 }
 
@@ -247,7 +277,10 @@ async function discoverFileAgents(params: {
   return agents;
 }
 
-async function collectAgentMarkdownPaths(rootPath: string): Promise<string[]> {
+export async function collectAgentMarkdownPaths(
+  rootPath: string,
+  recursive = false,
+): Promise<string[]> {
   if (!(await exists(rootPath))) {
     return [];
   }
@@ -262,7 +295,8 @@ async function collectAgentMarkdownPaths(rootPath: string): Promise<string[]> {
   for (const entry of entries) {
     const entryPath = join(rootPath, entry.name);
     if (entry.isDirectory()) {
-      result.push(...(await collectAgentMarkdownPaths(entryPath)));
+      // 自定义 profile 只支持第一层；插件保留已有递归发现规则。
+      if (recursive) result.push(...(await collectAgentMarkdownPaths(entryPath, true)));
       continue;
     }
     if (entry.isFile() && /\.(md|markdown)$/iu.test(entry.name)) {
@@ -474,7 +508,7 @@ function isInstalledPluginRecord(value: unknown): value is InstalledPluginRecord
 async function collectPluginAgentMarkdownPaths(rootPath: string): Promise<string[]> {
   const manifest = await readPluginManifest(rootPath);
   const roots = collectPluginAgentRoots(rootPath, manifest?.agents);
-  const paths = await Promise.all(roots.map((root) => collectAgentMarkdownPaths(root)));
+  const paths = await Promise.all(roots.map((root) => collectAgentMarkdownPaths(root, true)));
   return paths.flat().sort((left, right) => left.localeCompare(right));
 }
 
@@ -528,7 +562,8 @@ function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
 }
 
-function normalizeBuiltInSelectionOverrides(
+/** 内置覆盖的正式读取规则：每项单独校验，非法项丢弃。数据同步按同一规则读取两端。 */
+export function normalizeBuiltInSelectionOverrides(
   structured: unknown,
 ): BuiltInSubagentModelSelectionOverrides {
   const result: BuiltInSubagentModelSelectionOverrides = {};
@@ -541,26 +576,58 @@ function normalizeBuiltInSelectionOverrides(
 }
 
 export function createSubagentsService(options?: SubagentsServiceOptions): ISubagentsService & {
-  /** Host 启动 Agent 前的一次性存储导入，不暴露为 Renderer RPC。 */
-  prepareRuntimeState(): Promise<void>;
+  /** Host 启动/重启 Agent 前准备配置，不暴露为 Renderer RPC。 */
+  prepareRuntimeState(workspace?: {
+    workspacePath: string;
+    workspaceIdentity?: string;
+  }): Promise<void>;
+  readRuntimeConfig(workspace: {
+    workspacePath: string;
+    workspaceIdentity?: string;
+  }): Promise<SubagentRuntimeConfig>;
+  disposeAll(): void;
 } {
   let writeQueue = Promise.resolve();
+  let disposed = false;
   const storageOptions: SubagentsServiceOptions = {
     homeDir: options?.homeDir,
   };
 
-  return {
-    async prepareRuntimeState() {
-      const markdownMigration = await migrateUserSubagentMarkdown(
-        await resolveUserSubagentRoot(storageOptions),
-      );
-      for (const failure of markdownMigration.failures)
-        subagentLogger.warn(undefined, "用户 Subagent Markdown 迁移失败，保留原文件", failure);
-      const runImport = async () =>
-        migrateSubagentStateFile(await resolveSubagentStateFile(storageOptions));
-      const queued = writeQueue.then(runImport, runImport);
-      writeQueue = queued.catch(() => {});
-      await queued;
+  const runtimeConfig = createSubagentRuntimeConfigCache({
+    readUserRoot: () => resolveUserSubagentRoot(storageOptions),
+    readStatePath: () => resolveSubagentStateFile(storageOptions),
+    readState: readAgentStateAtPath,
+  });
+  function enqueue<T>(run: () => Promise<T>): Promise<T> {
+    const queued = writeQueue.then(run, run);
+    writeQueue = queued.then(
+      () => {},
+      () => {},
+    );
+    return queued;
+  }
+  function mutate<T>(run: () => Promise<T>): Promise<T> {
+    return enqueue(async () => {
+      if (disposed) throw new Error("Subagents service is disposed");
+      return run();
+    });
+  }
+  const service = {
+    readRuntimeConfig: runtimeConfig.read,
+    disposeAll() {
+      disposed = true;
+      runtimeConfig.dispose();
+    },
+    async prepareRuntimeState(workspace?: { workspacePath: string; workspaceIdentity?: string }) {
+      return enqueue(async () => {
+        const markdownMigration = await migrateUserSubagentMarkdown(
+          await resolveUserSubagentRoot(storageOptions),
+        );
+        for (const failure of markdownMigration.failures)
+          subagentLogger.warn(undefined, "用户 Subagent Markdown 迁移失败，保留原文件", failure);
+        // state 的迁移由缓存读取入口统一执行，IO 失败同样发布回退，不能提前阻断 CLI 启动。
+        await runtimeConfig.prepare(workspace);
+      });
     },
 
     async list(params: {
@@ -584,7 +651,10 @@ export function createSubagentsService(options?: SubagentsServiceOptions): ISuba
           });
       }
       const state = await readAgentStateFile(storageOptions);
-      const builtInAgents = createBuiltInAgents(state.builtInModelSelectionOverrides);
+      const builtInAgents = createBuiltInAgents(
+        state.builtInModelSelectionOverrides,
+        state.builtInModelInheritParent,
+      );
       const fileAgents = await discoverFileAgents({
         diagnostics,
         includeUserAgents: capability.userScopeAvailable,
@@ -642,9 +712,7 @@ export function createSubagentsService(options?: SubagentsServiceOptions): ISuba
         await writeAgentStateFile(state, storageOptions);
       };
 
-      const queued = writeQueue.then(runUpdate, runUpdate);
-      writeQueue = queued.catch(() => {});
-      await queued;
+      await mutate(runUpdate);
     },
 
     async setBuiltInModelOverride(params: BuiltInSubagentModelOverrideParams): Promise<void> {
@@ -654,23 +722,26 @@ export function createSubagentsService(options?: SubagentsServiceOptions): ISuba
           ...state.builtInModelSelectionOverrides,
         };
         const modelSelection = normalizeSubagentModelSelection(params.modelSelection);
+        // 三种状态一次写入：具体模型、跟随主模型、默认（两者都清），覆盖与继承列表互斥。
+        const inherit = new Set(state.builtInModelInheritParent);
+        inherit.delete(params.agentName);
         if (modelSelection) {
           builtInModelSelectionOverrides[params.agentName] = modelSelection;
         } else {
           delete builtInModelSelectionOverrides[params.agentName];
+          if (params.inheritParentModel) inherit.add(params.agentName);
         }
         await writeAgentStateFile(
           {
             ...state,
             builtInModelSelectionOverrides,
+            builtInModelInheritParent: parseBuiltInModelInheritParent([...inherit]),
           },
           storageOptions,
         );
       };
 
-      const queued = writeQueue.then(runUpdate, runUpdate);
-      writeQueue = queued.catch(() => {});
-      await queued;
+      await mutate(runUpdate);
     },
 
     async setPluginAgentModelOverride(params: PluginSubagentModelOverrideParams): Promise<void> {
@@ -687,9 +758,7 @@ export function createSubagentsService(options?: SubagentsServiceOptions): ISuba
           storageOptions,
         );
       };
-      const queued = writeQueue.then(runUpdate, runUpdate);
-      writeQueue = queued.catch(() => {});
-      await queued;
+      await mutate(runUpdate);
     },
 
     async getPrimaryUserAgentsDirectory(_params: { provider: ZCodeProvider }): Promise<{
@@ -761,6 +830,12 @@ export function createSubagentsService(options?: SubagentsServiceOptions): ISuba
       await writeAgentStateFile(state, storageOptions);
     },
   };
+  return {
+    ...service,
+    createAgent: (params: AgentCreateParams) => mutate(() => service.createAgent(params)),
+    updateAgent: (params: AgentUpdateParams) => mutate(() => service.updateAgent(params)),
+    deleteAgent: (params: AgentDeleteParams) => mutate(() => service.deleteAgent(params)),
+  };
 }
 
 function validateUserAgentConfig(config: SubAgentConfig): void {
@@ -783,8 +858,12 @@ function validateUserAgentConfig(config: SubAgentConfig): void {
 }
 
 function assertNotBuiltInName(name: string): void {
-  if (BUILT_IN_AGENT_NAMES.has(name.trim())) {
-    throw new Error(`Agent name "${name.trim()}" is reserved by a built-in agent`);
+  // 落盘文件名是 name.trim().toLowerCase()（见 createAgent / updateAgent 的 filePath），运行时调用标识也跟着它走。
+  // 旧实现只做大小写敏感比较，于是 "explore" / "General-Purpose" / "EXPLORE" 能绕过保留名校验，
+  // 写出 explore.md / general-purpose.md，与内置子智能体撞标识。比较时两边都转小写。
+  const trimmed = name.trim();
+  if (BUILT_IN_AGENT_NAMES_LOWERCASE.has(trimmed.toLowerCase())) {
+    throw new Error(`Agent name "${trimmed}" is reserved by a built-in agent`);
   }
 }
 
@@ -803,7 +882,7 @@ async function migrateDisabledAgentId(
   }
   disabledSet.delete(previousAgentId);
   disabledSet.add(nextAgentId);
-  await writeAgentStateFile(
+  return writeAgentStateFile(
     {
       ...state,
       disabledAgentIds: [...disabledSet].sort(),

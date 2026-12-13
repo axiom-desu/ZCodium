@@ -1,0 +1,44 @@
+{
+  "version": 1,
+  "caseName": "conversation-session-v4-goal",
+  "spec": "./test/e2e/conversation-session/goals/conversation-session-v4-goal.test.ts",
+  "providerFixtures": [
+    "./test/e2e/fixtures/upstream/common.json",
+    "./test/e2e/fixtures/upstream/conversation-session/conversation-session-v4-goal.json"
+  ],
+  "fileFixtures": [],
+  "requests": [
+    {
+      "id": "v4-goal-title",
+      "description": "E2E_V4_GOAL_SEED 首发的 case-local 标题生成响应。",
+      "kind": "common",
+      "source": "synthetic",
+      "timingPolicy": "fast-text",
+      "syntheticReason": "E2E_V4_GOAL_SEED 首发会触发默认 title sidecar；固定 case-local 标题响应，避免 default replay 回退 legacy provider-basic，并用该首发 marker 隔离跨 case 匹配。"
+    },
+    {
+      "id": "v4-goal-seed",
+      "description": "M4 /goal 门禁：首轮固定回复，建立可设目标的 session。",
+      "kind": "main",
+      "source": "synthetic",
+      "timingPolicy": "fast-text",
+      "syntheticReason": "goal slash 需要一个已存在 session；首轮文案固定。"
+    },
+    {
+      "id": "v4-goal-edited-to-text",
+      "description": "Goal replacement executes a normal prompt with no removed goal context.",
+      "kind": "main",
+      "source": "synthetic",
+      "timingPolicy": "fast-text",
+      "syntheticReason": "Check the goal is cleared when editing its creating user turn into text."
+    },
+    {
+      "id": "v4-goal-continuation-slow",
+      "description": "M4 /goal continuation 首个输出投影后挂起，由真实暂停操作中止请求。",
+      "kind": "main",
+      "source": "synthetic",
+      "timingPolicy": "controlled-stream",
+      "syntheticReason": "首个输出新增行会递增 revision；先等待输出投影，再在显式关卡内验证暂停 ACK 与 paused，避免固定慢流的竞争窗口。"
+    }
+  ]
+}

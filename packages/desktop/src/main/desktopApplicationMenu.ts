@@ -4,6 +4,7 @@ import {
   desktopMenuMessageIds,
   getDesktopMenuMessage,
   isValidShortcutBinding,
+  resolveLocaleFromLanguageTag,
   ZCODE_ENV,
   ZCODE_PRODUCT_FLAVOR,
   type DesktopCommandId,
@@ -21,7 +22,8 @@ import {
   HELP_TOGGLE_DEV_TOOLS_MENU_ID,
 } from "./desktopCommandHandlers.js";
 
-const HELP_ZCODE_ENDPOINT_PRODUCTION_MENU_ID = "help.zcode-endpoint.production";
+export const HELP_ZCODE_ENDPOINT_PRODUCTION_MENU_ID = "help.zcode-endpoint.production";
+export const HELP_ZCODE_ENDPOINT_TEST_MENU_ID = "help.zcode-endpoint.test";
 
 export function getDesktopMenuLabel(
   locale: Locale,
@@ -34,7 +36,8 @@ export function resolveSystemApplicationLocale(): Locale {
   // macOS 系统语言为中文时，Electron app.getLocale() 仍可能返回 en-US；
   // 优先读取系统首选语言列表，避免 System default 被误解析成英文。
   const systemLocale = app.getPreferredSystemLanguages?.()[0] ?? app.getLocale();
-  return systemLocale.toLowerCase().startsWith("zh") ? "zh-CN" : "en-US";
+  // 「跟随系统」映射与手机 App 一致，规则见 resolveLocaleFromLanguageTag；没有对应界面语言的走 en-US。
+  return resolveLocaleFromLanguageTag(systemLocale);
 }
 
 export function updateZCodeStdioTapDevMenuState() {
@@ -304,6 +307,14 @@ function buildApplicationMenuTemplate(options: {
                       void options.executeDesktopCommand(
                         DesktopCommandIds.SetZCodeEndpointProduction,
                       ),
+                  },
+                  {
+                    id: HELP_ZCODE_ENDPOINT_TEST_MENU_ID,
+                    label: getLabel(desktopMenuMessageIds.helpZCodeEndpointTest),
+                    type: "radio" as const,
+                    checked: options.zcodeEndpointSelection === "test",
+                    click: () =>
+                      void options.executeDesktopCommand(DesktopCommandIds.SetZCodeEndpointTest),
                   },
                   { type: "separator" as const },
                   {

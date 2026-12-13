@@ -27,6 +27,12 @@ export const parseGlobalArgs = (argv: string[]) =>
       "browser-executable": {
         type: "string",
       },
+      "browser-state": {
+        type: "string",
+      },
+      "no-browser-state": {
+        type: "boolean",
+      },
       prompt: {
         short: "p",
         type: "string",
@@ -61,6 +67,9 @@ export const parseGlobalArgs = (argv: string[]) =>
         short: "f",
         type: "boolean",
       },
+      "toolsearch-mode": { type: "string" },
+      "total-tokens-reminder": { type: "string" },
+      "agent-always-background": { type: "string" },
       "force-mcs": {
         type: "boolean",
       },
@@ -81,7 +90,10 @@ export const parseGlobalArgs = (argv: string[]) =>
       surface: {
         type: "string",
       },
-
+      "workflow-mode": {
+        type: "string",
+      },
+      // `zcode plugins` 子命令旗标：strict 解析器要求
       // 在全局注册，run.ts 收集后透传给 plugins-command，不污染其他命令的选项语义。
       all: {
         short: "a",

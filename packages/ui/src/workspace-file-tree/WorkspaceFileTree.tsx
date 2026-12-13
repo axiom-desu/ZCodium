@@ -1,3 +1,4 @@
+import { SidebarNativeTooltip, ControlHintTooltip } from "@/ControlHintTooltip.js";
 /* eslint-disable max-lines -- WorkspaceFileTree 需要集中编排数据、虚拟列表、吸顶和入口操作状态。 */
 import {
   useCallback,
@@ -29,13 +30,14 @@ import {
   DropdownMenuTrigger,
 } from "@/components/ui/dropdown-menu.js";
 import { toast } from "@/components/ui/toast.js";
-import { ControlHintTooltip } from "@/ControlHintTooltip.js";
 import { usePlatform } from "@/hooks/usePlatform.js";
+import { useSettings } from "@/hooks/useSettingService.js";
+import { useBaseWorkspaceServices } from "@/hooks/useWorkspaceServices.js";
 import { useZCodeIntl } from "@/i18n/IntlProvider.js";
 import {
   TID_WORKSPACE_FILE_TREE_PANEL,
   TID_WORKSPACE_FILE_TREE_REFRESH_BUTTON,
-} from "@zcode/shared";
+} from "@zcode/shared/test-ids";
 import {
   areWorkspaceFilePathsEqual,
   createCodeViewerSourceForWorkspaceFile,
@@ -64,10 +66,7 @@ import {
   useWorkspaceFileSearchIndex,
   useWorkspaceFileSearchResults,
 } from "@/workspace-file-tree/useWorkspaceFileSearchIndex.js";
-import {
-  WORKSPACE_FILE_TREE_MASK_OFFSET_PROPERTY,
-  WorkspaceFileTreeList,
-} from "@/workspace-file-tree/WorkspaceFileTreeList.js";
+import { WorkspaceFileTreeList } from "@/workspace-file-tree/WorkspaceFileTreeList.js";
 import { WorkspaceFileTreeStickyFolders } from "@/workspace-file-tree/WorkspaceFileTreeStickyFolders.js";
 import {
   createWorkspaceFileTreeRowsFromSearchEntries,
@@ -78,7 +77,7 @@ import type {
   WorkspaceFileTreeStickyFolderItem,
 } from "@/workspace-file-tree/types.js";
 
-function getWorkspaceFileTreeDirectoryLoadDepth(
+export function getWorkspaceFileTreeDirectoryLoadDepth(
   workspacePath: string,
   directoryPath: string,
 ): number {
@@ -99,9 +98,10 @@ export function WorkspaceFileTree({
   onOpenPreview,
 }: WorkspaceFileTreeProps) {
   const { intl } = useZCodeIntl();
+  // HTML 单击打开方式是本机界面偏好；远端 workspace 下也读本机设置。
+  const { settings: localSettings } = useSettings({ services: useBaseWorkspaceServices() });
   const platform = usePlatform();
   const scrollRef = useRef<HTMLDivElement | null>(null);
-  const listRef = useRef<HTMLDivElement | null>(null);
   const pendingActivePreviewRevealPathRef = useRef<string | null>(null);
   const pendingSearchDirectoryRevealPathRef = useRef<string | null>(null);
   const [selectedPath, setSelectedPath] = useState<string | null>(null);
@@ -109,15 +109,6 @@ export function WorkspaceFileTree({
   const [showChangedOnly, setShowChangedOnly] = useState(false);
   const [showScrollBottomMask, setShowScrollBottomMask] = useState(false);
   const [hasScrollableFileTree, setHasScrollableFileTree] = useState(false);
-  const handleListRef = useCallback((node: HTMLDivElement | null) => {
-    listRef.current = node;
-    if (node) {
-      node.style.setProperty(
-        WORKSPACE_FILE_TREE_MASK_OFFSET_PROPERTY,
-        `${scrollRef.current?.scrollTop ?? 0}px`,
-      );
-    }
-  }, []);
   const treeData = useWorkspaceFileTreeData({
     workspacePath,
     workspaceIdentity,
@@ -226,7 +217,7 @@ export function WorkspaceFileTree({
       return;
     }
     lastNonBlockingRootErrorRef.current = errorMessage;
-    // 根目录已有缓存时，刷新失败只能作为非阻塞提示；阻塞错误页会把保留的旧文件树隐藏掉。
+    // Bugfix: 根目录已有缓存时，刷新失败只能作为非阻塞提示；阻塞错误页会把保留的旧文件树隐藏掉。
     toast(`${intl.formatMessage({ id: "workspaceFileTree.readFailed" })}: ${errorMessage}`);
   }, [intl, rootError, rootLoaded]);
   const gitStatusLabelByStatus = useMemo<Record<WorkspaceFileGitStatus, string>>(
@@ -362,12 +353,6 @@ export function WorkspaceFileTree({
     }
     const contentNode = scrollNode.firstElementChild;
     const updateScrollMask = () => {
-      // virtualizer 的 scrollOffset 需要经过 React 重渲染，拖拽滚动条时
-      // mask 会落后一帧。原生 scroll 回调直接更新 CSS 变量，与浏览器滚动同步绘制。
-      listRef.current?.style.setProperty(
-        WORKSPACE_FILE_TREE_MASK_OFFSET_PROPERTY,
-        `${scrollNode.scrollTop}px`,
-      );
       const hasOverflow = scrollNode.scrollHeight > scrollNode.clientHeight + 1;
       const isAtBottom =
         scrollNode.scrollTop + scrollNode.clientHeight >= scrollNode.scrollHeight - 1;
@@ -468,10 +453,13 @@ export function WorkspaceFileTree({
       if (row.type !== "directory") {
         return;
       }
+      const representedPaths = row.compactedPaths ?? [row.path];
       treeData.setExpandedPaths((current) => {
         const next = new Set(current);
-        if (next.has(row.path)) {
-          for (const path of row.compactedPaths ?? [row.path]) {
+        // 懒加载合并后可能只有前段路径已展开；只查末段会让首次折叠变成补加展开标记。
+        // 与行展示使用相同的组成路径，并在更新函数内读取最新集合，避免旧渲染状态干扰切换。
+        if (representedPaths.some((path) => current.has(path))) {
+          for (const path of representedPaths) {
             next.delete(path);
           }
           return next;
@@ -597,10 +585,12 @@ export function WorkspaceFileTree({
     getPathLeaf(workspacePath) ||
     intl.formatMessage({ id: "workspaceFileTree.title" });
   const editorState = {
+    workspaceRemoteSessionId,
     canOpenLocalFileManager,
     installedEditors: availableEditors,
     isRemoteWorkspaceFileTree,
     remoteTarget,
+    htmlClickOpensBrowser: localSettings?.fileTreeHtmlClickOpensBrowser === true,
   };
 
   return (
@@ -608,21 +598,25 @@ export function WorkspaceFileTree({
       className="flex h-full min-h-0 flex-col text-foreground"
       data-testid={TID_WORKSPACE_FILE_TREE_PANEL}
     >
-      <div className="px-2 pb-3 pt-3">
-        <Button
-          type="button"
-          variant="ghost"
-          size="lg"
-          className="w-full justify-start gap-2 rounded-xl px-2.5 text-foreground-subtle hover:bg-surface-hover hover:text-foreground"
-          onClick={onClose}
-        >
-          <ArrowLeft className="size-4 shrink-0" />
-          <span className="min-w-0 truncate">
-            {intl.formatMessage({ id: "workspaceFileTree.backToTasks" })}
-          </span>
-        </Button>
-      </div>
-      <div className="flex shrink-0 items-center px-2 pb-2">
+      {onClose ? (
+        <div className="px-2 pb-3 pt-3">
+          <Button
+            type="button"
+            variant="ghost"
+            size="lg"
+            className="w-full justify-start gap-2 rounded-xl px-2.5 text-foreground-subtle hover:bg-surface-hover hover:text-foreground"
+            onClick={onClose}
+          >
+            <ArrowLeft className="size-4 shrink-0" />
+            <span className="min-w-0 truncate">
+              {intl.formatMessage({ id: "workspaceFileTree.backToTasks" })}
+            </span>
+          </Button>
+        </div>
+      ) : (
+        <div className="h-2 shrink-0" />
+      )}
+      <div className="flex shrink-0 items-center gap-1 px-2 pb-2">
         <div className="relative min-w-0 flex-1">
           <Search className="pointer-events-none absolute left-2 top-1/2 size-3.5 -translate-y-1/2 text-foreground-subtlest" />
           <Input
@@ -639,21 +633,23 @@ export function WorkspaceFileTree({
             onChange={(event) => setFileSearchQuery(event.currentTarget.value)}
           />
           {fileSearchQuery.length > 0 ? (
-            <Button
-              type="button"
-              variant="ghost"
-              size="icon-xs"
-              className="absolute right-1 top-1/2 -translate-y-1/2 text-foreground-subtlest hover:bg-surface-hover hover:text-foreground"
-              aria-label={intl.formatMessage({
-                id: "workspaceFileTree.clearSearch",
-              })}
-              title={intl.formatMessage({
-                id: "workspaceFileTree.clearSearch",
-              })}
-              onClick={() => setFileSearchQuery("")}
-            >
-              <X className="size-3" />
-            </Button>
+            <SidebarNativeTooltip>
+              <Button
+                type="button"
+                variant="ghost"
+                size="icon-xs"
+                className="absolute right-1 top-1/2 -translate-y-1/2 text-foreground-subtlest hover:bg-surface-hover hover:text-foreground"
+                aria-label={intl.formatMessage({
+                  id: "workspaceFileTree.clearSearch",
+                })}
+                title={intl.formatMessage({
+                  id: "workspaceFileTree.clearSearch",
+                })}
+                onClick={() => setFileSearchQuery("")}
+              >
+                <X className="size-3" />
+              </Button>
+            </SidebarNativeTooltip>
           ) : null}
         </div>
       </div>
@@ -665,16 +661,18 @@ export function WorkspaceFileTree({
         </div>
         <DropdownMenu>
           <DropdownMenuTrigger asChild>
-            <Button
-              type="button"
-              variant="ghost"
-              size="icon-sm"
-              className="text-foreground-subtle hover:bg-surface-hover hover:text-foreground"
-              aria-label={intl.formatMessage({ id: "common.more" })}
-              title={intl.formatMessage({ id: "common.more" })}
-            >
-              <Ellipsis className="size-3.5" />
-            </Button>
+            <SidebarNativeTooltip>
+              <Button
+                type="button"
+                variant="ghost"
+                size="icon-sm"
+                className="text-foreground-subtle hover:bg-surface-hover hover:text-foreground"
+                aria-label={intl.formatMessage({ id: "common.more" })}
+                title={intl.formatMessage({ id: "common.more" })}
+              >
+                <Ellipsis className="size-3.5" />
+              </Button>
+            </SidebarNativeTooltip>
           </DropdownMenuTrigger>
           <DropdownMenuContent align="end" className="w-48">
             <DropdownMenuItem
@@ -763,8 +761,6 @@ export function WorkspaceFileTree({
             }
             rows={visibleRows}
             virtualItems={virtualItems}
-            listRef={handleListRef}
-            stickyFolderCount={stickyFolderItems.length}
             totalSize={rowVirtualizer.getTotalSize()}
             emptyTitle={intl.formatMessage({
               id: hasActiveFileTreeFilter
@@ -792,7 +788,7 @@ export function WorkspaceFileTree({
   );
 }
 
-function getWorkspaceFileTreeBlockingRootError({
+export function getWorkspaceFileTreeBlockingRootError({
   rootLoaded,
   rootError,
 }: {

@@ -1,14 +1,14 @@
 "use client";
 
 import { createMermaidPlugin, type MermaidConfig } from "@streamdown/mermaid";
-import { Loader2Icon } from "lucide-react";
+import { LoaderCircle } from "lucide-react";
 import type { HTMLAttributes } from "react";
 import { useEffect, useId, useMemo, useState } from "react";
 import { cn } from "@/components/lib/utils.js";
 import { useZCodeIntl } from "@/i18n/IntlProvider.js";
 import { logger } from "@/logger.js";
 import type { Theme } from "@/useTheme.js";
-import { resolveTheme } from "@/useTheme.js";
+import { useResolvedTheme } from "@/useTheme.js";
 
 type MermaidRenderState =
   | {
@@ -156,9 +156,13 @@ function createMermaidConfig(resolvedTheme: "light" | "dark"): MermaidConfig {
     "--color-border",
     resolvedTheme === "dark" ? "#3f3f46" : "#d4d4d8",
   );
+  const rootStyle =
+    typeof document === "undefined" ? null : getComputedStyle(document.documentElement);
 
   return {
-    fontFamily: "ui-sans-serif, system-ui, sans-serif",
+    fontFamily:
+      rootStyle?.getPropertyValue("--font-sans").trim() || "ui-sans-serif, system-ui, sans-serif",
+    htmlLabels: false,
     securityLevel: "strict",
     startOnLoad: false,
     suppressErrorRendering: true,
@@ -167,10 +171,15 @@ function createMermaidConfig(resolvedTheme: "light" | "dark"): MermaidConfig {
       actorBkg: background,
       actorBorder: border,
       actorTextColor: text,
-      background,
+      background: "transparent",
+      clusterBkg: surface,
+      clusterBorder: border,
+      edgeLabelBackground: resolveCssColor("--color-background", background),
+      fontSize: rootStyle?.getPropertyValue("--text-ui-base").trim() || "14px",
       lineColor: subtleText,
-      mainBkg: background,
+      mainBkg: surface,
       nodeBorder: border,
+      nodeTextColor: text,
       noteBkgColor: accent,
       noteTextColor: text,
       primaryBorderColor: border,
@@ -186,38 +195,16 @@ function createMermaidConfig(resolvedTheme: "light" | "dark"): MermaidConfig {
       tertiaryTextColor: text,
       textColor: text,
     },
+    // 默认边标签会从主色派生底色，与宿主表面不一致；只调整图表内默认样式，
+    // 不使用 !important 覆盖源码的 style / classDef，也不改写菱形、圆形等节点。
+    themeCSS: `
+      .node text, .edgeLabel text { font-weight: 500; }
+      .node rect.basic:not([rx]) { rx: var(--radius-md); ry: var(--radius-md); }
+      .edgeLabel rect { opacity: 1; rx: var(--radius-sm); ry: var(--radius-sm); }
+      .edge-thickness-normal { stroke-width: 1px; }
+      .flowchart-link { stroke-linecap: round; stroke-linejoin: round; }
+    `,
   };
-}
-
-function resolveBrowserTheme(theme: Theme): "light" | "dark" {
-  if (typeof window === "undefined") {
-    return theme === "dark" || theme === "zai-dark" ? "dark" : "light";
-  }
-
-  return resolveTheme(theme);
-}
-
-function useSystemThemeRevision(theme: Theme): number {
-  const [revision, setRevision] = useState(0);
-
-  useEffect(() => {
-    if (theme !== "system" || typeof window === "undefined") {
-      return;
-    }
-
-    const mediaQuery = window.matchMedia("(prefers-color-scheme: dark)");
-    const handleChange = () => setRevision((current) => current + 1);
-
-    if (typeof mediaQuery.addEventListener === "function") {
-      mediaQuery.addEventListener("change", handleChange);
-      return () => mediaQuery.removeEventListener("change", handleChange);
-    }
-
-    mediaQuery.addListener(handleChange);
-    return () => mediaQuery.removeListener(handleChange);
-  }, [theme]);
-
-  return revision;
 }
 
 function normalizeMermaidRenderError(error: unknown): string {
@@ -233,11 +220,11 @@ export function MermaidBlock({
   ...props
 }: MermaidBlockProps) {
   const { intl } = useZCodeIntl();
-  const systemThemeRevision = useSystemThemeRevision(theme);
   const renderIdPrefix = useId().replace(/[^a-zA-Z0-9_-]/g, "");
   const trimmedCode = code.trim();
-  const resolvedTheme = resolveBrowserTheme(theme);
-  const themeKey = `${theme}:${resolvedTheme}:${systemThemeRevision}`;
+  // 系统外观订阅统一走 useResolvedTheme，系统切换时 resolvedTheme 变化即触发重新渲染。
+  const resolvedTheme = useResolvedTheme(theme);
+  const themeKey = `${theme}:${resolvedTheme}`;
   const mermaidConfig = useMemo(
     () => createMermaidConfig(resolvedTheme),
     [resolvedTheme, themeKey],
@@ -262,7 +249,8 @@ export function MermaidBlock({
     }
 
     setRenderState({ status: "loading" });
-    onPreviewSvgChange?.(null);
+    // 换肤重画期间不清空预览图：清空会让已打开的大图卸载再淡入（看起来像闪一下关掉又打开）。
+    // 旧图保留到新图画好后原地替换；渲染失败、退回纯文本时仍会清空。
     const renderId = `zcode-mermaid-${renderIdPrefix}-${hashMermaidCode(renderKey)}`;
 
     void enqueueMermaidRender(async () => {
@@ -291,20 +279,19 @@ export function MermaidBlock({
 
     return () => {
       cancelled = true;
-      onPreviewSvgChange?.(null);
     };
   }, [intl, mermaidConfig, onPreviewSvgChange, renderIdPrefix, renderKey, trimmedCode]);
 
   return (
     <div
-      className={cn("group/mermaid relative min-h-32 w-full bg-card", className)}
+      className={cn("group/mermaid relative min-h-32 w-full", className)}
       data-mermaid-block=""
       {...props}
     >
       <div className="max-h-[420px] overflow-auto p-3 text-foreground">
         {renderState.status === "loading" ? (
           <div className="flex min-h-28 items-center justify-center gap-2 text-foreground-subtle text-ui-base">
-            <Loader2Icon className="size-4 animate-spin" />
+            <LoaderCircle className="size-4 animate-spin" />
             <span>{intl.formatMessage({ id: "codeBlock.mermaid.loading" })}</span>
           </div>
         ) : null}
@@ -316,7 +303,7 @@ export function MermaidBlock({
         {renderState.status === "ready" ? (
           <div
             aria-label={intl.formatMessage({ id: "codeBlock.mermaid.ariaLabel" })}
-            className="flex min-h-28 min-w-max items-center justify-center [&_svg]:h-auto [&_svg]:max-w-none"
+            className="flex min-h-28 min-w-0 items-center justify-center select-text [&_svg]:h-auto [&_svg]:max-w-full"
             dangerouslySetInnerHTML={{ __html: renderState.svg }}
             onDoubleClick={onOpenPreview}
             role="img"

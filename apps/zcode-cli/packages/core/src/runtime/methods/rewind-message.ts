@@ -21,6 +21,7 @@ import type {
   TurnId,
   WorkspaceCheckpointArtifact,
 } from "../deps.js";
+import type { SessionRevert, TargetChangedPayload } from "@zcode/contracts";
 import {
   activeSuffixMessageIdsForRewind,
   buildMessageRewindEvaluationItems,
@@ -28,6 +29,7 @@ import {
   formatUnavailableRewindResponse,
   formatWorkspaceRewindNoticeBody,
   getLatestActiveSessionMessageId,
+  isHiddenReminderMessage,
   isTurnCancellationError,
   selectCheckpointForMessage,
   selectCheckpointsForMessages,
@@ -392,6 +394,8 @@ type ConversationRewindPlan =
       kind: "available";
       persistedMessages: MessageWithParts[];
       removedTurnIds: string[];
+      removedMessageIds: string[];
+      removedGoal?: MessageWithParts;
       rewindId: string;
     }
   | {
@@ -523,6 +527,26 @@ async function buildConversationRewindPlan(
     };
   }
 
+  const removedMessages = activeMessages.slice(targetIndex);
+  // A Goal created by a removed user input is branch state. Check atomic restore
+  // capability while planning, before cancelling tasks or applying a cascade workspace rewind.
+  const removedGoal = removedMessages.find(
+    (message) =>
+      message.info.role === "user" &&
+      (
+        (message.info.metadata?.conversationInputIntent ?? message.info.metadata?.inputIntent) as
+          | { kind?: string }
+          | undefined
+      )?.kind === "sendGoalCommand",
+  );
+  if (removedGoal && !this.sessionStore.commitConversationRewind) {
+    return {
+      kind: "unavailable",
+      reason: "goal_rewind_requires_atomic_target_restore",
+      rewindId,
+    };
+  }
+
   return {
     evaluation,
     branchCutAfterMessageId: persistedMessages.at(-1)!.info.id as MessageId,
@@ -530,11 +554,11 @@ async function buildConversationRewindPlan(
     keptMessages: activeMessages.slice(0, targetIndex),
     kind: "available",
     persistedMessages,
-    removedTurnIds: activeMessages
-      .slice(targetIndex)
-      .flatMap((message) =>
-        message.info.anchor?.turnId ? [String(message.info.anchor.turnId)] : [],
-      ),
+    removedGoal,
+    removedMessageIds: removedMessages.map((message) => String(message.info.id)),
+    removedTurnIds: removedMessages.flatMap((message) =>
+      message.info.anchor?.turnId ? [String(message.info.anchor.turnId)] : [],
+    ),
     rewindId,
   };
 }
@@ -557,26 +581,76 @@ async function applyConversationRewindPlan(
     keptMessages,
     persistedMessages,
     removedTurnIds,
+    removedMessageIds,
+    removedGoal,
     rewindId,
   } = options.plan;
   await cancelRemovedBranchBackgroundTasks.call(this, {
     removedTurnIds,
     traceContext: options.traceContext,
   });
-  await this.sessionStore!.setRevert({
-    sessionID: this.sessionId,
-    revert: {
-      // 只保存 target/created 无法在连续编辑或重启后还原旧 rewind 前缀。
-      // keptMessageIDs 保存的是本次 rewind 前 active branch 的保留前缀，避免旧分支重新浮出。
-      keptMessageIDs: keptMessages.map((message) => message.info.id as MessageId),
-      branchCutAfterMessageID: branchCutAfterMessageId,
-      branchGeneration,
-      messageID: keptMessages.at(-1)?.info.id ?? options.targetMessageId,
-      kind: "conversation_rewind",
-      scope: RewindScope.Conversation,
-      targetMessageID: options.targetMessageId,
-    },
-  });
+  const revert: SessionRevert = {
+    // 只保存 target/created 无法在连续编辑或重启后还原旧 rewind 前缀。
+    // keptMessageIDs 保存的是本次 rewind 前 active branch 的保留前缀，避免旧分支重新浮出。
+    keptMessageIDs: keptMessages.map((message) => message.info.id as MessageId),
+    branchCutAfterMessageID: branchCutAfterMessageId,
+    branchGeneration,
+    messageID: keptMessages.at(-1)?.info.id ?? options.targetMessageId,
+    kind: "conversation_rewind",
+    scope: RewindScope.Conversation,
+    targetMessageID: options.targetMessageId,
+  };
+  // A Goal created by a removed user input is branch state, not a surviving session setting.
+  // New inputs carry their exact pre-goal anchor. Old inputs use a stable retained boundary;
+  // if even that is absent, clear the removed goal instead of inventing a previous one.
+  if (removedGoal) {
+    const boundary =
+      removedGoal.info.anchor?.goalBoundary ??
+      keptMessages.findLast(
+        (message) => message.info.role === "assistant" && message.info.anchor?.goalBoundary,
+      )?.info.anchor?.goalBoundary;
+    // Legacy live journals may still contain the exact previousTarget at the goal set event.
+    const journal = removedGoal.info.anchor?.goalBoundary
+      ? []
+      : await this.eventStore.getEvents(this.sessionId);
+    const startIndex = journal.findIndex(
+      (event) =>
+        event.type === SessionEventType.TurnStarted &&
+        (event.payload as { messageId?: string }).messageId === removedGoal.info.id,
+    );
+    const goalSet =
+      startIndex < 0
+        ? undefined
+        : journal
+            .slice(startIndex + 1)
+            .find(
+              (event) =>
+                event.type === SessionEventType.TurnStarted ||
+                (event.type === SessionEventType.TargetChanged &&
+                  (event.payload as TargetChangedPayload).action === "set"),
+            );
+    const previous =
+      goalSet?.type === SessionEventType.TargetChanged
+        ? (goalSet.payload as TargetChangedPayload).previousTarget
+        : undefined;
+    const restoreGoal =
+      previous !== undefined ? previous : boundary?.kind === "snapshot" ? boundary.target : null;
+    const previousTarget = await this.sessionStore!.readTarget({ sessionID: this.sessionId });
+    const restored = await this.sessionStore!.commitConversationRewind!({
+      sessionID: this.sessionId,
+      revert,
+      restoreGoal,
+    });
+    await this.recordTargetChanged({
+      action: restored ? "set" : "cleared",
+      source: "runtime",
+      target: restored,
+      previousTarget,
+      traceContext: options.traceContext,
+    });
+  } else {
+    await this.sessionStore!.setRevert({ sessionID: this.sessionId, revert });
+  }
   this.branchGeneration = branchGeneration;
   this.runtimeTaskRegistry.setActiveBranchGeneration?.(branchGeneration);
 
@@ -598,6 +672,8 @@ async function applyConversationRewindPlan(
       compactBoundaryId: evaluation.compactBoundaryId,
       branchCutAfterMessageId,
       branchGeneration,
+      // 完整 child 身份可能没有投影行；用已提交分支的实际后缀证明哪些来源被撤销。
+      removedMessageIds,
       reason: evaluation.reason,
     },
     options.traceContext,
@@ -699,6 +775,8 @@ async function rebuildConversationDerivedState(
   await hydrateReadFileStateFromSession({
     messages: options.persistedMessages,
     readFileState: this.readFileState,
+    // rewind 不重新加载 context：保留会话开始写入的 MEMORY.md 记录。
+    retainContextSeeds: true,
     workingDirectory: this.workingDirectory,
     workspaceRoot: this.workspaceRoot,
     ...branchOptions,
@@ -728,13 +806,13 @@ async function rebuildConversationDerivedState(
     activeMessages,
     persistedMessages: options.persistedMessages,
   });
-  this.turnNumber = activeMessages.filter(
-    (message) => message.info.role === "user" && !message.info.summary,
-  ).length;
+  this.turnNumber = activeMessages.filter(isRewindableUserPrompt).length;
   this.currentTurnFileChanges = new Map();
   this.autoCompactConsecutiveFailures = 0;
 }
 
+// 修复原因：隐藏提醒写在用户输入与 assistant 之间。assistant 锚点回溯停在它上面，旧输入留在历史里；
+// turnNumber 也把它算成一轮，冷恢复比 live 大。它不是对话消息，两处都跳过。
 function isRewindableUserPrompt(message: MessageWithParts): boolean {
-  return message.info.role === "user" && !message.info.summary;
+  return message.info.role === "user" && !message.info.summary && !isHiddenReminderMessage(message);
 }

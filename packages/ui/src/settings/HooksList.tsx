@@ -1,5 +1,5 @@
 import type { ReactNode } from "react";
-import { Anchor, Download, ShieldCheck } from "lucide-react";
+import { Anchor, CircleAlert, Download, ShieldCheck } from "lucide-react";
 import type { Hook, PluginHookDetail, PluginScope } from "@zcode/shared";
 import { Badge } from "@/components/ui/badge.js";
 import { Button } from "@/components/ui/button.js";
@@ -27,7 +27,7 @@ type HookSection =
   | { kind: "legacy"; title: "Legacy"; count: number; hooks: Hook[] }
   | { kind: "plugin"; title: string; pluginId: string; count: number; hooks: PluginHookRow[] };
 
-function groupHookSections(
+export function groupHookSections(
   editableHooks: Hook[],
   compatibilityHooks: Hook[],
   pluginHooks: PluginHookRow[],
@@ -46,9 +46,7 @@ function groupHookSections(
     const key = hook.pluginId || hook.pluginName.trim().toLocaleLowerCase();
     pluginGroups.set(key, [...(pluginGroups.get(key) ?? []), hook]);
   }
-  for (const [, hooks] of [...pluginGroups.entries()].sort(([left], [right]) =>
-    left.localeCompare(right),
-  )) {
+  for (const [, hooks] of [...pluginGroups.entries()].sort(([left], [right]) => left.localeCompare(right))) {
     sections.push({
       kind: "plugin",
       pluginId: hooks[0]?.pluginId ?? "",
@@ -162,11 +160,7 @@ export function HooksList({
                           onTrust={onTrust}
                         />
                       ) : (
-                        <CompatibilityHookRow
-                          hook={hook}
-                          busy={operatingHookId === hook.id}
-                          onImport={onImport}
-                        />
+                        <CompatibilityHookRow hook={hook} busy={operatingHookId === hook.id} onImport={onImport} />
                       )}
                     </div>
                   ))}
@@ -214,9 +208,7 @@ function HookItemFrame({
       )}
       <div className="min-w-0">{children}</div>
       {actions ? (
-        <div className="col-start-2 flex shrink-0 items-center justify-end gap-2 sm:col-start-auto">
-          {actions}
-        </div>
+        <div className="col-start-2 flex shrink-0 items-center justify-end gap-2 sm:col-start-auto">{actions}</div>
       ) : null}
     </div>
   );
@@ -271,17 +263,19 @@ function ConfiguredHookRow({
       onEdit={busy || readOnly ? undefined : () => onEdit(hook)}
       actions={
         <>
-          {requiresTrust && onTrust ? (
+          {/* workspace-hook-trust（D24）：入口脚本不存在或无法读取时没有可审核的内容，
+              不提供信任按钮，只说明原因；Switch 仍按未信任锁定关闭。 */}
+          {hook.workspaceHook?.scriptUnavailable ? (
+            <Badge variant="secondary" className="text-foreground-subtle">
+              {intl.formatMessage({ id: "settings.hooks.review.scriptUnavailable" })}
+            </Badge>
+          ) : requiresTrust && onTrust ? (
             <Button
               type="button"
               variant="outline"
               size="sm"
               disabled={busy || trusting || !trustActionAvailable}
-              title={
-                trustActionAvailable
-                  ? undefined
-                  : intl.formatMessage({ id: "settings.hooks.review.unavailable" })
-              }
+              title={trustActionAvailable ? undefined : intl.formatMessage({ id: "settings.hooks.review.unavailable" })}
               onClick={(event) => {
                 event.stopPropagation();
                 void onTrust(hook);
@@ -305,6 +299,19 @@ function ConfiguredHookRow({
       }
     >
       <HookContent event={hook.event} command={[hook.command, ...(hook.args ?? [])].join(" ")} />
+      {/* ZP-20261110-06 复测：识别不到入口脚本时信任只覆盖声明文本，脚本被替换不会要求重新信任；
+          信任前后都提示，让用户授权时看得到这个差异（spec §12.9 未绑定提示）。 */}
+      {hook.workspaceHook?.scriptUnbound ? (
+        <p
+          data-testid="workspace-hook-unbound-notice"
+          className="mt-1 flex items-start gap-1.5 text-ui-sm text-foreground-subtle"
+        >
+          <CircleAlert className="mt-0.5 size-3.5 shrink-0 text-warning" aria-hidden="true" />
+          <span className="min-w-0 break-words">
+            {intl.formatMessage({ id: "settings.hooks.review.scriptUnbound" })}
+          </span>
+        </p>
+      ) : null}
     </HookItemFrame>
   );
 }

@@ -15,10 +15,7 @@ import type {
   RuntimeBackgroundStopTarget,
   TypedRuntimeBackgroundStopTarget,
 } from "./background-stop-types.js";
-import type {
-  RuntimeTaskSnapshot,
-  RuntimeTaskType,
-} from "../../runtime-task/registry.js";
+import type { RuntimeTaskSnapshot, RuntimeTaskType } from "../../runtime-task/registry.js";
 import {
   hasRunningBackgroundRuntimeTask,
   isTerminalRuntimeTask,
@@ -40,6 +37,23 @@ export type {
  */
 export function hasRunningBackgroundTasks(this: AgentRuntimeInternal): boolean {
   return hasRunningBackgroundRuntimeTask(this.runtimeTaskRegistry);
+}
+
+/**
+ * 本 runtime 实例的登记表里是否有该任务的记录，任何状态都算有；SendMessage 冷恢复失败后写回的占位快照不算。
+ *
+ * 子代理目录查询用它区分「父会话当前 runtime 有这个任务的活事实」和「没有」。没有包括进程重启，也包括
+ * 同一进程里会话 runtime 被常驻池回收后重建：两种情况下这个任务都不可能还在跑（回收的前提就是没有在跑的
+ * 后台任务）。只读登记表，不看事件归约出的父投影：投影可能暂时不全，登记表在启动时同步登记、早于启动回执。
+ * 终态记录也算有：收尾先认领终态、后写结果文件，这段时间不能改按文件里的旧状态判断。
+ *
+ * 占位快照要排除。修复原因（2026-11-24，终审）：冷恢复失败时 runner 把按 metadata.json 重建的终态快照写回
+ * 登记表（subagent/runner.ts 的 settleSubagentSetupFailure），本实例并没有启动或恢复它，也没有它的任何事件。
+ * 原来只要登记表里有记录就不算遗留，这个 Agent 不再去读 metadata.json，停在工具调用上的又显示成 running。
+ */
+export function hasRuntimeTask(this: AgentRuntimeInternal, taskId: string): boolean {
+  const task = this.runtimeTaskRegistry.get(taskId);
+  return task !== undefined && task.restoredFromRunMetadata !== true;
 }
 
 export async function cancelBackgroundTask(
@@ -77,6 +91,23 @@ export async function stopBackgroundTask(
   options: RuntimeBackgroundStopOptions,
 ): Promise<RuntimeBackgroundStopResult> {
   const traceContext = options.traceContext ?? this.rootTraceContext;
+  if (options.expectedExecutionId !== undefined) {
+    // 胶囊能力不能从历史投影恢复；父 runtime 先证明归属，子代理 owner 在提交时再次校验执行身份。
+    const task = this.runtimeTaskRegistry.get(taskId);
+    if (!task || task.parentSessionId !== this.sessionId || task.type !== "local_agent") {
+      return { ok: false, reason: "background_task_not_found", taskId };
+    }
+    if (task.executionId !== options.expectedExecutionId || isTerminalRuntimeTask(task)) {
+      return { ok: false, reason: "background_task_not_running", taskId, status: task.status };
+    }
+    return stopLocalAgentBackgroundTask.call(this, {
+      currentStatus: task.status,
+      existing: undefined,
+      registryTask: task,
+      taskId,
+      taskType: "local_agent",
+    }, options.initiator, options.expectedExecutionId);
+  }
   const target = await resolveBackgroundStopTarget.call(this, taskId);
   if (!target) {
     return {
@@ -110,7 +141,7 @@ export async function stopBackgroundTask(
   }
 
   if (target.taskType === "local_agent") {
-    return stopLocalAgentBackgroundTask.call(this, target);
+    return stopLocalAgentBackgroundTask.call(this, target, options.initiator);
   }
 
   if (target.taskType === "local_bash") {
@@ -153,10 +184,13 @@ async function resolveBackgroundStopTarget(
 }
 
 function isTerminalBackgroundStopTarget(target: RuntimeBackgroundStopTarget): boolean {
-  return (
-    (target.registryTask ? isTerminalRuntimeTask(target.registryTask) : false) ||
-    isTerminalBackgroundTaskInfoStatus(target.existing?.status)
-  );
+  // registry 里有这个任务就只看 registry：它是进程内的活状态，写后台任务事件的地方都先改它或按它当前的状态写，
+  // 后台任务表只会落后。
+  // 修复原因（2026-11-20）：上一次运行在表里有一项时，SendMessage 恢复准备期间这一项还是上一次运行的终态，registry
+  // 已是恢复的这次执行；原来两边有一边是终态就当作已结束，TaskStop 返回 not running，rewind 和闲时任务收尾当作
+  // 已停止，恢复的执行照常运行。
+  if (target.registryTask) return isTerminalRuntimeTask(target.registryTask);
+  return isTerminalBackgroundTaskInfoStatus(target.existing?.status);
 }
 
 function isTypedBackgroundStopTarget(
@@ -180,11 +214,25 @@ function unsupportedBackgroundStopResult(
 async function stopLocalAgentBackgroundTask(
   this: AgentRuntimeInternal,
   target: TypedRuntimeBackgroundStopTarget,
+  initiator: RuntimeBackgroundStopOptions["initiator"],
+  expectedExecutionId?: string,
 ): Promise<RuntimeBackgroundStopResult> {
   if (!this.subagentPort?.stopTask) {
     return unsupportedBackgroundStopResult(target);
   }
-  const snapshot = await this.subagentPort.stopTask(target.taskId);
+  // 停止者随停止请求传给 subagent：killed 通知据此写 "by ZCode" / "by user" / 不写。
+  const snapshot = await this.subagentPort.stopTask(target.taskId, {
+    initiator,
+    ...(expectedExecutionId !== undefined ? { expectedExecutionId } : {}),
+  });
+  if (expectedExecutionId !== undefined && snapshot?.status !== "killed") {
+    return {
+      ok: false,
+      reason: "background_task_not_running",
+      taskId: target.taskId,
+      status: snapshot?.status,
+    };
+  }
   if (!snapshot) {
     return {
       ok: false,
@@ -293,29 +341,32 @@ async function stopLocalBashBackgroundTask(
 
 export async function cancelRunningRuntimeBackgroundTasks(
   this: AgentRuntimeInternal,
-  input: { reason: "subagent_cancelled"; traceContext?: TraceContext },
+  input: { reason: "subagent_cancelled" | "session_closed"; traceContext?: TraceContext },
 ): Promise<void> {
-  if (this.config.taskType !== "subagent_child") return;
+  if (input.reason !== "session_closed" && this.config.taskType !== "subagent_child") return;
   const traceContext = input.traceContext ?? this.rootTraceContext;
   const tasks = Object.values(this.runtimeTaskRegistry.all()).filter(
     (task) =>
-      task.type === "local_bash" &&
-      task.isBackgrounded === true &&
-      task.status === "running",
+      task.type === "local_bash" && task.isBackgrounded === true && task.status === "running",
   );
 
-  for (const task of tasks) {
-    this.logger?.info?.("Cancelling subagent background task during runtime cleanup", {
-      ...traceContextToLogContext(traceContext),
-      event: "runtime.background_task.cleanup_cancel",
-      module: "core.runtime",
-      reason: input.reason,
-      taskId: task.taskId,
-    });
-    await this.stopBackgroundTask(task.taskId, {
-      traceContext,
-    });
-  }
+  const results = await Promise.allSettled(
+    tasks.map(async (task) => {
+      this.logger?.info?.("Cancelling background task during runtime cleanup", {
+        ...traceContextToLogContext(traceContext),
+        event: "runtime.background_task.cleanup_cancel",
+        module: "core.runtime",
+        reason: input.reason,
+        taskId: task.taskId,
+      });
+      await this.stopBackgroundTask(task.taskId, {
+        traceContext,
+      });
+    }),
+  );
+  // 某个取消失败也要等其他任务完成收尾，否则上层会提前关闭共享存储和执行器。
+  const errors = results.flatMap((result) => (result.status === "rejected" ? [result.reason] : []));
+  if (errors.length) throw new AggregateError(errors, "Background tasks cleanup failed");
 }
 
 export function buildBackgroundTaskPayload(
@@ -396,8 +447,7 @@ export function buildBackgroundTaskPayload(
 function backgroundInfoFromRuntimeTask(task: RuntimeTaskSnapshot): BackgroundTaskInfo {
   return {
     taskId: task.taskId,
-    toolCallId:
-      typeof task.parentToolCallId === "string" ? task.parentToolCallId : undefined,
+    toolCallId: typeof task.parentToolCallId === "string" ? task.parentToolCallId : undefined,
     toolName: toolNameFromRuntimeTaskType(task.type),
     cancellable: task.status === "running",
     command: commandFromRuntimeTask(task, undefined),
@@ -457,9 +507,7 @@ function toolNameFromRuntimeTaskType(type: RuntimeTaskType): string {
   }
 }
 
-function isTerminalBackgroundTaskInfoStatus(
-  status: BackgroundTaskInfoStatus | undefined,
-): boolean {
+function isTerminalBackgroundTaskInfoStatus(status: BackgroundTaskInfoStatus | undefined): boolean {
   return Boolean(status && status !== "running");
 }
 

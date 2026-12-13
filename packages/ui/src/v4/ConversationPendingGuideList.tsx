@@ -38,7 +38,11 @@ function ConversationPendingGuideListImpl({
 
   if (rows.length === 0) return null;
   return (
-    <div data-v4-pending-guide-list="true" className="flex flex-col gap-5 pt-5">
+    // 待引导消息绕过普通轮容器，也需复用正文留白，避免气泡与输入框边缘不齐。
+    <div
+      data-v4-pending-guide-list="true"
+      className="flex flex-col gap-5 px-[var(--v4-message-inline-padding,8px)] pt-5"
+    >
       {rows.map((row) => (
         <ConversationTurnRow
           key={row.sourceCommandId}
