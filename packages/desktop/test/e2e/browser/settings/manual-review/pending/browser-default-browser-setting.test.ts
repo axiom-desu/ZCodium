@@ -21,6 +21,7 @@ import {
 } from "#e2e/helpers/desktop-app";
 import { prepareConversationE2E, waitForToastContaining } from "#e2e/helpers/conversation-session";
 import { reloadElectronSessionPreservingBrowserProfile } from "#e2e/helpers/e2e-electron-reload";
+import { resolveE2ERuntimePath } from "#e2e/helpers/e2e-runtime-paths";
 import { sel } from "#e2e/helpers/selectors";
 
 // BU-E2E-029（docs/browser-use/2026-11-18-chrome-extension-backend-spec.md §5.1/§8）：
@@ -115,13 +116,13 @@ async function expectSelected(browserChoice: DefaultBrowser): Promise<void> {
 
 async function stubExtensionMainHandlers(): Promise<void> {
   await browser.electron.execute(
-    (electron, statusChannel, pageChannel) => {
+    (electron, statusChannel, pageChannel, extensionDirectory) => {
       const state = globalThis as typeof globalThis & { __extensionsPageRequests?: string[] };
       state.__extensionsPageRequests = [];
       electron.ipcMain.removeHandler(statusChannel);
       electron.ipcMain.handle(statusChannel, () => ({
         listening: true,
-        extensionDirectory: "/tmp/zcode-e2e/browser-extension",
+        extensionDirectory,
         browsers: [],
       }));
       electron.ipcMain.removeHandler(pageChannel);
@@ -132,6 +133,9 @@ async function stubExtensionMainHandlers(): Promise<void> {
     },
     PlatformChannels.GetChromeExtensionBridgeStatus,
     PlatformChannels.OpenBrowserExtensionsPage,
+    // 桩里的扩展目录属于 Desktop E2E 运行期路径：守卫 e2eRuntimePaths.test.ts 要求落在隔离 HOME 的
+    // runtime 根下，不能写系统临时目录；路径在测试进程里算好再传进 Main。
+    resolveE2ERuntimePath("browser-extension"),
   );
 }
 

@@ -2,6 +2,7 @@
   "name": "zcode",
   "version": "4.2.0",
   "private": true,
+  "license": "Apache-2.0",
   "type": "module",
   "imports": {
     "#libreoffice/*": "./scripts/preinstalled-tools/libreoffice/*.mjs",
@@ -91,6 +92,7 @@
     "test:engineering": "vitest run --project engineering",
     "test:engineering:affected": "node scripts/run-affected-engineering-tests.mjs",
     "test:engineering-tools": "node --test scripts/test/affected-engineering-test-cli.test.mjs scripts/test/pre-push-worktree.test.mjs scripts/test/retired-app-unit-evidence.test.mjs scripts/test/e2e-remote-targets-check.test.mjs",
+    "test:ci-tools": "node --test scripts/ci/*.test.mjs",
     "check:e2e-remote-targets": "node scripts/check-e2e-remote-targets.mjs"
   },
   "dependencies": {
@@ -154,6 +156,5 @@
       "@radix-ui/react-menu@2.1.16": "patches/@radix-ui__react-menu@2.1.16.patch",
       "chokidar@4.0.3": "patches/chokidar@4.0.3.patch"
     }
-  },
-  "license": "Apache-2.0"
+  }
 }

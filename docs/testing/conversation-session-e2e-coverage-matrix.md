@@ -1,3 +1,7 @@
+> 官方账号 E2E 退役（2026-12-13）：引用 `auth-config/login`、`auth-config/session`、`coding-plan/*`、`oauth-credential-recovery` 与
+> `project-location-decrypt-recovery` spec 的行仅为历史记录；这些 spec 已随官方账号登录一起删除，
+> 对应行为在 ZCodium 中不存在，不再构成现行覆盖。
+
 > XSG01：跨类型连续摘要首版复用 TGE05 与 CUA-GROUP-09 的真实工具输入、展开与冷恢复入口。工具仍为原始行；新容器由 UI 连续片段派生。两条桌面 spec 已通过；混合类型翻滚、正文分界与深浅主题/窄屏使用确定性浏览器 fixture 验证。真实手机 replayable 的网络恢复未验。
 
 > 工具聚合退役（2026-10-27）：Explore / Terminal / Changes / CUA 父组及分组设置已移除。本文早期聚合验收记录仅为历史证据，不代表当前行为。TGE05 与 CUA-GROUP-09 已改为逐条展示和冷恢复断言，本次桌面回放通过（两条 spec，各一条 case）；手机 replayable、公开分享另验。TGE01–04、TGE06–07 退役，删除对应正式 spec；单工具状态与详情继续由通用工具用例负责。

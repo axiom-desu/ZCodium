@@ -16,4 +16,11 @@ ZCodium 不支持 Z.AI / 智谱官方账号登录或恢复，也不发起换证�
 MCP OAuth / 自托管鉴权 → 原专属 owner，不经产品账号
 ```
 
+## E2E 退役
+
+- 已删除 22 个主题即官方账号能力的 spec：`auth-config/login`（8）、`auth-config/session`（4）、`auth-config/credentials/oauth-credential-recovery`、`coding-plan`（account 3、highspeed 2、upgrade 3）、`workspace/recovery/project-location-decrypt-recovery`。对应的 `fixtures/cases/auth-config` 用例清单、时长权重，以及只被它们引用的 `login-result-telemetry.ts`、`coding-plan-upgrade-webview.ts` 一并删除。
+- 保留 `auth-config/credentials` 下 6 个凭据存储用例：手填 API Key 仍走这条存储链。它们用 OAuth 凭据做种子，下次运行前要改成手填 Key 向量。
+- 保留 `wdio.conf.ts` 仍在引用的登录 / 套餐 mock 夹具：`oauth-completion-race-fixture.ts`、`access-token-401-fixture.ts`、`coding-plan-upgrade-mock-server.ts`、`fixtures/upstream/auth-config/highspeed-owner-ui-race.json`。
+- 待分级：`conversation-session`、`settings`、`ui-shell`、`remote-control` 等目录下还有 39 个 spec 引用账号型界面（权益、highspeed、套餐导航、分享、营销触点等）。它们是否失效只能靠实际运行判定，本轮没有运行 E2E。
+
 验收：有旧凭据与全新 profile 均可在离线情况下进入工作台，不能再触发官方 OAuth 和套餐入口；旧凭据不变；BYOK 能请求测试模型；自托管鉴权与 MCP OAuth 的权限语义不变。

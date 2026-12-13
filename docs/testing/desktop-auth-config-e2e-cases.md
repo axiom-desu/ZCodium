@@ -1,5 +1,10 @@
 # Desktop Auth/Config E2E Cases
 
+> 官方账号 E2E 退役（2026-12-13）：ZCodium 不提供 Z.AI / BigModel 账号登录、会话换证与套餐购买，现行规则见 `.agents/specs/zcodium-local-account-boundary.md`。
+> `auth-config/login`、`auth-config/session`、`oauth-credential-recovery` 与 `project-location-decrypt-recovery`
+> 对应的 spec 和用例清单已删除，相关段落仅作历史记录。`auth-config/credentials` 下的凭据存储用例保留，
+> 下次运行前需把其中的 OAuth 种子改为手填 API Key。
+
 MR 凭据修复回归：`auth-config/credentials/manual-review/pending/system-credential-owner.test.ts` 增加 800,000
 字符经真实 Main/Host 往返，以及超出 UTF-8 明文边界后的正常读写断言。CLI 凭据回归
 覆盖非法回复终态、迁移文件锁释放、历史空白密钥和无系统库的受管文件密钥。

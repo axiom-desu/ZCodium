@@ -1,5 +1,8 @@
 # Coding Plan 五小时/周额度重置客户端联调规范
 
+> ZCodium 边界（2026-12-13）：本文描述的官方账号能力已随账号登录一起移除，仅作上游历史设计保留；
+> 现行规则见 `.agents/specs/zcodium-local-account-boundary.md`。
+
 ## 背景与结论
 
 客户端已具备“重置机会、手动重置、自动/运营重置完成提示”的 UI。本次接入 ZCode Server 最新重置接口，使 Personal Coding Plan 与 Team Plan 都以服务端状态为权威来源。
