@@ -1,0 +1,84 @@
+name: Desktop CI
+
+# ZCodium Exp 的 CI：检查 + Linux x64 打包（AppImage / deb，上传为 workflow artifact）。
+# 与打包独立，检查失败不阻止打包。tag 校验与 Draft release 等版本规范确定后再接。
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: desktop-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.ref_type != 'tag' }}
+
+env:
+  HUSKY: "0"
+  # 构建期固化：生产环境、不启用自动更新、不上报官方遥测端点。
+  ZCODE_ENV: production
+  ZCODE_PREVIEW_IDENTITY: "0"
+  ZCODE_AUTO_UPDATE: "0"
+  ZCODE_ARMS_RUM_ENDPOINT: ""
+  ZCODE_TELEMETRY_REPORT_ENDPOINT: ""
+  ZCODE_TARGET_OS: linux
+  ZCODE_TARGET_ARCH: x64
+  CSC_IDENTITY_AUTO_DISCOVERY: "false"
+
+jobs:
+  checks:
+    name: Checks
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/setup-workspace
+      - name: Typecheck
+        run: pnpm typecheck
+      - name: Lint
+        run: pnpm lint
+      - name: Architecture
+        run: |
+          pnpm test:architecture
+          pnpm architecture:check
+      - name: Documentation and schema contracts
+        run: |
+          pnpm docs:stale-phrases:check
+          pnpm db:schema:check
+          pnpm audit:conversation-session-coverage
+      - name: CI tools
+        run: pnpm test:ci-tools
+      - name: Engineering tests
+        run: pnpm test:engineering
+
+  package:
+    name: Package (linux x64)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/setup-workspace
+      - name: Prepare runtime assets
+        run: pnpm --filter @zcode/desktop prepare:runtime-assets
+      - name: Build desktop
+        run: pnpm --filter @zcode/desktop build:no-runtime-assets
+      - name: Package AppImage and deb
+        run: pnpm --filter @zcode/desktop exec electron-builder --config electron-builder.config.js --linux AppImage deb --x64 --publish never
+      - name: Collect installers and checksums
+        run: node scripts/ci/desktop-release.mjs collect linux x64
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7
+        with:
+          name: desktop-linux-x64
+          path: dist/release-assets/*
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 14
+
