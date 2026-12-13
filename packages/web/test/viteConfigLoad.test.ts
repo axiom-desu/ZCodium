@@ -1,7 +1,7 @@
 import { resolve } from "node:path";
-import { readFile } from "node:fs/promises";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { loadConfigFromFile } from "vite";
+import { collectRollingAppVersion } from "../../../scripts/rolling-app-version.mjs";
 
 describe("web Vite config", () => {
   afterEach(() => {
@@ -9,13 +9,11 @@ describe("web Vite config", () => {
   });
 
   it.each([undefined, "   ", " 3.12.9-beta.1 "])(
-    "构建版本使用手动值或 package 默认值：%s",
+    "构建版本使用手动值或滚动版本：%s",
     async (override) => {
       vi.stubEnv("WEB_REMOTE_FRONTEND_VERSION", override);
       const webRoot = resolve(import.meta.dirname, "..");
-      const { version } = JSON.parse(
-        await readFile(resolve(webRoot, "../../package.json"), "utf8"),
-      );
+      const { appVersion } = collectRollingAppVersion();
       const result = await loadConfigFromFile(
         { command: "build", mode: "production", isPreview: false, isSsrBuild: false },
         resolve(webRoot, "vite.config.ts"),
@@ -23,7 +21,7 @@ describe("web Vite config", () => {
         "silent",
       );
       expect(result?.config.define?.__ZCODE_VERSION__).toBe(
-        JSON.stringify(override?.trim() || version),
+        JSON.stringify(override?.trim() || appVersion),
       );
     },
   );
