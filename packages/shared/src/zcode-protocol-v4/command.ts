@@ -3,14 +3,12 @@ import { localTtftContextSchema, localTtftClockSchema } from "../localTtft.js";
 // conversation rewind 无独立命令（裁决：= editUserQuery 的 UI 入口）；
 // workspace-only 文件撤销走 applyFileRewind，不截断聊天历史。
 import { z } from "zod";
-import { DYNAMIC_WORKFLOW_MODES } from "../dynamic-workflow-feature.js";
 import { conversationRowTargetSchema, timestampSchema } from "./core.js";
 import { attachmentRefSchema } from "./attachment-ref.js";
 import { v4ConversationFileRewindPreviewResultSchema } from "./transport.js";
 import { modelSelectionSchema } from "../model-selection.js";
 import { modelExecutionSchema } from "../model-execution.js";
 import { submissionModeSchema } from "./submission.js";
-import { zcodeAutomationBotDeliveryTargetSchema } from "../bots.js";
 import {
   amendWorkflowRunSettingsPayloadSchema,
   amendWorkflowRunSettingsResultSchema,
@@ -26,7 +24,6 @@ import {
   zcodeProtocolMcpServerSchema,
 } from "../zcode-protocol/index.js";
 import { sharedContextRefSchema } from "./shared-context-ref.js";
-import { conversationInputSourceSchema } from "./input-intent.js";
 export type { SharedContextRef } from "./shared-context-ref.js";
 
 const createSessionRequestedConfigSchema = z.object({
@@ -46,10 +43,6 @@ const createSessionRequestedConfigSchema = z.object({
 export const commandPayloadSchemas = {
   // firstInput 缺省 → phase=draft 空会话；携带 → 直接 turnHeader+userInput rows。
   createSession: z.object({
-    // Host 预留归属使用稳定 ID；CLI 仍负责拒绝覆盖既有会话。
-    sessionId: z.string().min(1).optional(),
-    // ProjectService.prepareSession 冻结的附加执行目录；不是无限外部读写许可。
-    additionalDirectories: z.array(z.string().min(1)).max(256).optional(),
     workspaceId: z.string(),
     firstInput: z
       .object({
@@ -63,9 +56,12 @@ export const commandPayloadSchemas = {
     config: createSessionRequestedConfigSchema.optional(),
     // MCP 是 runtime 启动期配置，必须随 create 一次性进入 record，不能在首发后补写。
     mcpServers: z.array(zcodeProtocolMcpServerSchema).optional(),
-    // Host 下发动态工作流工具策略；mode 与布尔同行，缺席 = alwaysOn。
+    // Off-Peak 工具面 flag，与 legacy session/create 等价——V4 createSession 是桌面
+    // 新会话的实际创建路径，不透传则 OffPeakCreate/OffPeakList 永不注册。additive，
+    // 旧 CLI 的 z.object 会静默丢弃该键（fail-closed）。
+    offPeakToolEnabled: z.boolean().optional(),
+    // 动态工作流灰度 flag，与 offPeakToolEnabled 同一模式。
     dynamicWorkflowEnabled: z.boolean().optional(),
-    dynamicWorkflowMode: z.enum(DYNAMIC_WORKFLOW_MODES).optional(),
   }),
   // 父会话由 envelope.sessionId 指定；服务端从父 record 派生完整运行配置。
   // firstInput 存在时，child 创建完成后立即启动首条普通输入；缺省则保持空副屏。
@@ -92,8 +88,6 @@ export const commandPayloadSchemas = {
       // Share handover 只允许当前 session 的一个已导入上下文；完整正文由 runtime 从
       // 持久化 provenance 解析，不能随 command 从 renderer 传入。
       context_refs: z.array(sharedContextRefSchema).max(1).optional(),
-      // 插件 UI 代发（ui/message）时的来源标记；随 intent 持久化并投影到 userInput row。
-      source: conversationInputSourceSchema.optional(),
       heldQueueDisposition: z.enum(["clearQueueAndSend", "keepQueueAndSend"]).optional(),
       // 暂停队列确认框打开时看到的 queueItemId 集合。CLI 在执行 clear/keep 前校验，
       // 防止桌面/手机并发增删后把用户没确认过的新队列一并处置。
@@ -103,21 +97,29 @@ export const commandPayloadSchemas = {
       modelSelection: modelSelectionSchema.optional(),
       mode: submissionModeSchema.optional(),
       planEnabled: z.boolean().optional(),
-      // 本次执行仍使用上面的标准 Selection；这里只携带不持久化语义和 child 策略。
-      // 仅空闲时 startNow 接受，不进入普通 CommandInbox 持久队列。
+      // 本次执行仍使用上面的标准 Selection；这里只携带不持久化语义、动态鉴权和 child 策略。
+      // 仅 idle startNow 接受，防止 Secret/Ticket 进入普通 CommandInbox。
       modelExecution: modelExecutionSchema.optional(),
       automationId: z.string().min(1).optional(),
-      // Bot 来源只由 Host 注入，用于 CronCreate 在当前 turn 内读取并持久化回推地址。
-      botDeliveryTarget: zcodeAutomationBotDeliveryTargetSchema.optional(),
+      offPeakTaskId: z.string().min(1).optional(),
+      offPeakRunType: z.enum(["init", "resume"]).optional(),
       // 定时任务会话的后续用户输入也必须保持 turn-scoped 工具面隔离；不能借用
       // automationId，否则会把普通用户输入误标成一次 automation 派发。
       toolDisallowlist: z.array(z.string().min(1)).optional(),
     })
-    .strict()
     .superRefine((payload, context) => {
-      // 旧闲时哨兵不能被当成普通用户输入执行。
-      if (payload.toolDisallowlist?.includes("OffPeakCreate")) {
-        context.addIssue({ code: "custom", message: "Idle-time execution is no longer supported" });
+      if (payload.automationId && payload.offPeakTaskId) {
+        context.addIssue({
+          code: z.ZodIssueCode.custom,
+          message: "automationId and offPeakTaskId are mutually exclusive",
+        });
+      }
+      if (payload.offPeakRunType && !payload.offPeakTaskId) {
+        context.addIssue({
+          code: z.ZodIssueCode.custom,
+          message: "offPeakRunType requires offPeakTaskId",
+          path: ["offPeakRunType"],
+        });
       }
       if (payload.modelExecution && !payload.modelSelection) {
         context.addIssue({
@@ -154,8 +156,6 @@ export const commandPayloadSchemas = {
     workspaceMode: z.enum(["preserve", "rewind"]).optional(),
   }),
   retryTurn: z.object({ target: conversationRowTargetSchema }),
-  // （2026-09-12）：原 setToolWidgetState / setSessionPluginUiState 已删除——插件 UI widgetState
-  // 回退为宿主 renderer 内存保存，不再写 CLI 会话存储；模型可见信息改走 ui/update-model-context。
   setAssistantFeedback: z.object({
     target: conversationRowTargetSchema,
     feedback: z.enum(["like", "dislike"]).nullable(),
@@ -339,19 +339,6 @@ export function parseCommandEnvelope(
 ): { ok: true; envelope: CommandEnvelope } | { ok: false; error: z.ZodError } {
   const envelope = commandEnvelopeSchema.safeParse(value);
   if (!envelope.success) return { ok: false, error: envelope.error };
-  // 旧 Host 仅携带续跑 commandId 时也必须拒绝，不能退化为自配模型执行。
-  if (envelope.data.type === "sendText" && envelope.data.commandId.trim().startsWith("offpeak-")) {
-    return {
-      ok: false,
-      error: new z.ZodError([
-        {
-          code: "custom",
-          path: ["commandId"],
-          message: "Idle-time execution is no longer supported",
-        },
-      ]),
-    };
-  }
   const payload = commandPayloadSchemas[envelope.data.type].safeParse(envelope.data.payload);
   if (!payload.success) return { ok: false, error: payload.error };
   if (

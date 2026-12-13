@@ -1,35 +1,37 @@
 import type {
-  AutomationPort,
+  AgentExecutionTelemetryPort,
+  AgentTelemetryActorKind,
   BackgroundResultOriginMeta,
-  BrowserControlPort,
   CollaborationMode,
   CoordinatorResponsePort,
   DynamicWorkflowRunPort,
   DynamicWorkflowSnippetPort,
+  ModelCatalogPort,
   EmbeddedSearchBackend,
   ExecutionPort,
+  BrowserControlPort,
   ExecutionShellSelection,
+  AutomationPort,
+  OffPeakPort,
   FileSystemPort,
   HttpClientPort,
   ImageProcessorPort,
+  PdfDocumentPort,
   Logger,
   Model,
-  ModelCatalogPort,
-  PdfDocumentPort,
   PermissionBrokerPort,
   SessionEvent,
   SessionId,
   SessionModePort,
   SessionStorePort,
   SkillPort,
-  SubagentPort,
   SubagentRunOptions,
+  SubagentPort,
   ToolArtifactStorePort,
-  ToolSearchExecutionContext,
   TraceContext,
   TurnId,
-  WorkflowEscalatePort,
   WorkflowPort,
+  WorkflowEscalatePort,
   WorkflowSubmitPort,
 } from "@zcode/contracts";
 import type { HookRunner } from "../../hooks/index.js";
@@ -38,10 +40,10 @@ import type { RuntimeTaskRegistry } from "../../runtime-task/registry.js";
 import type { ToolRegistry } from "../registry.js";
 import type { ToolSchedule } from "../scheduler.js";
 import type {
-  BackgroundTaskControlPort,
   ExecutableToolCall,
   ReadFileStateMap,
   ToolBatchEvent,
+  BackgroundTaskControlPort,
   ToolExecutionResult,
   ToolRuntimeScope,
 } from "../types.js";
@@ -71,6 +73,8 @@ export type ShouldEnqueueBackgroundTaskNotification = (
 ) => boolean;
 
 export interface ToolExecutorOptions {
+  agentTelemetry?: AgentExecutionTelemetryPort;
+  agentTelemetryActorKind?: AgentTelemetryActorKind;
   registry: ToolRegistry;
   permissionService: PermissionService;
   permissionBroker?: PermissionBrokerPort;
@@ -101,6 +105,7 @@ export interface ToolExecutorOptions {
   workflowEscalatePort?: WorkflowEscalatePort;
   artifactStore?: ToolArtifactStorePort;
   automationPort?: AutomationPort;
+  offPeakPort?: OffPeakPort;
   sessionStore?: SessionStorePort;
   sessionModePort?: SessionModePort;
   workflowPort?: WorkflowPort;
@@ -111,8 +116,6 @@ export interface ToolExecutorOptions {
   modelCatalogPort?: ModelCatalogPort;
   runtimeTaskRegistry?: RuntimeTaskRegistry;
   readFileState?: ReadFileStateMap;
-  /** 技能门的探针（ToolInputResolutionContext.hasLoadedSkill）；runtime 按 provider 可见历史回答。 */
-  hasLoadedSkill?: (skillName: string) => boolean;
   subagentBackgroundBashMaxMs?: number;
   bashShellSelection?: ExecutionShellSelection;
   getBashShellSelection?: () => ExecutionShellSelection | undefined;
@@ -135,13 +138,6 @@ export interface ToolExecutorOptions {
 }
 
 export interface ToolExecutor {
-  /** 同一权限链供 MCP App 使用；返回审批后的输入，不执行 handler / 不做模型结果投影。 */
-  authorizeAppTool?(
-    toolCall: ExecutableToolCall,
-    entry: import("../types.js").ToolEntry,
-    options?: ToolExecuteOptions,
-  ): Promise<unknown>;
-
   execute(toolCall: ExecutableToolCall, options?: ToolExecuteOptions): Promise<ToolExecutionResult>;
   executeBatch(
     toolCalls: ExecutableToolCall[],
@@ -168,9 +164,8 @@ export interface ToolExecutor {
 }
 
 export interface ToolExecuteOptions {
-  /** 本次请求的搜索上下文；包装调用的准入与未加载 schema 纠错提示共用它。 */
-  toolSearch?: ToolSearchExecutionContext;
   automationTurn?: boolean;
+  offPeakTurn?: boolean;
   signal?: AbortSignal;
   traceContext?: TraceContext;
   subagentModelOverride?: SubagentRunOptions["modelOverride"];
@@ -182,6 +177,8 @@ export interface ToolBatchExecuteOptions extends ToolExecuteOptions {
 }
 
 export interface ToolExecutorDeps {
+  agentTelemetry?: AgentExecutionTelemetryPort;
+  agentTelemetryActorKind?: AgentTelemetryActorKind;
   registry: ToolRegistry;
   permissionService: PermissionService;
   permissionBroker: PermissionBrokerPort;
@@ -212,6 +209,7 @@ export interface ToolExecutorDeps {
   workflowEscalatePort?: WorkflowEscalatePort;
   artifactStore?: ToolArtifactStorePort;
   automationPort?: AutomationPort;
+  offPeakPort?: OffPeakPort;
   sessionStore?: SessionStorePort;
   sessionModePort?: SessionModePort;
   workflowPort?: WorkflowPort;
@@ -222,7 +220,6 @@ export interface ToolExecutorDeps {
   modelCatalogPort?: ModelCatalogPort;
   runtimeTaskRegistry?: RuntimeTaskRegistry;
   readFileState: ReadFileStateMap;
-  hasLoadedSkill?: (skillName: string) => boolean;
   subagentBackgroundBashMaxMs?: number;
   bashShellSelection?: ExecutionShellSelection;
   getBashShellSelection?: () => ExecutionShellSelection | undefined;

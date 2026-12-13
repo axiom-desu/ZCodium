@@ -5,6 +5,7 @@ import {
 } from "@zcode/contracts";
 import {
   WorkspaceHookReviewFlowRegistry,
+  createWorkspaceHookTrustRecords,
   type WorkspaceHookReviewFlow,
   type WorkspaceHookReviewTarget,
   type WorkspaceHookRuntimeAdmissionPort,
@@ -26,28 +27,21 @@ import type {
   WorkspaceHookReviewMutationPort,
   WorkspaceHookTrustStoreMutationPort,
 } from "./workspace-hook-review-types.js";
-import { resolveWorkspaceHookReviewDigests } from "./workspace-hook-review-request.js";
-import { WorkspaceHookReviewDiagnostics } from "./workspace-hook-review-diagnostics.js";
+import {
+  buildWorkspaceHookReviewRequest,
+  resolveWorkspaceHookReviewDigests,
+  toWorkspaceHookReviewTarget,
+} from "./workspace-hook-review-request.js";
+import { WorkspaceHookReviewTelemetry } from "./workspace-hook-review-telemetry.js";
 import { superviseWorkspaceHookReviewFlow } from "./workspace-hook-review-supervisor.js";
 import { applyWorkspaceHookRevoke } from "./workspace-hook-review-revoke.js";
-import {
-  applyWorkspaceHookPersistentTrust,
-  emitWorkspaceHookAdmissionUpdated,
-  buildWorkspaceHookReviewRequestPayload,
-  requestWorkspaceHookReview,
-  revokeCurrentWorkspaceHookTrust,
-  getOrCreateWorkspaceHookSupervision,
-  openOrReuseWorkspaceHookReviewFlow,
-  openWorkspaceHookReviewFlowForNewPendingItems,
-  refreshWorkspaceHookPendingFlow,
-} from "./workspace-hook-review-mutation-runner.js";
 
 export class WorkspaceHookReviewController {
-  private readonly diagnostics: WorkspaceHookReviewDiagnostics;
   private readonly admission: WorkspaceHookRuntimeAdmissionPort;
   private readonly appVersion?: string;
   private readonly coordinator: WorkspaceHookTrustCoordinator;
   private readonly host: WorkspaceHookReviewHostPort;
+  private readonly telemetry: WorkspaceHookReviewTelemetry;
   private readonly mutation: WorkspaceHookReviewMutationPort;
   private readonly sessionId: string;
   private readonly store: Promise<WorkspaceHookTrustStoreMutationPort>;
@@ -55,7 +49,10 @@ export class WorkspaceHookReviewController {
   private readonly createId: () => string;
   private readonly registry = new WorkspaceHookReviewFlowRegistry();
   /** flow → 监管 promise。WeakMap 使 flow 被回收后自动移除，不额外持有引用。 */
-  private readonly supervisedFlows = new WeakMap<WorkspaceHookReviewFlow, Promise<void>>();
+  private readonly supervisedFlows = new WeakMap<
+    WorkspaceHookReviewFlow,
+    Promise<void>
+  >();
   private reviewFlowId?: string;
   private generation = 0;
   private mutationQueue: Promise<unknown> = Promise.resolve();
@@ -65,7 +62,10 @@ export class WorkspaceHookReviewController {
     this.appVersion = options.appVersion;
     this.coordinator = options.coordinator;
     this.host = options.host;
-    this.diagnostics = new WorkspaceHookReviewDiagnostics(options.logger);
+    this.telemetry = new WorkspaceHookReviewTelemetry(
+      this.admission,
+      options.logger,
+    );
     this.mutation = options.mutation;
     this.sessionId = options.sessionId;
     this.store = options.store;
@@ -82,15 +82,17 @@ export class WorkspaceHookReviewController {
    * 按 flow 对象单例化，重复请求直接复用已有的监管 promise。
    */
   private superviseFlow(flow: WorkspaceHookReviewFlow): Promise<void> {
-    return getOrCreateWorkspaceHookSupervision(this.supervisedFlows, flow, () =>
-      superviseWorkspaceHookReviewFlow({
-        flow,
-        diagnostics: this.diagnostics,
-        host: this.host,
-        registry: this.registry,
-        sessionId: this.sessionId,
-      }),
-    );
+    const existing = this.supervisedFlows.get(flow);
+    if (existing) return existing;
+    const supervision = superviseWorkspaceHookReviewFlow({
+      flow,
+      host: this.host,
+      registry: this.registry,
+      sessionId: this.sessionId,
+      telemetry: this.telemetry,
+    });
+    this.supervisedFlows.set(flow, supervision);
+    return supervision;
   }
 
   /**
@@ -105,15 +107,43 @@ export class WorkspaceHookReviewController {
     workspaceIdentity: string;
     bundleDigest: string;
   }): Promise<WorkspaceHookReviewCommandResult> {
-    return await requestWorkspaceHookReview(
-      {
-        admission: this.admission,
-        coordinator: this.coordinator,
-        openOrReuseFlow: (snapshot, evaluation) => this.openOrReuseFlow(snapshot, evaluation),
-        superviseFlow: (flow) => this.superviseFlow(flow),
-      },
-      target,
+    const snapshot = this.admission.getCurrentSnapshot();
+    if (
+      target.workspaceIdentity !== snapshot.workspaceIdentity ||
+      target.bundleDigest !== snapshot.bundleDigest
+    ) {
+      return {
+        accepted: false,
+        reasonCode: "workspace_hooks_snapshot_mismatch" as const,
+      };
+    }
+    const evaluation = this.coordinator.evaluateSnapshot({ snapshot });
+    // 旧实现只把 configuredEnabled=true 的 pending 当成可审核项，导致
+    // Settings 把未信任开关锁定后形成死锁——disabled Hook 不会运行、不会触发 Banner，
+    // 也永远无法预先建立 Trust。配置 gate 与 Trust 正交；review request 本就携带全部
+    // snapshot items，因此按 admissionClass 判断即可，disabled item 信任后仍不会运行。
+    const hasPending = evaluation.items.some(
+      (item) => item.admissionClass === "pending",
     );
+    if (!hasPending) {
+      if (evaluation.items.some((item) => item.trustState === "blocked_policy")) {
+        return {
+          accepted: false,
+          reasonCode: "workspace_hooks_blocked_by_policy" as const,
+        };
+      }
+      if (evaluation.storeStatus === "corrupt") {
+        return {
+          accepted: false,
+          reasonCode: "workspace_hooks_trust_store_corrupt" as const,
+        };
+      }
+      // 无待审项:安全 no-op
+      return { accepted: true, reviewItemIds: [] };
+    }
+    const flow = await this.openOrReuseFlow(snapshot, evaluation);
+    void this.superviseFlow(flow).catch(() => undefined);
+    return { accepted: true, reviewItemIds: [] };
   }
 
   respond(
@@ -123,7 +153,7 @@ export class WorkspaceHookReviewController {
     return this.enqueueMutation(async () => {
       const validation = this.registry.validate(target, decision);
       if (!validation.accepted) {
-        this.diagnostics.responseRejected(validation.reasonCode);
+        this.telemetry.responseRejected(target, validation.reasonCode);
         return validation;
       }
       const flow = this.registry.getCurrentFlow(this.sessionId);
@@ -143,7 +173,10 @@ export class WorkspaceHookReviewController {
         target.workspaceIdentity !== snapshot.workspaceIdentity ||
         target.bundleDigest !== snapshot.bundleDigest
       ) {
-        this.diagnostics.responseRejected("workspace_hooks_snapshot_mismatch");
+        this.telemetry.responseRejected(
+          target,
+          "workspace_hooks_snapshot_mismatch",
+        );
         return {
           accepted: false,
           reasonCode: "workspace_hooks_snapshot_mismatch" as const,
@@ -153,8 +186,13 @@ export class WorkspaceHookReviewController {
       // assertPersistentTrustMutationAllowed 抛出的策略拒绝若落入下方 catch-all，
       // 会被一律报成 trust_store_corrupt（“信任存储损坏”），企业策略收紧时
       // 用户看到的是错误诊断；与 revoke 路径对齐：前置检查 + 精确 reasonCode。
-      if (!this.coordinator.canMutatePersistentTrust(snapshot.workspaceIdentity)) {
-        this.diagnostics.responseRejected("workspace_hooks_blocked_by_policy");
+      if (
+        !this.coordinator.canMutatePersistentTrust(snapshot.workspaceIdentity)
+      ) {
+        this.telemetry.responseRejected(
+          target,
+          "workspace_hooks_blocked_by_policy",
+        );
         return {
           accepted: false,
           reasonCode: "workspace_hooks_blocked_by_policy" as const,
@@ -163,19 +201,33 @@ export class WorkspaceHookReviewController {
       let applied: { grantedRecordCount?: number };
       try {
         applied = await this.applyPersistentTrust(validation.reviewItemIds);
-      } catch {
-        // 原始错误可能含路径或内容；本地诊断只记录固定失败阶段。
-        this.diagnostics.trustStoreFailure();
+      } catch (error) {
+        // applyDecision 可因非存储原因抛错——resolveWorkspaceHookReviewDigests
+        // 对未知 reviewItemId、coordinator 内部错误、store 落盘失败等。裸 catch 会把全部
+        // 失败一律报成 trust_store_corrupt 且把原始错误彻底丢弃，与 toggle 路径同类。
+        // reasonCode 不变（新增需 contracts 评审），仅把
+        // errorMessage 透传进 telemetry 供回溯。
+        //
+        // 脱敏：WorkspaceHookMutationError 的 message 已在上游脱敏
+        // （见 workspace-hook-review-mutation.ts 使用 workspaceIdentitySummary / digestSummary）。
+        // 对任意 Error 仅取 error.message——上游抛错点必须保证消息不含绝对路径/完整 digest
+        // （禁止上报完整 workspace path / source path）。
+        this.telemetry.trustStoreFailure(
+          target.bundleDigest,
+          error instanceof Error ? error.message : String(error),
+        );
         return {
           accepted: false,
           reasonCode: "workspace_hooks_trust_store_corrupt" as const,
         };
       }
-      this.diagnostics.decisionAccepted(target, decision, {
+      this.telemetry.decisionAccepted(target, decision, {
         ...(applied.grantedRecordCount === undefined
           ? {}
           : { grantedRecordCount: applied.grantedRecordCount }),
-        requestEnabledCount: flow.request.items.filter((item) => item.configuredEnabled).length,
+        requestEnabledCount: flow.request.items.filter(
+          (item) => item.configuredEnabled,
+        ).length,
       });
       const resolved = this.registry.resolve(target, decision);
       // applyDecision 与 registry.resolve 非原子——两者之间若
@@ -188,7 +240,7 @@ export class WorkspaceHookReviewController {
       // 不代表授权失败。此处只多不错：不会把未授权说成已授权。
       if (!resolved.accepted) {
         // 保留观测：flow 已被别的终态占用（通常是 deadline 恰好触发）。
-        this.diagnostics.responseRejected(resolved.reasonCode);
+        this.telemetry.responseRejected(target, resolved.reasonCode);
       }
       await this.host.emit({
         type: SessionEventType.WorkspaceHookReviewSettled,
@@ -225,7 +277,9 @@ export class WorkspaceHookReviewController {
       });
       if (!validation.accepted) return validation;
       const currentSnapshot = this.admission.getCurrentSnapshot();
-      const entry = currentSnapshot.hooks.find((item) => item.reviewItemId === reviewItemId);
+      const entry = currentSnapshot.hooks.find(
+        (item) => item.reviewItemId === reviewItemId,
+      );
       if (!entry?.editable) {
         return {
           accepted: false,
@@ -248,20 +302,29 @@ export class WorkspaceHookReviewController {
           // 裸 catch 曾把 mutation port 的全部失败一律报成
           // config_write_failed——包括发生在写盘之前的 snapshot mismatch（review 后
           // bundle 已变/discovery 读败）。用户据此重试"写"永远失败，也掩盖真实原因。
-          // 按 WorkspaceHookMutationError.code 透传；diagnostics 补 cause 便于定位。
+          // 按 WorkspaceHookMutationError.code 透传；telemetry 补 cause 便于定位。
           const isMutationError =
             error instanceof WorkspaceHookMutationError ||
-            (error instanceof Error && error.name === "WorkspaceHookMutationError");
+            (error instanceof Error &&
+              error.name === "WorkspaceHookMutationError");
           const mutationCode = isMutationError
-            ? ((error as WorkspaceHookMutationError).code as WorkspaceHookReasonCode)
+            ? ((error as WorkspaceHookMutationError)
+                .code as WorkspaceHookReasonCode)
             : ("workspace_hooks_config_write_failed" as const);
-          this.diagnostics.toggleFailure(mutationCode);
+          this.telemetry.toggleFailure(
+            target.bundleDigest,
+            mutationCode,
+            error instanceof Error ? error.message : String(error),
+          );
           return {
             accepted: false,
             reasonCode: mutationCode as WorkspaceHookReasonCode,
           };
         }
-        this.diagnostics.toggleFailure("workspace_hooks_config_rebuild_failed");
+        this.telemetry.toggleFailure(
+          target.bundleDigest,
+          "workspace_hooks_config_rebuild_failed",
+        );
         this.registry.fail(target, "workspace_hooks_config_rebuild_failed");
         await this.host.emit({
           type: SessionEventType.WorkspaceHookReviewSettled,
@@ -301,13 +364,19 @@ export class WorkspaceHookReviewController {
       const snapshot = this.admission.getCurrentSnapshot();
       const result = await applyWorkspaceHookRevoke({
         coordinator: this.coordinator,
-        digests: resolveWorkspaceHookReviewDigests(snapshot, validation.reviewItemIds),
+        digests: resolveWorkspaceHookReviewDigests(
+          snapshot,
+          validation.reviewItemIds,
+        ),
         reviewItemIds: validation.reviewItemIds,
         snapshot,
         store: this.store,
       });
       if (result.accepted) {
-        this.diagnostics.revoked(validation.reviewItemIds.length);
+        this.telemetry.revoked(
+          snapshot.bundleDigest,
+          validation.reviewItemIds.length,
+        );
         await this.refreshPendingFlow(snapshot);
         // 软门禁:revoke 后重新评估 pending 状态
         await this.emitAdmissionUpdatedAfterMutation();
@@ -316,65 +385,101 @@ export class WorkspaceHookReviewController {
     });
   }
 
-  revokeCurrent(target: WorkspaceHookTrustRevokeTarget): Promise<WorkspaceHookReviewCommandResult> {
-    return this.enqueueMutation(
-      async () =>
-        await revokeCurrentWorkspaceHookTrust(
-          {
-            admission: this.admission,
-            applyRevoke: (input) =>
-              applyWorkspaceHookRevoke({
-                coordinator: input.coordinator,
-                digests: input.digests,
-                reviewItemIds: input.reviewItemIds,
-                snapshot: input.snapshot,
-                store: input.store,
-              }),
-            coordinator: this.coordinator,
-            diagnostics: this.diagnostics,
-            emitAdmissionUpdated: () => this.emitAdmissionUpdatedAfterMutation(),
-            host: this.host,
-            refreshPendingFlow: (snapshot) => this.refreshPendingFlow(snapshot),
-            sessionId: this.sessionId,
-            store: this.store,
-          },
-          target,
-        ),
-    );
+  revokeCurrent(
+    target: WorkspaceHookTrustRevokeTarget,
+  ): Promise<WorkspaceHookReviewCommandResult> {
+    return this.enqueueMutation(async () => {
+      const snapshot = this.admission.getCurrentSnapshot();
+      if (
+        target.sessionId !== this.sessionId ||
+        target.remoteSessionId !== this.host.remoteSessionId ||
+        target.workspaceIdentity !== snapshot.workspaceIdentity ||
+        target.bundleDigest !== snapshot.bundleDigest
+      ) {
+        return {
+          accepted: false,
+          reasonCode: "workspace_hooks_snapshot_mismatch" as const,
+        };
+      }
+      const digests = [...new Set(target.hookDeclarationDigests)];
+      const entries = snapshot.hooks.filter((entry) =>
+        digests.includes(entry.hookDeclarationDigest),
+      );
+      if (
+        digests.length === 0 ||
+        new Set(entries.map((entry) => entry.hookDeclarationDigest)).size !==
+          digests.length
+      ) {
+        return {
+          accepted: false,
+          reasonCode: "workspace_hooks_snapshot_mismatch" as const,
+        };
+      }
+      const result = await applyWorkspaceHookRevoke({
+        coordinator: this.coordinator,
+        digests,
+        reviewItemIds: entries.map((entry) => entry.reviewItemId),
+        snapshot,
+        store: this.store,
+      });
+      if (result.accepted) {
+        this.telemetry.revoked(snapshot.bundleDigest, digests.length);
+        await this.refreshPendingFlow(snapshot);
+        // 软门禁:revokeCurrent 后重新评估 pending 状态
+        await this.emitAdmissionUpdatedAfterMutation();
+      }
+      return result;
+    });
   }
 
   private async refreshPendingFlow(
     snapshot: WorkspaceHookBundleSnapshot,
   ): Promise<WorkspaceHookReviewFlow | undefined> {
-    return await refreshWorkspaceHookPendingFlow(
-      {
-        buildRequest: (snapshotInput, evaluation, flow) =>
-          buildWorkspaceHookReviewRequestPayload(
-            {
-              createId: this.createId,
-              host: this.host,
-              now: this.now,
-              sessionId: this.sessionId,
-            },
-            snapshotInput,
-            evaluation,
-            flow,
-          ),
-        closeWithoutDecision: (target) => this.registry.closeWithoutDecision(target),
-        coordinator: this.coordinator,
-        diagnostics: this.diagnostics,
-        getCurrentFlow: (sessionId) => this.registry.getCurrentFlow(sessionId),
-        host: this.host,
-        openReviewFlowForNewPendingItems: (snapshotInput) =>
-          this.openReviewFlowForNewPendingItems(snapshotInput),
-        sessionId: this.sessionId,
-        setGeneration: (generation) => {
-          this.generation = generation;
-        },
-        supersede: (target, replacement) => this.registry.supersede(target, replacement),
+    const current = this.registry.getCurrentFlow(this.sessionId);
+    if (!current || current.state.state !== "pending") {
+      // 无 pending flow 时直接返回会让
+      // 「授权 → review resolved → 撤销」之后，当前会话再没有任何重新授权入口，
+      // 用户只能新建对话。
+      //
+      // revoke 的语义是 revoked → admission=pending，本就应重新征询，
+      // 因此这里在确实产生了待审项时开启新 flow：不新增「直接授予信任」的旁路，
+      // 授权仍只能经当前不可变 review 绑定的行内按钮完成。
+      return await this.openReviewFlowForNewPendingItems(snapshot);
+    }
+    const target = toWorkspaceHookReviewTarget(current.request);
+    const evaluation = this.coordinator.evaluateSnapshot({ snapshot });
+    const replacement = this.buildRequest(snapshot, evaluation, {
+      reviewFlowId: current.request.reviewFlowId,
+      generation: current.request.generation + 1,
+    });
+    const nextFlow = this.registry.supersede(target, replacement);
+    this.telemetry.superseded(replacement);
+    this.generation = replacement.generation;
+    await this.host.emit({
+      type: SessionEventType.WorkspaceHookReviewSuperseded,
+      payload: {
+        interactionId: current.request.interactionId,
+        supersededByInteractionId: replacement.interactionId,
       },
-      snapshot,
-    );
+    });
+    this.telemetry.requestCreated(replacement);
+    await this.host.emit({
+      type: SessionEventType.WorkspaceHookReviewRequested,
+      payload: { request: replacement },
+    });
+    if (replacement.summary.pendingCount === 0) {
+      this.registry.closeWithoutDecision(
+        toWorkspaceHookReviewTarget(replacement),
+      );
+      await this.host.emit({
+        type: SessionEventType.WorkspaceHookReviewSettled,
+        payload: {
+          interactionId: replacement.interactionId,
+          state: "resolved",
+        },
+      });
+    }
+    return nextFlow;
   }
 
   /**
@@ -388,59 +493,81 @@ export class WorkspaceHookReviewController {
   private async openReviewFlowForNewPendingItems(
     snapshot: WorkspaceHookBundleSnapshot,
   ): Promise<WorkspaceHookReviewFlow | undefined> {
-    return await openWorkspaceHookReviewFlowForNewPendingItems(
-      {
-        coordinator: this.coordinator,
-        openOrReuseFlow: (snapshotInput, evaluation) =>
-          this.openOrReuseFlow(snapshotInput, evaluation),
-        superviseFlow: (flow) => this.superviseFlow(flow),
-      },
+    const evaluation = this.coordinator.evaluateSnapshot({
       snapshot,
+    });
+    const hasPending = evaluation.items.some(
+      (item) => item.admissionClass === "pending",
     );
+    if (!hasPending) return undefined;
+    const flow = await this.openOrReuseFlow(snapshot, evaluation);
+    // 必须监管：否则该 flow 超时后静默死亡，面板永久失效（见 superviseFlow 注释）。
+    // 这里刻意不 await——revoke 命令不能被 10 分钟的审核 deadline 阻塞；
+    // catch 兜底避免未处理拒绝，flow 终结本身不产生需要向调用方冒泡的错误。
+    void this.superviseFlow(flow).catch(() => undefined);
+    return flow;
   }
 
   private async openOrReuseFlow(
     snapshot: WorkspaceHookBundleSnapshot,
     evaluation: WorkspaceHookSnapshotEvaluation,
   ): Promise<WorkspaceHookReviewFlow> {
-    return await openOrReuseWorkspaceHookReviewFlow(
-      {
-        createId: this.createId,
-        diagnostics: this.diagnostics,
-        getCurrentFlow: (sessionId) => this.registry.getCurrentFlow(sessionId),
-        getGeneration: () => this.generation,
-        getReviewFlowId: () => this.reviewFlowId,
-        host: this.host,
-        now: this.now,
-        open: (request) => this.registry.open(request),
-        sessionId: this.sessionId,
-        setGeneration: (generation) => {
-          this.generation = generation;
-        },
-        setReviewFlowId: (reviewFlowId) => {
-          this.reviewFlowId = reviewFlowId;
-        },
-      },
+    const current = this.registry.getCurrentFlow(this.sessionId);
+    if (
+      current?.state.state === "pending" &&
+      current.request.bundleDigest === snapshot.bundleDigest
+    ) {
+      return current;
+    }
+    this.reviewFlowId ??= `workspace-hook-review:${this.createId()}`;
+    const request = this.buildRequest(snapshot, evaluation, {
+      reviewFlowId: this.reviewFlowId,
+      generation: this.generation + 1,
+    });
+    this.generation = request.generation;
+    const flow = this.registry.open(request);
+    this.telemetry.requestCreated(request);
+    await this.host.emit({
+      type: SessionEventType.WorkspaceHookReviewRequested,
+      payload: { request },
+    });
+    return flow;
+  }
+
+  private buildRequest(
+    snapshot: WorkspaceHookBundleSnapshot,
+    evaluation: WorkspaceHookSnapshotEvaluation,
+    flow: { reviewFlowId: string; generation: number },
+  ): WorkspaceHookReviewRequestPayload {
+    return buildWorkspaceHookReviewRequest({
       snapshot,
       evaluation,
-    );
+      ...flow,
+      sessionId: this.sessionId,
+      host: this.host,
+      now: this.now,
+      createId: this.createId,
+    });
   }
 
   private async applyPersistentTrust(
     reviewItemIds: readonly string[],
   ): Promise<{ grantedRecordCount?: number }> {
-    return await applyWorkspaceHookPersistentTrust(this.mutationRunnerPorts(), reviewItemIds);
-  }
-
-  private mutationRunnerPorts() {
-    return {
-      admission: this.admission,
-      appVersion: this.appVersion,
-      coordinator: this.coordinator,
-      host: this.host,
-      now: this.now,
-      store: this.store,
-    };
+    const snapshot = this.admission.getCurrentSnapshot();
+    this.coordinator.assertPersistentTrustMutationAllowed(
+      snapshot.workspaceIdentity,
+    );
+    const records = createWorkspaceHookTrustRecords({
+      snapshot,
+      reviewItemIds,
+      grantedAt: new Date(this.now()).toISOString(),
+      ...(this.appVersion ? { appVersion: this.appVersion } : {}),
+    });
+    const file = await (await this.store).grant(records);
+    this.coordinator.replacePersistentTrustRecords(file.records, {
+      status: "ok",
+    });
+    return { grantedRecordCount: records.length };
   }
 
   private enqueueMutation<T>(operation: () => Promise<T>): Promise<T> {
@@ -461,6 +588,20 @@ export class WorkspaceHookReviewController {
    * 这里直接用 coordinator 重新评估快照,与 admission.emitAdmissionState 同源。
    */
   private async emitAdmissionUpdatedAfterMutation(): Promise<void> {
-    await emitWorkspaceHookAdmissionUpdated(this.mutationRunnerPorts());
+    const snapshot = this.admission.getCurrentSnapshot();
+    const evaluation = this.coordinator.evaluateSnapshot({ snapshot });
+    const pendingCount = evaluation.items.filter(
+      (item) => item.configuredEnabled && item.admissionClass === "pending",
+    ).length;
+    await this.host.emit({
+      type: SessionEventType.WorkspaceHookAdmissionUpdated,
+      payload: {
+        pendingCount,
+        bundleDigest: snapshot.bundleDigest,
+        ...(snapshot.workspaceIdentity
+          ? { workspaceIdentity: snapshot.workspaceIdentity }
+          : {}),
+      },
+    });
   }
 }

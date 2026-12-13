@@ -54,8 +54,10 @@ import {
 import { createTempTextAttachment } from "./tempTextAttachment.js";
 import { registerDesktopSaveFileIpcHandler } from "./desktopSaveFile.js";
 import { registerDesktopPrintToPdfIpcHandler } from "./desktopPrintToPdf.js";
+import { registerCuaPipActiveSessionIpc } from "./desktopCuaPipIpc.js";
 
 export function registerPlatformIpcHandlers(options: {
+  fetchHelpConfig?: () => Promise<unknown>;
   logger: {
     info: (...args: unknown[]) => void;
     warn: (...args: unknown[]) => void;
@@ -74,6 +76,7 @@ export function registerPlatformIpcHandlers(options: {
     senderWindow?: BrowserWindow | null,
   ) => Promise<unknown>;
   acknowledgePostUpdateReleaseNotes: (version: string) => Promise<void>;
+  syncActiveTaskSession: (windowId: number, sessionId: string | null) => void;
   syncTaskRealtimeWorkspaceKeys: (windowId: number, workspaceKeys: Iterable<string>) => void;
   getUpdateState: () => UpdateStatePayload;
   openUpdateStatusWindow: () => void;
@@ -88,6 +91,7 @@ export function registerPlatformIpcHandlers(options: {
   /** 快捷键设置页录制态开关：true 时 main 重建菜单摘除可配置 accelerator */
   setShortcutRecordingActive?: (active: boolean, ownerWebContentsId?: number | null) => void;
   /** 桌面端设备标识符（基于 userData 路径的 SHA-256） */
+  deviceMid: string;
   /** CDP-on-guest pivot：renderer `<webview>` 上报 guest webContentsId → main attach。 */
   attachBrowserGuest?: AttachBrowserGuest;
   /** renderer 自由尺寸变化 → 当前窗口所属的受控 tab。 */
@@ -256,6 +260,10 @@ export function registerPlatformIpcHandlers(options: {
       options.logger,
     );
   });
+  registerCuaPipActiveSessionIpc({
+    syncActiveTaskSession: options.syncActiveTaskSession,
+    warn: (message) => options.logger.warn(message),
+  });
   ipcMain.on(
     PlatformChannels.WindowControlsOverlayReady,
     (event, payload: WindowControlsOverlayReadyPayload) => {
@@ -309,7 +317,10 @@ export function registerPlatformIpcHandlers(options: {
     openPathInFileManager(rawPath, options.logger),
   );
 
-  registerCuaPermissionIpcHandlers({ logger: options.logger });
+  registerCuaPermissionIpcHandlers({
+    logger: options.logger,
+    currentApplicationLocale: options.currentApplicationLocale,
+  });
 
   ipcMain.handle(PlatformChannels.CanOpenCommunity, async (_event, locale: unknown) => {
     const result = localeSchema.safeParse(locale);
@@ -320,6 +331,7 @@ export function registerPlatformIpcHandlers(options: {
 
     const communityUrl = await resolveCommunityUrl({
       locale: result.data,
+      fetchRemoteConfig: options.fetchHelpConfig,
       logger: options.logger,
     });
 
@@ -372,6 +384,7 @@ export function registerPlatformIpcHandlers(options: {
     PlatformChannels.GetApplicationIcon,
     (_event, request: string | ApplicationIconRequest) => getApplicationIcon(request),
   );
+  ipcMain.handle(PlatformChannels.GetDeviceId, () => options.deviceMid);
   ipcMain.handle(PlatformChannels.ExportLogs, () => exportLogs());
   ipcMain.handle(PlatformChannels.CaptureWindowScreenshot, async (event) => {
     const senderWindow = BrowserWindow.fromWebContents(event.sender);

@@ -1,10 +1,15 @@
-import type { IClientScenesService } from "./clientScenes.js";
-import { readBundledClientScenes } from "./bundledClientScenes.js";
+import type { ApiClient } from "@zcode/shared";
+import { readApiJson } from "../providers/api/apiJson.js";
+import { ZCODE_CLIENT_SCENES_URL } from "../providers/api/apiEndpoints.js";
+import type { ClientScenesResponse, IClientScenesService } from "./clientScenes.js";
 
-export function createClientScenesService(): IClientScenesService {
+export function createClientScenesService(dependencies: {
+  apiClient: ApiClient;
+}): IClientScenesService {
   return {
-    async list() {
-      return { code: 0, msg: "", data: readBundledClientScenes() };
-    },
+    list: () =>
+      readApiJson<ClientScenesResponse>(dependencies.apiClient, ZCODE_CLIENT_SCENES_URL, {
+        method: "GET",
+      }),
   };
 }

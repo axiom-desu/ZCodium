@@ -1,7 +1,6 @@
 import {
   AMEND_WORKFLOW_TOOL_NAME,
   CREATE_WORKFLOW_TOOL_NAME,
-  FILL_WORKFLOW_HOLE_TOOL_NAME,
   RESOLVE_WORKFLOW_QUESTION_TOOL_NAME,
   RESPOND_TO_COORDINATOR_TOOL_NAME,
   RESUME_WORKFLOW_RUN_TOOL_NAME,
@@ -28,9 +27,6 @@ const WORKFLOW_CHILD_DISALLOWED_TOOLS = [
   CREATE_WORKFLOW_TOOL_NAME,
   // AmendWorkflow 与 CreateWorkflow 同一道 alwaysAsk 门、同一种嵌套编排，因同一个根因入列。
   AMEND_WORKFLOW_TOOL_NAME,
-  // FillWorkflowHole 同上：alwaysAsk 的补全确认在 child 里同样无窗可弹，且它与 AmendWorkflow
-  // 同族（内联提交会改写 run 的脚本与草稿）。
-  FILL_WORKFLOW_HOLE_TOOL_NAME,
   // SaveWorkflow 因**同一个**根因入列：它也声明了 alwaysAsk，所以在 child 里同样会发出一个
   // 父界面看不到的确认请求并挂到超时。ListSavedWorkflows 不在列——那条禁令的理由是无窗可弹，
   // 只读查询不适用（与两个 run 内省工具同理）。
@@ -66,22 +62,18 @@ export function resolveRuntimeDisallowedTools(
 }
 
 /**
- * 动态工作流开关在 registerBuiltInTools 上的取值。
- * **缺席即开启**：TUI 保留默认工具面；headless 根据 --enable-workflow 显式写 true/false，
- * protocol session 由受信 Host 控制，workflow_child 继承父配置。fail-closed 的缺省值在
- * headless 入口和协议服务端的 appRuntimePreferences，不在这一层。
+ * 动态工作流灰度门在 registerBuiltInTools 上的取值。
+ * **缺席即开启**：TUI、headless `-p` 和 workflow_child 都不写这个字段，它们必须保留完整工具面；
+ * 只有受信 Host 创建的 protocol session 会显式写 false。fail-closed 的缺省值在协议服务端的
+ * appRuntimePreferences，不在这一层。
  *
  * 之所以和 resolveRuntimeDisallowedTools 一样收在这里而不是写在调用点：注册面有**两个**入口
  * （helpers/runtime-tools.ts 的首次装配、methods/embedded-search-branch.ts 的分支刷新），
- * 两个入口必须使用同一规则，否则刷新工具列表时可能重新注册已关闭的工作流工具。
+ * 两份各写一遍必然漂移。就漂过一次——刷新那份漏掉了这个字段，于是
+ * 「缺席即开启」把十个工具原样加回注册表，灰度关闭的会话里模型仍然调到了 ListSavedWorkflows。
  */
-export function resolveRuntimeDynamicWorkflowToolsIncluded(runtime: {
-  config: AgentRuntimeConfig;
-  dynamicWorkflowToolsActivated: boolean;
-}): boolean {
-  // enabled ∧ (¬onDemand ∨ activated)：激活态归 runtime（launch.md「On demand: activation」），
-  // 非 onDemand 会话出生即 activated，所以这里对 alwaysOn / TUI / headless 仍只看 enabled。
-  return runtime.config.dynamicWorkflowEnabled !== false && runtime.dynamicWorkflowToolsActivated;
+export function resolveRuntimeDynamicWorkflowToolsIncluded(config: AgentRuntimeConfig): boolean {
+  return config.dynamicWorkflowEnabled !== false;
 }
 
 export function resolveBuiltInToolAllowlist(

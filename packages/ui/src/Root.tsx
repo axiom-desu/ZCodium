@@ -1,18 +1,5 @@
-import { useConversationArchiveImport } from "@/root/useConversationArchiveImport.js";
-import { ConversationImportProvider } from "@/hooks/useConversationImport.js";
-import { setUiDiagnosticReporter } from "@/lib/diagnostics/recorder.js";
-import { observeLongTasks } from "@/lib/diagnostics/longTasks.js";
-import {
-  disposeConversationDiagnostics,
-  reconcileConversationDiagnosticWorkspaceScopes,
-} from "@/v4/diagnostics/ConversationDiagnosticAttachment.js";
-import {
-  readRendererLaunchTimings,
-  shouldReportLaunchToInput,
-} from "@/lib/diagnostics/launchTiming.js";
-import { reportUiLaunchToInput } from "@/lib/diagnostics/uiPerformance.js";
 /* eslint-disable max-lines -- Root 当前集中编排启动和 workspace shell wiring，先保持入口收口避免跨层状态拆散。 */
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { LucideProvider, RefreshCw } from "lucide-react";
 import {
   APP_RUNTIME_PREFERENCES_CHANGED_BROADCAST_CHANNEL,
@@ -25,24 +12,32 @@ import { Button } from "@/components/ui/button.js";
 import { PlatformProvider } from "@/hooks/usePlatform.js";
 import { ServiceProvider } from "@/hooks/useServices.js";
 import { useDynamicWorkflowAvailabilityLoader } from "@/hooks/useDynamicWorkflowAvailability.js";
-import { useDynamicWorkflowUserModeSync } from "@/hooks/useDynamicWorkflowAvailability.js";
 import { DirectoryBrowser } from "@/DirectoryBrowser.js";
 import { useTabPersistence } from "@/hooks/useTabPersistence.js";
+import { useTokenRefresh } from "@/hooks/useTokenRefresh.js";
 import { useWorkspaceServices } from "@/hooks/useWorkspaceServices.js";
 import { useZCodeIntl } from "@/i18n/IntlProvider.js";
 import { SSHDialog } from "@/SSHDialog.js";
 import { SettingsPage } from "@/SettingsPage.js";
+import { CodingPlanUpgradeDialogProvider } from "@/settings/CodingPlanUpgradeDialogProvider.js";
+import { WelcomeScreen, type LoginCompleteReason } from "@/WelcomeScreen.js";
 import { setDefaultFileDisplayBasePath } from "@/lib/fileDisplay.js";
-
+import { readRendererLaunchTimings, shouldReportLaunchToInput } from "@/lib/launchToInputReport.js";
+import { reportUiLaunchToInput } from "@/lib/uiPerfArmsTelemetry.js";
+import { countAllUnreadTasks } from "@/lib/unreadTaskCount.js";
 import {
+  isProviderStartupSyncPending,
+  shouldEnableProviderAvailabilityLoginEntryGuard,
+  shouldResolveProviderStartupState,
   shouldBlockRootRender,
   shouldShowRootStartupLoading,
   shouldOpenFallbackWorkspaceAfterCreate,
 } from "@/lib/rootStartupGate.js";
 import { StoreProvider, useZCodeStore } from "@/store/StoreProvider.js";
 import { setMcpStorePlatform } from "@/store/mcpStore.js";
+import { useZCodeSessionStore } from "@/store/zcodeSessionStore.js";
 import { TabStoreProvider, useTabStore, useTabStoreApi } from "@/store/TabStoreProvider.js";
-import { isSettingsTab, isWorkspaceTab } from "@/store/tabStore.js";
+import { isSettingsTab, isWorkspaceTab, type WorkspaceTabState } from "@/store/tabStore.js";
 import { logger } from "@/logger.js";
 import { RootShell } from "@/root/RootShell.js";
 import { RootWorkspaceContent } from "@/root/RootWorkspaceContent.js";
@@ -51,15 +46,18 @@ import { OccupationOnboarding } from "@/onboarding/OccupationOnboarding.js";
 import { OnboardingDialog } from "@/onboarding/OnboardingDialog.js";
 import { useRemoteWorkspaceHistory } from "@/root/useRemoteWorkspaceHistory.js";
 import { useRemoteWorkspaceTabLifecycle } from "@/root/useRemoteWorkspaceTabLifecycle.js";
+import { useRootProviderStateRefresh } from "@/root/useRootProviderStateRefresh.js";
 import { useModelSelectionServiceView } from "@/hooks/useModelSelectionView.js";
 import { useRootProviderSettingsSnapshot } from "@/root/useRootProviderSettingsSnapshot.js";
+import { useRootOAuthEffects } from "@/root/useRootOAuthEffects.js";
+import { consumeZcodeJwtInvalidRestartMarker } from "@/root/zcodeJwtInvalidRestartMarker.js";
 import { useDesktopNativeThemeSync } from "@/root/useDesktopNativeThemeSync.js";
 import { useRootPlatformEffects } from "@/root/useRootPlatformEffects.js";
 import { useRootWorkspaceActions } from "@/root/useRootWorkspaceActions.js";
 import { registerBaseWorkspaceServices } from "@/store/remoteWorkspaceSessionStore.js";
 import type { RootProps } from "@/root/types.js";
 import { DiffsWorkerPoolProvider } from "@/root/DiffsWorkerPoolProvider.js";
-
+import { useGlobalTaskList } from "@/hooks/useGlobalTaskList.js";
 import { ScopedErrorBoundary } from "@/ErrorBoundary.js";
 import { useRemoteConnectionLogs } from "@/hooks/useRemoteConnectionLogs.js";
 import {
@@ -70,10 +68,20 @@ import {
   markCodeCommentRemoved,
 } from "@/lib/codeCommentContext.js";
 import { useCodeCommentPreviewStore } from "@/store/codeCommentPreviewStore.js";
+import { setUiPerfArmsReporter } from "@/lib/uiPerfArmsTelemetry.js";
+import { setSessionOpenArmsReporter } from "@/lib/sessionOpenArmsTelemetry.js";
+import { setSendFunnelArmsReporter } from "@/lib/sendFunnelArmsTelemetry.js";
 import { RootStartupLoading } from "@/root/RootStartupLoading.js";
+import { resolveProviderAvailabilityState } from "@/lib/modelProviderAvailability.js";
+import { useProviderAvailabilityLoginEntryGuard } from "@/root/useProviderAvailabilityLoginEntryGuard.js";
+import { ensureProviderFamilyDomainMigration } from "@/lib/providerFamilyDomainMigration.js";
 import { useSettings } from "@/hooks/useSettingService.js";
 import { CLOSE_ACTIVE_CONTEXT_REQUEST_EVENT } from "@/lib/closeActiveContext.js";
 import { AssistantCodeCommentFeatureProvider } from "@/AssistantCodeCommentFeatureProvider.js";
+import {
+  disposeConversationTelemetrySupervisors,
+  reconcileConversationTelemetryWorkspaceScopes,
+} from "@/v4/telemetry/ConversationTelemetryAttachment.js";
 
 const DEFAULT_LUCIDE_STROKE_WIDTH = 1.5;
 interface RemoteConnectionOpenPreference {
@@ -81,10 +89,17 @@ interface RemoteConnectionOpenPreference {
   preferredWslDistro?: string;
 }
 
+type WelcomeScreenOpenReason =
+  | "startup-provider-required"
+  | "manual-login"
+  | "provider-request"
+  | "logout-provider-required"
+  | "session-expired";
+
 /**
  * Root —— 应用根组件
  *
- * 外层挂载 StoreProvider（连接广播服务）+ TabStoreProvider，内层处理启动和路由。
+ * 外层挂载 StoreProvider（连接广播服务）+ TabStoreProvider，内层处理认证和路由。
  */
 export function Root(props: RootProps) {
   return (
@@ -102,13 +117,18 @@ export function Root(props: RootProps) {
          */}
         <ServiceProvider services={props.services}>
           <PlatformProvider platform={props.platform}>
-            <StoreProvider broadcastService={props.services.broadcastService}>
+            <StoreProvider
+              broadcastService={props.services.broadcastService}
+              initialIsRestoringOAuthSession
+            >
               <TabStoreProvider>
                 <DiffsWorkerPoolProvider>
                   <AssistantCodeCommentFeatureProvider
                     enabled={props.assistantCodeCommentCardsEnabled}
                   >
-                    <RootInner {...props} />
+                    <CodingPlanUpgradeDialogProvider>
+                      <RootInner {...props} />
+                    </CodingPlanUpgradeDialogProvider>
                   </AssistantCodeCommentFeatureProvider>
                 </DiffsWorkerPoolProvider>
               </TabStoreProvider>
@@ -141,15 +161,25 @@ function RootInner({
 }: RootProps) {
   useEffect(() => {
     setMcpStorePlatform(platform);
-    setUiDiagnosticReporter(
-      platform.reportDiagnostic ? (record) => platform.reportDiagnostic!(record) : null,
-    );
-
+    // 对话 UI perf 只属于 desktop-continuous；Web/mobile 即使能看到权威状态也不装 reporter。
+    setUiPerfArmsReporter(isDesktop ? platform : null);
+    setSessionOpenArmsReporter(isDesktop ? platform : null);
+    // 发送漏斗同理：只在 Electron 桌面端上报，Web/mobile 的 reportArmsCustomEvent 是空实现。
+    setSendFunnelArmsReporter(isDesktop ? platform : null);
     return () => {
       setMcpStorePlatform(null);
-      setUiDiagnosticReporter(null);
+      setUiPerfArmsReporter(null);
+      setSessionOpenArmsReporter(null);
+      setSendFunnelArmsReporter(null);
     };
   }, [isDesktop, platform]);
+
+  useEffect(
+    () => () => {
+      disposeConversationTelemetrySupervisors();
+    },
+    [],
+  );
 
   // 动态工作流灰度快照的唯一取数点：
   // 放在 app 级 ServiceProvider 这一层取一次，自动化页与 run 面板只读。消费方可能位于
@@ -158,22 +188,32 @@ function RootInner({
 
   const { intl, locale } = useZCodeIntl();
   const theme = useZCodeStore((state) => state.theme);
-  const { settings: appSettings, refresh: refreshAppSettings } = useSettings();
-  // docs/dynamic-workflow/launch.md「The user's choice」：设置里的选择变化后，通知本窗口的 Host
-  // 重发 CLI 策略（并转发给在线远端 Host），再重读快照。
-  useDynamicWorkflowUserModeSync({
-    settingsLoaded: Boolean(appSettings),
-    userMode: appSettings?.dynamicWorkflowMode,
-    zcodeAgentService: services.zcodeAgentService,
-    codingPlanSubscriptionService: services.codingPlanSubscriptionService,
-  });
+  const user = useZCodeStore((state) => state.user);
+  const isRestoringOAuthSession = useZCodeStore((state) => state.isRestoringOAuthSession);
+  const setUser = useZCodeStore((state) => state.setUser);
+  const setIsRestoringOAuthSession = useZCodeStore((state) => state.setIsRestoringOAuthSession);
+  const setOAuthError = useZCodeStore((state) => state.setOAuthError);
+  const oauthPollingActive = useZCodeStore((state) => state.oauthPollingActive);
+  const setOAuthPollingActive = useZCodeStore((state) => state.setOAuthPollingActive);
+  const markOAuthSuccess = useZCodeStore((state) => state.markOAuthSuccess);
+  const {
+    settings: appSettings,
+    refresh: refreshAppSettings,
+    update: updateAppSettings,
+  } = useSettings();
+  const [welcomeScreenOpenReason, setWelcomeScreenOpenReason] =
+    useState<WelcomeScreenOpenReason | null>(() =>
+      consumeZcodeJwtInvalidRestartMarker() ? "session-expired" : null,
+    );
+  const [providerFamilyDomainMigrationComplete, setProviderFamilyDomainMigrationComplete] =
+    useState(false);
+  const loginEntryRequest = useZCodeStore((state) => state.loginEntryRequest);
   const rootModelSelectionRead = useModelSelectionServiceView(services.modelSelectionService);
+  const rootModelSelectionView =
+    rootModelSelectionRead.state.status === "ready" ? rootModelSelectionRead.state.view : null;
   const rootModelSelectionErrorNode =
     rootModelSelectionRead.state.status === "error" ? (
-      <div
-        role="alert"
-        className="fixed right-4 bottom-4 z-50 flex max-w-sm items-center gap-3 rounded-lg border border-destructive/30 bg-surface-raised px-3 py-2 text-ui-base text-foreground shadow-lg"
-      >
+      <div className="fixed right-4 bottom-4 z-50 flex max-w-sm items-center gap-3 rounded-lg border border-destructive/30 bg-surface-raised px-3 py-2 text-ui-base text-foreground shadow-lg">
         <span className="min-w-0 flex-1">
           {intl.formatMessage({ id: "root.modelSelection.loadFailed" })}
         </span>
@@ -183,6 +223,10 @@ function RootInner({
         </Button>
       </div>
     ) : null;
+  const readRootModelSelectionView = useCallback(
+    () => services.modelSelectionService.getView(),
+    [services.modelSelectionService],
+  );
   const [remoteConnectionDialogOpen, setRemoteConnectionDialogOpen] = useState(false);
   const [remoteConnectionOpenPreference, setRemoteConnectionOpenPreference] =
     useState<RemoteConnectionOpenPreference | null>(null);
@@ -197,7 +241,7 @@ function RootInner({
   );
   const acknowledgingReleaseNotesVersionRef = useRef<string | null>(null);
   const previousRemoteConnectionInProgressRef = useRef(false);
-  const [hasRequestedFallbackWorkspace, setHasRequestedFallbackWorkspace] = useState(false);
+  const didRequestFallbackWorkspaceRef = useRef(false);
   const rootInnerMountedRef = useRef(true);
   const [hasEnteredNativeThemeSyncSurface, setHasEnteredNativeThemeSyncSurface] = useState(false);
 
@@ -264,11 +308,16 @@ function RootInner({
       .syncAppRuntimePreferences({
         askUserQuestionAutoResolutionEnabled:
           appSettings.askUserQuestionAutoResolutionEnabled !== false,
+        modelIoFullRetentionEnabled: appSettings.modelIoFullRetentionEnabled === true,
       })
       .catch((error) => {
         logger.warn("[settings] 初始化运行时偏好失败", error);
       });
-  }, [appSettings?.askUserQuestionAutoResolutionEnabled, services.zcodeAgentService]);
+  }, [
+    appSettings?.askUserQuestionAutoResolutionEnabled,
+    appSettings?.modelIoFullRetentionEnabled,
+    services.zcodeAgentService,
+  ]);
 
   const tabs = useTabStore((state) => state.tabs);
   const windowWorkspaceTabs = useMemo(() => tabs.filter(isWorkspaceTab), [tabs]);
@@ -311,13 +360,94 @@ function RootInner({
     }
     return activeTab.workspacePath;
   });
+  const totalUnreadTaskCount = useZCodeSessionStore((state) =>
+    countAllUnreadTasks(state.workspaces),
+  );
   const addTab = useTabStore((state) => state.addTab);
   const activateTabByPath = useTabStore((state) => state.activateTabByPath);
   const tabStoreApi = useTabStoreApi();
+  const refreshProviderState = useRootProviderStateRefresh(services);
   useRootProviderSettingsSnapshot(services);
+  useEffect(() => {
+    let disposed = false;
+
+    void (async () => {
+      try {
+        await ensureProviderFamilyDomainMigration(services);
+      } catch (error) {
+        logger.warn("[Root] provider family domain 迁移失败，继续启动", {
+          error,
+        });
+      } finally {
+        if (!disposed) {
+          setProviderFamilyDomainMigrationComplete(true);
+          try {
+            await refreshAppSettings();
+            await refreshProviderState();
+          } catch (refreshError) {
+            logger.warn("[Root] provider family domain 迁移后刷新状态失败", {
+              error: refreshError,
+            });
+          }
+        }
+      }
+    })();
+
+    return () => {
+      disposed = true;
+    };
+  }, [refreshAppSettings, refreshProviderState, services]);
 
   const shouldPreferDirectoryBrowser = Boolean(preferDirectoryBrowser);
   const supportsEmbeddedBrowser = explicitSupportsEmbeddedBrowser ?? Boolean(isDesktop);
+  const isResolvingStartupAuthState = isRestoringOAuthSession;
+  const rootProviderAvailability = resolveProviderAvailabilityState({
+    modelSelectionView: rootModelSelectionView,
+  });
+  const providerStartupSyncPending = isProviderStartupSyncPending({
+    providerFamilyDomainMigrationComplete,
+    modelSelectionViewHydrated:
+      rootProviderAvailability.hydrated || rootModelSelectionRead.state.status === "error",
+  });
+  const providerAvailabilityLoginEntryGuardEnabled =
+    shouldEnableProviderAvailabilityLoginEntryGuard();
+  const { startupCheckCompleted: providerAvailabilityStartupCheckCompleted } =
+    useProviderAvailabilityLoginEntryGuard({
+      enabled: providerAvailabilityLoginEntryGuardEnabled,
+      user,
+      isRestoringOAuthSession: isResolvingStartupAuthState || providerStartupSyncPending,
+      providerFamilyDomain: appSettings?.providerFamilyDomain,
+      modelSelectionView: rootModelSelectionView,
+      modelSelectionError:
+        rootModelSelectionRead.state.status === "error"
+          ? rootModelSelectionRead.state.error
+          : undefined,
+      refreshProviderState,
+      readModelSelectionView: readRootModelSelectionView,
+      setLoginEntryOpen: (open) => {
+        setWelcomeScreenOpenReason((currentReason) => {
+          if (open) {
+            return "startup-provider-required";
+          }
+          // JWT 过期提示确认后会先写入 session-expired，随后 provider
+          // 启动门禁以 open=false 收尾。这里若无条件清空，会覆盖重新登录页并回到工作区。
+          // 门禁只能关闭自己拥有的启动登录态，不能清理其它交互来源的 reason。
+          return currentReason === "startup-provider-required" ? null : currentReason;
+        });
+      },
+    });
+  const isResolvingProviderStartupState = shouldResolveProviderStartupState({
+    providerStartupSyncPending,
+    providerAvailabilityStartupCheckCompleted,
+  });
+  const isStartupProviderLoginEntryOpen = welcomeScreenOpenReason === "startup-provider-required";
+  // 首次安装时 provider 登录入口判定晚于 workspace 注入，ChatView 会先 mount 并触发草稿预热。
+  // 这里把 provider 启动检查纳入 workspace 恢复门禁，避免未连接账号前启动 ZCode session。
+  const canRestoreWorkspaceSession =
+    !isResolvingStartupAuthState &&
+    !isResolvingProviderStartupState &&
+    !isStartupProviderLoginEntryOpen;
+
   useEffect(() => {
     // 跨 workspace 任务列表需要一个稳定的“本地/root services”入口。
     // 桌面端 renderer 启动时会注册一次，但 Web 和测试入口也会直接挂 Root；
@@ -332,14 +462,18 @@ function RootInner({
   const handleOpenDirectoryBrowser = useCallback(() => {
     setDirectoryBrowserOpen(true);
   }, []);
+  const handleReauthenticationRequired = useCallback(() => {
+    setWelcomeScreenOpenReason("session-expired");
+  }, []);
   const {
-    workspaceActionError,
     setWorkspaceActionError,
     startDraftInWorkspace,
     startNewTaskFromActiveWorkspace,
+    handleLogout,
     handleSelectProject,
     handleSelectConversationWorkspace,
     handleResolveConversationWorkspace,
+    handleEnsureConversationWorkspace,
     handleCreateConversationTask,
     handleOpenWorkspace,
     handleOpenFolderFromWorkspaceMenu,
@@ -358,6 +492,14 @@ function RootInner({
     allowOpenWorkspace,
     preferDirectoryBrowser: shouldPreferDirectoryBrowser,
     openDirectoryBrowser: handleOpenDirectoryBrowser,
+    refreshProviderState,
+    updateAppSettings,
+    setOAuthError,
+    setUser,
+    onProviderFamilyDomainClearedAfterLogout: () => {
+      setWelcomeScreenOpenReason("logout-provider-required");
+    },
+    userId: user?.id,
     onOpenRemoteConnection: allowRemoteWorkspace ? handleOpenRemoteConnection : undefined,
   });
   const handleRemoteWorkspaceActivated = useCallback(
@@ -419,9 +561,10 @@ function RootInner({
 
   const { isRestoring, hasCompletedInitialRestore, hasCompletedFullRestore } = useTabPersistence({
     settingService: supportsSettings ? services.settingService : undefined,
-    // 工作区恢复独立于模型配置读取；否则配置请求挂起时连设置页也无法打开。
-    restoreSession,
-    persistSession: restoreSession,
+    // 首次安装未连接账号时，provider 登录入口判定会晚于 workspace 恢复。
+    // 如果这里先恢复 workspace，ChatView mount 会触发草稿 session 预热并在登录页背后报错。
+    restoreSession: restoreSession && canRestoreWorkspaceSession,
+    persistSession: restoreSession && canRestoreWorkspaceSession,
     restorePersistedSession,
     buildPersistPatch: buildPersistedTabPatch,
   });
@@ -430,7 +573,7 @@ function RootInner({
     if (!isDesktop || !hasCompletedFullRestore) return;
     // Bug 原因：active-first 的单 workspace 只是 Renderer 首屏投影，若立刻对外同步，
     // 会短暂撤销其他 workspace 的 telemetry scope。完整补齐后才能发布全量集合。
-    reconcileConversationDiagnosticWorkspaceScopes(
+    reconcileConversationTelemetryWorkspaceScopes(
       windowWorkspaceTabs.map((tab) => ({
         workspacePath: tab.workspacePath,
         ...(tab.workspaceIdentity ? { workspaceIdentity: tab.workspaceIdentity } : {}),
@@ -439,26 +582,26 @@ function RootInner({
     );
   }, [hasCompletedFullRestore, isDesktop, windowWorkspaceTabs]);
 
+  const { tryRefresh, clearCredentials } = useTokenRefresh();
+  void tryRefresh;
+  void clearCredentials;
   // 启动阻塞是桌面窗口保护期，手机 Web 远控在进入 Root 前已有配对/加载页。
   // Web 端继续使用该 gate 会在 workspace tab 注入前渲染空 RootShell，露出浏览器白底。
   const isStartupRenderBlocked = shouldShowRootStartupLoading({
     isDesktop,
+    welcomeScreenOpen: Boolean(welcomeScreenOpenReason),
+    isResolvingStartupAuthState,
+    isResolvingProviderStartupState,
     isRestoring,
-    // 默认目录请求可能晚于用户打开项目返回；已有可用界面时不能继续用后台请求遮挡窗口。
-    isBootstrappingInitialWorkspace:
-      isBootstrappingInitialWorkspace ||
-      (isCreatingFallbackWorkspace && !workspaceShellPath && !isSettingsTabActive),
+    isBootstrappingInitialWorkspace: isBootstrappingInitialWorkspace || isCreatingFallbackWorkspace,
   });
-
-  useEffect(() => () => disposeConversationDiagnostics(), []);
-
-  useEffect(() => observeLongTasks(), []);
 
   const launchReportedRef = useRef(false);
   useEffect(() => {
     if (
       !shouldReportLaunchToInput({
         isStartupRenderBlocked,
+        welcomeScreenOpen: Boolean(welcomeScreenOpenReason),
         alreadyReported: launchReportedRef.current,
       })
     ) {
@@ -476,18 +619,7 @@ function RootInner({
       inputReady: Date.now(), // T6
       sessionId: `launch-${timings.marks.createdAt}`,
     });
-  }, [isStartupRenderBlocked]);
-
-  const conversationImport = useConversationArchiveImport({
-    platform,
-    intl,
-    locale,
-    tabs,
-    activeWorkspacePath,
-    activeWorkspaceIdentity,
-    activateTabByPath,
-    addTab,
-  });
+  }, [isStartupRenderBlocked, welcomeScreenOpenReason]);
 
   useRootPlatformEffects({
     initialWorkspaceAbsPath,
@@ -497,7 +629,7 @@ function RootInner({
     // 系统右键/Service 冷启动传入 initialWorkspacePath 时，必须先恢复历史 tabs，
     // 再把目标 workspace 合并并激活。否则先 addTab 会被 restoreTabs 整体替换掉；
     // 直接禁用 restoreSession 又会让其他 workspace 全部消失。
-    canBootstrapInitialWorkspace: hasCompletedInitialRestore,
+    canBootstrapInitialWorkspace: canRestoreWorkspaceSession && hasCompletedInitialRestore,
     addTab,
     setIsBootstrappingInitialWorkspace,
     platform,
@@ -517,8 +649,10 @@ function RootInner({
     activeWorkspaceIdentity,
     reconnectingRemoteWorkspaceKeys,
     remoteWorkspaceErrorByWorkspaceKey,
+    totalUnreadTaskCount,
     hasCompletedFullTabRestore: hasCompletedFullRestore,
     intl,
+    isRestoringOAuthSession: isResolvingStartupAuthState || providerStartupSyncPending,
   });
 
   useEffect(() => {
@@ -538,6 +672,25 @@ function RootInner({
       void platform.executeDesktopCommand(DesktopCommandIds.CloseWindow);
     });
   }, [platform]);
+
+  useRootOAuthEffects({
+    accountIntentKey: JSON.stringify([
+      user?.id,
+      appSettings?.providerFamilyDomain,
+      appSettings?.providerFamilyConnectionSelections,
+    ]),
+    platform,
+    services,
+    refreshProviderState,
+    refreshAppSettings,
+    setUser,
+    setIsRestoringOAuthSession,
+    setOAuthError,
+    oauthPollingActive,
+    setOAuthPollingActive,
+    markOAuthSuccess,
+    onReauthenticationRequired: handleReauthenticationRequired,
+  });
 
   useEffect(
     () =>
@@ -578,7 +731,9 @@ function RootInner({
   );
 
   const canEnterNativeThemeSyncSurface = Boolean(
-    !isStartupRenderBlocked && (workspaceShellPath || isSettingsTabActive),
+    !isStartupRenderBlocked &&
+    !welcomeScreenOpenReason &&
+    (workspaceShellPath || isSettingsTabActive),
   );
 
   useEffect(() => {
@@ -586,8 +741,8 @@ function RootInner({
       return;
     }
 
-    // macOS nativeTheme 会影响窗口 vibrancy。这里等启动门禁通过、真正进入主界面/设置页后
-    // 一轮再允许同步，避免启动壳背景被应用主题提前改写。
+    // macOS nativeTheme 会影响窗口 vibrancy。这里等 RootStartupLoading
+    // 真正退出并进入主界面/设置页后一轮再允许同步，避免启动壳背景被应用主题提前改写。
     setHasEnteredNativeThemeSyncSurface(true);
   }, [canEnterNativeThemeSyncSurface]);
 
@@ -608,18 +763,21 @@ function RootInner({
   useEffect(() => {
     if (
       shouldBlockRootRender({
+        isResolvingStartupAuthState,
+        isResolvingProviderStartupState,
         isRestoring,
         isBootstrappingInitialWorkspace,
       }) ||
+      isStartupProviderLoginEntryOpen ||
       workspaceShellPath ||
       isSettingsTabActive ||
       !allowOpenWorkspace ||
-      hasRequestedFallbackWorkspace
+      didRequestFallbackWorkspaceRef.current
     ) {
       return;
     }
 
-    setHasRequestedFallbackWorkspace(true);
+    didRequestFallbackWorkspaceRef.current = true;
     setIsCreatingFallbackWorkspace(true);
     // 以前 tab store 的默认空态会把 Root 带到打开工作区中间页。
     // 删除整页流程后，启动恢复为空或入口没有传 initialWorkspacePath 时必须在 Root
@@ -656,11 +814,13 @@ function RootInner({
       });
   }, [
     allowOpenWorkspace,
-    hasRequestedFallbackWorkspace,
     handleSelectConversationWorkspace,
     isBootstrappingInitialWorkspace,
+    isResolvingProviderStartupState,
+    isResolvingStartupAuthState,
     isRestoring,
     isSettingsTabActive,
+    isStartupProviderLoginEntryOpen,
     services.fileService,
     setWorkspaceActionError,
     tabStoreApi,
@@ -677,6 +837,49 @@ function RootInner({
     );
   }, [isSettingsTabActive, workspaceShellPath]);
 
+  useEffect(() => {
+    if (!loginEntryRequest) {
+      return;
+    }
+    // 登录入口已从模态弹窗收敛为 WelcomeScreen。
+    // provider 连接请求仍要先退出首次启动引导语义，避免连接完成后误创建默认 workspace。
+    setWelcomeScreenOpenReason("provider-request");
+  }, [loginEntryRequest]);
+
+  const handleOpenLoginEntry = () => {
+    setWelcomeScreenOpenReason("manual-login");
+  };
+  const handleWelcomeScreenComplete = useCallback(
+    async (reason: LoginCompleteReason) => {
+      await refreshAppSettings();
+      if (
+        welcomeScreenOpenReason !== "startup-provider-required" ||
+        workspaceShellPath ||
+        !allowOpenWorkspace
+      ) {
+        setWelcomeScreenOpenReason(null);
+        return;
+      }
+
+      try {
+        await handleEnsureConversationWorkspace();
+      } catch (error) {
+        logger.error("[Root] 登录后创建默认 workspace 失败", {
+          error,
+          reason,
+        });
+      } finally {
+        setWelcomeScreenOpenReason(null);
+      }
+    },
+    [
+      allowOpenWorkspace,
+      handleEnsureConversationWorkspace,
+      refreshAppSettings,
+      welcomeScreenOpenReason,
+      workspaceShellPath,
+    ],
+  );
   const handleRemoteConnectionDialogOpenChange = useCallback((open: boolean) => {
     setRemoteConnectionDialogOpen(open);
     if (!open) {
@@ -735,48 +938,33 @@ function RootInner({
     onCreateTask: handleCreateTask,
     onOpenWorkspace: handleOpenWorkspace,
     allowOpenWorkspace,
+    onLogin: !user ? handleOpenLoginEntry : undefined,
+    onLogout: user ? handleLogout : undefined,
+    user,
   };
 
   if (isStartupRenderBlocked) {
     const loadingLabel = intl.formatMessage({ id: "common.loading" });
-    // HTML 启动壳已删除，门禁阻塞期由这一处静态 ZCodium 标记承接主题背景与品牌画面。
     return (
       <RootShell>
         {rootModelSelectionErrorNode}
         {remoteConnectionDialog}
         {directoryBrowserDialog}
+        {/* HTML 启动壳已经展示 ZCode SVG，但 React 接管 root 后旧壳会被整棵替换。
+            之前阻塞恢复 tab / 初始 workspace 注入时重新渲染纯文字“加载中...”，所以启动被拆成两套 loading。
+            这里复用同一套 SVG 启动画面，只把文案保留到 aria-label，保证视觉始终连续且不牺牲可访问性。 */}
         <RootStartupLoading label={loadingLabel} />
       </RootShell>
     );
   }
 
-  // 默认目录创建失败曾只记录未渲染的错误，用户会停在空白页；保留原错误 owner 并提供显式恢复入口。
-  if (!workspaceShellPath && !isSettingsTabActive && workspaceActionError) {
-    const errorLabel = intl.formatMessage({ id: "root.workspace.createFailed" });
+  if (welcomeScreenOpenReason) {
     return (
       <RootShell>
         {rootModelSelectionErrorNode}
         {remoteConnectionDialog}
         {directoryBrowserDialog}
-        <RootStartupLoading label={errorLabel} busy={false}>
-          <p role="alert" className="max-w-sm px-4 text-center text-ui-base">
-            {errorLabel}
-          </p>
-          <div className="flex flex-wrap justify-center gap-2">
-            <Button
-              onClick={() => {
-                setWorkspaceActionError(null);
-                setIsCreatingFallbackWorkspace(true);
-                setHasRequestedFallbackWorkspace(false);
-              }}
-            >
-              {intl.formatMessage({ id: "common.retry" })}
-            </Button>
-            <Button variant="outline" onClick={handleOpenWorkspace}>
-              {intl.formatMessage({ id: "workspace.openFolder" })}
-            </Button>
-          </div>
-        </RootStartupLoading>
+        <WelcomeScreen onComplete={handleWelcomeScreenComplete} />
       </RootShell>
     );
   }
@@ -799,80 +987,82 @@ function RootInner({
   }
 
   return (
-    <ConversationImportProvider value={conversationImport}>
-      <RootShell>
-        {rootModelSelectionErrorNode}
-        {remoteConnectionDialog}
-        {directoryBrowserDialog}
-        <OccupationOnboarding
-          showWindowControls={Boolean(isWindowsDesktop || (isDesktop && !isMacDesktop))}
-          showChildrenWhileLoading={!workspaceShellPath && isSettingsTabActive}
-          isMacDesktop={isMacDesktop}
-          isWindowsDesktop={isWindowsDesktop}
+    <RootShell>
+      {rootModelSelectionErrorNode}
+      {remoteConnectionDialog}
+      {directoryBrowserDialog}
+      <OccupationOnboarding
+        showWindowControls={Boolean(isWindowsDesktop || (isDesktop && !isMacDesktop))}
+        showChildrenWhileLoading={!workspaceShellPath && isSettingsTabActive}
+        isMacDesktop={isMacDesktop}
+        isWindowsDesktop={isWindowsDesktop}
+      >
+        {/* 新引导属于应用级偏好；无项目时也要挂载，才能响应设置页的手动打开请求。 */}
+        {!workspaceShellPath ? (
+          isSettingsTabActive ? (
+            <ScopedErrorBoundary
+              scope="settings-page"
+              resetKeys={["settings-root"]}
+              variant="panel"
+              className="h-full"
+            >
+              <SettingsPage {...settingsLayerProps} />
+            </ScopedErrorBoundary>
+          ) : null
+        ) : (
+          <RootWorkspaceContent
+            workspaceScopedServices={workspaceScopedServices}
+            baseFeedbackService={services.feedbackService}
+            workspaceShellPath={workspaceShellPath}
+            workspaceIdentity={workspaceShellIdentity}
+            workspaceRemoteSessionId={workspaceShellRemoteSessionId}
+            activeWorkspacePath={activeWorkspacePath}
+            isSettingsTabActive={isSettingsTabActive}
+            handleConnectRemote={handleConnectRemote}
+            handleSelectRemoteProject={handleSelectRemoteProject}
+            handleCancelRemoteProject={handleCancelRemoteProject}
+            handleReconnectRemoteWorkspace={handleReconnectRemoteWorkspace}
+            handleCreateTask={handleCreateTask}
+            handleCreateConversationTask={handleCreateConversationTask}
+            handleResolveConversationWorkspace={handleResolveConversationWorkspace}
+            handleOpenWorkspace={handleOpenWorkspace}
+            handleOpenFolderFromWorkspaceMenu={handleOpenFolderFromWorkspaceMenu}
+            handleOpenRemoteWorkspace={
+              allowRemoteWorkspace ? handleOpenRemoteConnection : undefined
+            }
+            handleCreateScratchWorkspace={handleCreateScratchWorkspace}
+            remoteConnectionInProgress={remoteConnectionInProgress}
+            remoteWorkspaceSessions={remoteWorkspaceSessions}
+            allowRemoteWorkspace={allowRemoteWorkspace}
+            handleBackFromSettings={handleBackFromSettings}
+            handleLogout={user ? handleLogout : undefined}
+            onLogin={!user ? handleOpenLoginEntry : undefined}
+            user={user}
+            reconnectingRemoteWorkspaceKeys={reconnectingRemoteWorkspaceKeys}
+            remoteWorkspaceErrorByWorkspaceKey={remoteWorkspaceErrorByWorkspaceKey}
+            reconnectingRemoteWorkspaceLogsByWorkspaceKey={
+              reconnectingRemoteWorkspaceLogsByWorkspaceKey
+            }
+            remoteConnectionLogs={remoteConnectionLogs}
+            allowOpenWorkspace={allowOpenWorkspace}
+            isDesktop={isDesktop}
+            isMacDesktop={isMacDesktop}
+            isWindowsDesktop={isWindowsDesktop}
+            supportsEmbeddedBrowser={supportsEmbeddedBrowser}
+          />
+        )}
+        <ScopedErrorBoundary
+          scope="onboarding-dialog"
+          resetKeys={[workspaceShellIdentity?.trim() || workspaceShellPath]}
+          variant="silent"
         >
-          {/* 新引导属于应用级偏好；无项目时也要挂载，才能响应设置页的手动打开请求。 */}
-          {!workspaceShellPath ? (
-            isSettingsTabActive ? (
-              <ScopedErrorBoundary
-                scope="settings-page"
-                resetKeys={["settings-root"]}
-                variant="panel"
-                className="h-full"
-              >
-                <SettingsPage {...settingsLayerProps} />
-              </ScopedErrorBoundary>
-            ) : null
-          ) : (
-            <RootWorkspaceContent
-              workspaceScopedServices={workspaceScopedServices}
-              workspaceShellPath={workspaceShellPath}
-              workspaceIdentity={workspaceShellIdentity}
-              workspaceRemoteSessionId={workspaceShellRemoteSessionId}
-              activeWorkspacePath={activeWorkspacePath}
-              isSettingsTabActive={isSettingsTabActive}
-              handleConnectRemote={handleConnectRemote}
-              handleSelectRemoteProject={handleSelectRemoteProject}
-              handleCancelRemoteProject={handleCancelRemoteProject}
-              handleReconnectRemoteWorkspace={handleReconnectRemoteWorkspace}
-              handleCreateTask={handleCreateTask}
-              handleCreateConversationTask={handleCreateConversationTask}
-              handleResolveConversationWorkspace={handleResolveConversationWorkspace}
-              handleOpenWorkspace={handleOpenWorkspace}
-              handleOpenFolderFromWorkspaceMenu={handleOpenFolderFromWorkspaceMenu}
-              handleOpenRemoteWorkspace={
-                allowRemoteWorkspace ? handleOpenRemoteConnection : undefined
-              }
-              handleCreateScratchWorkspace={handleCreateScratchWorkspace}
-              remoteConnectionInProgress={remoteConnectionInProgress}
-              remoteWorkspaceSessions={remoteWorkspaceSessions}
-              allowRemoteWorkspace={allowRemoteWorkspace}
-              handleBackFromSettings={handleBackFromSettings}
-              reconnectingRemoteWorkspaceKeys={reconnectingRemoteWorkspaceKeys}
-              remoteWorkspaceErrorByWorkspaceKey={remoteWorkspaceErrorByWorkspaceKey}
-              reconnectingRemoteWorkspaceLogsByWorkspaceKey={
-                reconnectingRemoteWorkspaceLogsByWorkspaceKey
-              }
-              remoteConnectionLogs={remoteConnectionLogs}
-              allowOpenWorkspace={allowOpenWorkspace}
-              isDesktop={isDesktop}
-              isMacDesktop={isMacDesktop}
-              isWindowsDesktop={isWindowsDesktop}
-              supportsEmbeddedBrowser={supportsEmbeddedBrowser}
-            />
-          )}
-          <ScopedErrorBoundary
-            scope="onboarding-dialog"
-            resetKeys={[workspaceShellIdentity?.trim() || workspaceShellPath]}
-            variant="silent"
-          >
-            <OnboardingDialog
-              workspacePath={workspaceShellPath || undefined}
-              workspaceIdentity={workspaceShellIdentity}
-              isDesktop={isDesktop}
-            />
-          </ScopedErrorBoundary>
-        </OccupationOnboarding>
-      </RootShell>
-    </ConversationImportProvider>
+          <OnboardingDialog
+            workspacePath={workspaceShellPath || undefined}
+            workspaceIdentity={workspaceShellIdentity}
+            isDesktop={isDesktop}
+          />
+        </ScopedErrorBoundary>
+      </OccupationOnboarding>
+    </RootShell>
   );
 }

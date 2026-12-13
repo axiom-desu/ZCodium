@@ -1,7 +1,4 @@
-import type { IGenUiService } from "./gen-ui/contract.js";
-import type { IPluginUiBridgeService } from "./plugin-ui-bridge/contract.js";
-import type { IPluginUiSamplingService } from "./plugin-ui-bridge/samplingContract.js";
-import type { IPluginUiAppToolsService } from "./plugin-ui-bridge/appToolsContract.js";
+import { IOffPeakTaskService } from "./session/offPeakTask.js";
 import type { IFileService } from "./file/file.js";
 import type { IMediaPreviewService } from "./media-preview/mediaPreview.js";
 import type { IGitService } from "./git/git.js";
@@ -15,8 +12,8 @@ import type { IZCodeTaskService } from "./session/zcodeTaskService.js";
 import type { IZCodeAgentService } from "./zcode-agent/zcodeAgent.js";
 import type { IZCodeSessionService } from "./zcode-session/zcodeSession.js";
 import type { ICuaPermissionService } from "./cua-permission-broker/cuaPermissionService.js";
-import type { IBotsService } from "./bots/bots.js";
 import type { IFileWatcherService } from "./fileWatcher/fileWatcher.js";
+import type { IOAuthService } from "./oauth/oauth.js";
 import type {
   IModelSelectionService,
   IProviderSettingsService,
@@ -36,12 +33,11 @@ import type { ICommandsService } from "./commands/commands.js";
 import type { IHooksService } from "./hooks/hooks.js";
 import type { IMemoryService } from "./memory/memory.js";
 import type { ISettingsSyncService } from "./settings-sync/settingsSync.js";
+import type { IFeedbackService } from "./feedback/feedback.js";
 import type { IPromptAttachmentTransferService } from "./prompt-attachment-transfer/promptAttachmentTransfer.js";
 import type { IWindowControllerService } from "./window-controller/windowController.js";
 import type { IOnboardingRecordService } from "./onboarding/onboardingRecord.js";
 import type { IConversationShareService } from "./conversation-share/conversationShare.js";
-import type { IProjectService } from "./project/contract.js";
-import type { ISourceServerManagementService } from "./source-server-management/sourceServerManagement.js";
 
 /** UI 层消费的统一服务接口 */
 export interface IServiceAccessor {
@@ -64,10 +60,8 @@ export interface IServiceAccessor {
   // CUA 是 opt-in 内测特性：local macOS host 提供，远端 等 host 没有。可选避免连锁必填。
   readonly cuaPermissionService?: ICuaPermissionService;
   readonly conversationShareService: IConversationShareService;
-  /** Host 项目组织态；旧 Host/测试 double 可不提供，UI 据此隐藏项目入口而不是伪造行。 */
-  readonly projectService?: IProjectService;
-  readonly botsService: IBotsService;
   readonly fileWatcherService: IFileWatcherService;
+  readonly oauthService: IOAuthService;
   /** 当前 Environment 的 Provider 配置与设置视图。 */
   readonly providerSettingsService: IProviderSettingsService;
   /** 当前 Environment Registry 发布的唯一模型选择 View。 */
@@ -77,16 +71,10 @@ export interface IServiceAccessor {
   readonly clientConfigService: IClientConfigService;
   readonly clientScenesService: IClientScenesService;
   /** 闲时任务管理（独立服务面）。 */
+  readonly offPeakTaskService: IOffPeakTaskService;
   readonly skillsService: ISkillsService;
   readonly skillSyncService: ISkillSyncService;
   readonly mcpSyncService: IMcpSyncService;
-  /** 插件 UI 桥；web 或旧 host 可不提供，UI 据此回退普通 MCP 卡片。 */
-  readonly genUiService?: IGenUiService;
-  readonly pluginUiBridgeService?: IPluginUiBridgeService;
-  /** 页面 sampling；只有桌面本地任务开放。 */
-  readonly pluginUiSamplingService?: IPluginUiSamplingService;
-  /** App-Provided Tools；只有桌面本地 agent 时存在。 */
-  readonly pluginUiAppToolsService?: IPluginUiAppToolsService;
   readonly pluginSyncService: IPluginSyncService;
   readonly pluginsService: IPluginsService;
   /** 设置页插件管理（UI 不再直触 zcodeAgentService 的 plugins/* 面） */
@@ -96,7 +84,6 @@ export interface IServiceAccessor {
   readonly hooksService: IHooksService;
   readonly memoryService: IMemoryService;
   readonly settingsSyncService: ISettingsSyncService;
+  readonly feedbackService: IFeedbackService;
   readonly promptAttachmentTransferService: IPromptAttachmentTransferService;
-  /** Source Server 目录/连接管理；旧 Host 或测试 double 可不提供。 */
-  readonly sourceServerManagementService?: ISourceServerManagementService;
 }

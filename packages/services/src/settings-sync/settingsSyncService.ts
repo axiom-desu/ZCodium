@@ -1,8 +1,3 @@
-import {
-  ZCODE_PLUGIN_MANIFEST_DIR_NAME,
-  ZCODE_USER_DATA_DIR_NAME,
-  ZCODE_WORKSPACE_CONFIG_DIR_NAME,
-} from "@zcode/shared";
 /* eslint-disable max-lines -- settings-sync 需要集中维护外部 skills/commands/plugins/MCP 扫描、去重和导入状态机，后续按资源类别拆分 */
 import type {
   McpServerConfig,
@@ -26,7 +21,6 @@ import type {
   SettingsSyncSourceRootSummary,
   SettingsSyncTaskImportResult,
 } from "@zcode/shared";
-import { withFileLock } from "@zcode/shared/node";
 import {
   copyFile,
   cp,
@@ -417,7 +411,7 @@ const SUPPORTED_MCP_AGENT_SOURCES: ExternalAgentMcpPathSource[] = [
   },
 ];
 
-const ZCODE_PLUGIN_MANIFEST_PATH = [ZCODE_PLUGIN_MANIFEST_DIR_NAME, "plugin.json"] as const;
+const ZCODE_PLUGIN_MANIFEST_PATH = [".zcode-plugin", "plugin.json"] as const;
 const CLAUDE_PLUGIN_MANIFEST_PATH = [".claude-plugin", "plugin.json"] as const;
 const CODEX_PLUGIN_MANIFEST_PATH = [".codex-plugin", "plugin.json"] as const;
 const INLINE_PLUGIN_MARKETPLACE = "inline";
@@ -428,35 +422,35 @@ function resolveUserHomeDir(): string {
 }
 
 function getWorkspaceZcodeSkillRoot(workspacePath: string): string {
-  return join(workspacePath, ZCODE_WORKSPACE_CONFIG_DIR_NAME, "skills");
+  return join(workspacePath, ".zcode", "skills");
 }
 
 function getUserZcodeSkillRoot(): string {
-  return join(resolveUserHomeDir(), ZCODE_USER_DATA_DIR_NAME, "skills");
+  return join(resolveUserHomeDir(), ".zcode", "skills");
 }
 
 function getWorkspaceZcodeCommandRoot(workspacePath: string): string {
-  return join(workspacePath, ZCODE_WORKSPACE_CONFIG_DIR_NAME, "commands");
+  return join(workspacePath, ".zcode", "commands");
 }
 
 function getUserZcodeCommandRoot(): string {
-  return join(resolveUserHomeDir(), ZCODE_USER_DATA_DIR_NAME, "commands");
+  return join(resolveUserHomeDir(), ".zcode", "commands");
 }
 
 function getWorkspaceZcodePluginRoot(workspacePath: string): string {
-  return join(workspacePath, ZCODE_WORKSPACE_CONFIG_DIR_NAME, "plugins");
+  return join(workspacePath, ".zcode", "plugins");
 }
 
 function getUserZcodePluginRoot(): string {
-  return join(resolveUserHomeDir(), ZCODE_USER_DATA_DIR_NAME, "plugins");
+  return join(resolveUserHomeDir(), ".zcode", "plugins");
 }
 
 function getUserZcodeCliConfigPath(): string {
-  return join(resolveUserHomeDir(), ZCODE_USER_DATA_DIR_NAME, "cli", "config.json");
+  return join(resolveUserHomeDir(), ".zcode", "cli", "config.json");
 }
 
 function getWorkspaceZcodeConfigPath(workspacePath: string): string {
-  return join(workspacePath, ZCODE_WORKSPACE_CONFIG_DIR_NAME, "config.json");
+  return join(workspacePath, ".zcode", "config.json");
 }
 
 function getClaudeUserAgentsFileSourcePath(): string {
@@ -464,7 +458,7 @@ function getClaudeUserAgentsFileSourcePath(): string {
 }
 
 function getUserZcodeAgentsFilePath(): string {
-  return join(resolveUserHomeDir(), ZCODE_USER_DATA_DIR_NAME, "AGENTS.md");
+  return join(resolveUserHomeDir(), ".zcode", "AGENTS.md");
 }
 
 function resolveTargetRootForScope(
@@ -1142,24 +1136,19 @@ async function writeJsonFile(filePath: string, value: Record<string, unknown>): 
 }
 
 async function addPluginDirToConfig(filePath: string, pluginPath: string): Promise<void> {
-  // Bug 原因：global scope 的 filePath 就是 ~/.zcodium/cli/config.json，由 Main、Host 与 CLI
-  // 共同写入；修复前锁外读、锁外写会用旧快照覆盖其他写入方刚写入的字段。
-  // 修复依据：与 credentialService 相同，让跨进程锁覆盖读取、合并和原子替换的全过程。
-  await withFileLock(filePath, async () => {
-    const parsed = await readJsonFileOrEmpty(filePath);
-    const plugins = isRecord(parsed.plugins) ? parsed.plugins : {};
-    const dirs = readStringArray(plugins.dirs);
-    const resolvedPluginPath = resolve(pluginPath);
-    if (dirs.map((item) => resolve(item)).includes(resolvedPluginPath)) {
-      return;
-    }
-    await writeJsonFile(filePath, {
-      ...parsed,
-      plugins: {
-        ...plugins,
-        dirs: [...dirs, resolvedPluginPath],
-      },
-    });
+  const parsed = await readJsonFileOrEmpty(filePath);
+  const plugins = isRecord(parsed.plugins) ? parsed.plugins : {};
+  const dirs = readStringArray(plugins.dirs);
+  const resolvedPluginPath = resolve(pluginPath);
+  if (dirs.map((item) => resolve(item)).includes(resolvedPluginPath)) {
+    return;
+  }
+  await writeJsonFile(filePath, {
+    ...parsed,
+    plugins: {
+      ...plugins,
+      dirs: [...dirs, resolvedPluginPath],
+    },
   });
 }
 

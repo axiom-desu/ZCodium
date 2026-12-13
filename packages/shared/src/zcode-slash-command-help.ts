@@ -18,6 +18,23 @@ export const BUILTIN_ZCODE_SLASH_COMMAND_HELP_ENTRIES: readonly BuiltinZCodeSlas
       usage: "/help [command]",
     },
     {
+      details: [
+        "Opens a Coding Plan setup picker when called without arguments.",
+        "Z.ai and BigModel browser login poll for authorization, then securely save credentials and refresh available models.",
+        "Manual API key variants accept the API key as an argument.",
+      ],
+      name: "login",
+      summary: "Set up a Coding Plan provider.",
+      usage:
+        "/login [zai-coding-plan|bigmodel-coding-plan|zai-coding-plan-api-key <api-key>|bigmodel-coding-plan-api-key <api-key>]",
+    },
+    {
+      details: ["Deletes Z.ai OAuth credentials from the shared ZCode credential store."],
+      name: "logout",
+      summary: "Remove the shared Z.ai login credentials.",
+      usage: "/logout",
+    },
+    {
       details: ["Runs the core manual compaction path and forwards optional summary instructions."],
       name: "compact",
       summary: "Compact the current conversation with optional instructions.",
@@ -27,7 +44,7 @@ export const BUILTIN_ZCODE_SLASH_COMMAND_HELP_ENTRIES: readonly BuiltinZCodeSlas
       details: [
         "Runs a normal agent turn that inspects the current workspace and creates or updates AGENTS.md.",
         "Existing AGENTS.md files should be edited rather than overwritten.",
-        "This command targets the workspace root, not the user default ~/.zcodium/AGENTS.md.",
+        "This command targets the workspace root, not the user default ~/.zcode/AGENTS.md.",
       ],
       name: "init",
       summary: "Create or update workspace AGENTS.md instructions.",
@@ -169,15 +186,5 @@ export const BUILTIN_ZCODE_SLASH_COMMAND_HELP_ENTRIES: readonly BuiltinZCodeSlas
       name: "goal",
       summary: "Show or set the current session goal.",
       usage: "/goal [pause|resume|clear|replace <objective>|<objective>]",
-    },
-    {
-      details: [
-        "Loads the dynamic-workflows skill, then writes a workflow script and submits it with CreateWorkflow.",
-        "Runs as a normal agent turn; the workflow starts only after you confirm the script.",
-        "In the desktop app the command is offered only while dynamic workflows are enabled for this client.",
-      ],
-      name: "workflow",
-      summary: "Design and launch a dynamic workflow for a task.",
-      usage: "/workflow [what the workflow should accomplish]",
     },
   ] as const;

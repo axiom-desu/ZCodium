@@ -1,5 +1,4 @@
 import { join } from "node:path";
-import { tmpdir } from "node:os";
 import { createNodeContextSourceAdapter } from "@zcode/adapters/context";
 import { createNodeExecutionAdapter } from "@zcode/adapters/exec";
 import { createNodeFileSystemAdapter } from "@zcode/adapters/fs";
@@ -14,7 +13,7 @@ import {
   type PermissionService,
 } from "@zcode/core";
 import {
-  type BrowserControlPort,
+  type AgentExecutionTelemetryPort,
   type ContextSourcePort,
   type FileSystemPort,
   type HttpClientPort,
@@ -37,6 +36,7 @@ import { parseProviderQualifiedModelSelection } from "./provider-registry-select
 import type { ZCodeAppOptions } from "./types.js";
 
 export interface ScriptWorkflowAgentRuntimeDeps {
+  agentTelemetry: AgentExecutionTelemetryPort;
   appOptions: ZCodeAppOptions;
   appVersion: string;
   artifactStore?: ToolArtifactStorePort;
@@ -64,13 +64,6 @@ export function createScriptWorkflowAgentRuntime(input: {
   deps: ScriptWorkflowAgentRuntimeDeps;
   request: WorkflowAgentCallInput;
   traceContext: TraceContext;
-  /**
-   * **父会话**的浏览器端口（主 runtime 用的那一份）。在场即给子代理 Browser Use：这里用
-   * `forChildSession` 派生出子端口——tab 归属是子会话自己的 id，workspace / clientMode 取父会话，
-   * runtime 关闭时连 tab 一起关并撤销登记。只有 dwf actor 传：它的 runtime 在 run dispose 时必然
-   * `closeBrowserSession`；legacy workflow child 没有关闭链路，不传。
-   */
-  browserControlPort?: BrowserControlPort;
   /**
    * 覆盖 child runtime 的配置切片。dwf actor 用它落工具面：`workflowActorToolPolicy` 给出
    * `toolDisallowlist`（全集的减法），而 `request.opts.tools` 只能表达 allowlist——两者不是
@@ -115,15 +108,6 @@ export function createScriptWorkflowAgentRuntime(input: {
     throw new Error(`Workflow child model must be provider-qualified: ${input.request.opts.model}`);
   }
   const modelSelection = requestedSelection ?? parentSelection;
-  // Browser Use：actor 的 tab 归属是子会话自己的 sessionId（默认 tabOwner），workspace /
-  // clientMode 经 forChildSession 登记回父会话解析；actor runtime 关闭时连 tab 一起关并
-  // 撤销登记。legacy workflow child 不传端口——它没有关闭链路，留下的是永不回收的登记。
-  // 见 .agents/specs/browser-subagent-shared-tabs.md。
-  const childBrowserControlPort =
-    input.browserControlPort?.forChildSession?.({
-      childSessionId: input.childSessionId,
-      parentSessionId: input.deps.sessionId,
-    }) ?? input.browserControlPort;
   return new AgentRuntime(
     input.childSessionId,
     {
@@ -143,7 +127,9 @@ export function createScriptWorkflowAgentRuntime(input: {
     {
       ...createRuntimeDeps(input.deps, input.traceContext, input.childSessionId, {
         // 对外交互端口只能由父 runtime 铸造：子会话不是客户端认识的身份。
-        // 直接透传未改写的 permissionBroker 会让桌面无法匹配根会话，权限应答永久等待。
+        // 这里过去直接用 `appOptions.providerRuntimeHeadersPort` /
+        // `deps.permissionBroker`，于是 actor 带着 `sess_dwf-…` 去问桌面，桌面
+        // `requireSession` 抛错、response 永不发出，子代理在首个模型请求前挂死。
         agentId: input.childSessionId,
         agentType: input.request.opts?.agentType ?? "zcode-workflow",
         childSessionId: input.childSessionId,
@@ -152,14 +138,13 @@ export function createScriptWorkflowAgentRuntime(input: {
           ? {}
           : { parentTurnId: input.traceContext.turnId }),
       }),
-      ...(childBrowserControlPort === undefined
-        ? {}
-        : { browserControlPort: childBrowserControlPort }),
       ...(input.workflowSubmitPort ? { workflowSubmitPort: input.workflowSubmitPort } : {}),
       ...(input.workflowSubmitPort && input.workflowSubmitSchema
         ? { workflowSubmitSchema: input.workflowSubmitSchema }
         : {}),
-      ...(input.workflowEscalatePort ? { workflowEscalatePort: input.workflowEscalatePort } : {}),
+      ...(input.workflowEscalatePort
+        ? { workflowEscalatePort: input.workflowEscalatePort }
+        : {}),
       ...(input.modelRequestAdmission
         ? { modelRequestAdmission: input.modelRequestAdmission }
         : {}),
@@ -174,8 +159,10 @@ function createRuntimeDeps(
   clientPortsContext: ChildClientPortsContext,
 ): ConstructorParameters<typeof AgentRuntime>[2] {
   return {
+    agentTelemetry: deps.agentTelemetry,
+    agentTelemetryCausation: deps.agentTelemetry.captureCausation(),
     // Script workflow child 具有独立生命周期；用 Link 保留发起关系。
-
+    agentTelemetryCausationMode: "linked_root",
     appVersion: deps.appVersion,
     artifactStore: deps.artifactStore,
     contextSourcePort:
@@ -212,7 +199,6 @@ function createRuntimeDeps(
           caCertFile: deps.configResult.config.network.caCertFile,
         },
         outputRootDir: join(deps.storageRoot, "cli", "exec"),
-        bashOutputTempDir: tmpdir(),
         processEnv: deps.appOptions.env ?? process.env,
       }),
     fileSystemPort: deps.appOptions.fileSystemPort ?? createNodeFileSystemAdapter(),
@@ -232,7 +218,7 @@ function createRuntimeDeps(
     mcpPort: deps.mcpPort,
     modelFactory: deps.modelFactory,
     resolveEffectiveModelSelection: deps.appOptions.resolveEffectiveModelSelection,
-    // permissionBroker 由父 runtime 派生，路由身份已改写成父会话。
+    // permissionBroker + providerRuntimeHeadersPort 都在这里面：父 runtime 派生，路由身份已改写成父会话。
     ...deps.runtime.createChildClientPorts(clientPortsContext),
     permissionService: deps.permissionService,
     sessionStore: deps.sessionStore,

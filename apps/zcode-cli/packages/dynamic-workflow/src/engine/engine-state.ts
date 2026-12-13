@@ -15,11 +15,9 @@ import type { ImportedWorldQueue } from "./imported-cache.js";
 import type { ArtifactOp } from "../facade/registry.js";
 import type {
   ImportedRunCache,
-  InstanceRef,
   JournalStorePort,
   RunEvent,
   RunStopReason,
-  StoredEvent,
   WorkflowDriver,
   WorkflowError,
 } from "./types.js";
@@ -71,14 +69,9 @@ export interface EngineState {
   /** run 级失败（first-wins；见 engine-settlement.ts 的 settleFailed）。 */
   failRun(error: WorkflowError): void;
   /** 事件既落 journal 又扇出（Boundary C）；出生阶段在引擎的漏斗里补上。 */
-  record(event: RunEvent, committed?: StoredEvent): void;
+  record(event: RunEvent): void;
   /** 站点序号的唯一铸造点。 */
   nextOrdinal(siteId: string): number;
-  /**
-   * 受 replay 结算次序约束地释放一次命中。
-   * 非 resume、或次序表里没有这个实例时立即执行 `release`。
-   */
-  holdForReplay(instance: InstanceRef, release: () => void): void;
 
   /** 本 run 已发布的报告条数（REPORT_CAPS.maxItemsPerRun 的计数器，跨 resume 连续）。 */
   reportCount(): number;

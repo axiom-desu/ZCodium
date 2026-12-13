@@ -8,7 +8,7 @@ import { DEFAULT_ENABLED_OFFICIAL_PLUGIN_IDS } from "./official-plugin-definitio
 import { getPluginStorageRoot } from "./paths.js";
 import type { ZCodeAppOptions } from "./types.js";
 
-export async function resolveStartupPlugins(input: {
+export function resolveStartupPlugins(input: {
   cliStorageRoot: string;
   configResult: ConfigResult;
   env?: NodeJS.ProcessEnv;
@@ -16,13 +16,13 @@ export async function resolveStartupPlugins(input: {
   options: Pick<ZCodeAppOptions, "officialPluginRoots" | "pluginStorageRoot">;
   startupTimer: StartupTimer;
   workingDirectory: string;
-}): Promise<PluginLoadOutcome> {
+}): PluginLoadOutcome {
   const pluginStorageRoot =
     input.options.pluginStorageRoot ?? getPluginStorageRoot(input.cliStorageRoot);
   const pluginOutcome = discoverNodePluginsSync({
     config: input.configResult.config.plugins,
     env: input.env ?? process.env,
-    officialPluginRoots: await resolveOfficialPluginRoots({
+    officialPluginRoots: resolveOfficialPluginRoots({
       extraRoots: input.options.officialPluginRoots,
       logger: input.logger,
       storageRoot: pluginStorageRoot,

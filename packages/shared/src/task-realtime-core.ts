@@ -9,7 +9,7 @@ import type { ZCodeTaskMigrationSource, ZCodeTaskMode } from "./zcode-task-types
 import { zcodeAgentProviderSchema } from "./zcode-agent-policy.js";
 import { zcodePermissionResponseSchema } from "./zcode-protocol-legacy-types.js";
 // merge 冲突解决：两侧分别在相邻行新增独立 import（本分支 hook trust review
-// 决策 schema、错误分类 schema），二者无语义交集，均保留。
+// 决策 schema、staging telemetry error attribution schema），二者无语义交集，均保留。
 import { workspaceHookReviewDecisionSchema } from "./zcode-protocol-v4/workspace-hook-review.js";
 import { errorAttributionSchema } from "./zcode-protocol-v4/snapshot.js";
 

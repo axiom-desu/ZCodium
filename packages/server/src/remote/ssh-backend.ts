@@ -1,10 +1,10 @@
 /* eslint-disable max-lines -- SSH backend 集中维护连接、exec、SFTP 上传和 fallback 进度链路；集中维护以避免拆分引入远端连接回归。 */
-import { safeLogArgs, resolveZCodeRuntimeEnv, type SSHConnectOptions } from "@zcode/shared";
 import { Client as SSHClient } from "ssh2";
 import type { ConnectConfig } from "ssh2";
 import { createReadStream } from "node:fs";
 import { posix } from "node:path";
 import { Emitter } from "@zcode/rpc";
+import { resolveZCodeRuntimeEnv } from "@zcode/shared";
 import type {
   IRemoteBackend,
   RemoteDisconnectEvent,
@@ -29,13 +29,6 @@ import {
   createKeyboardInteractiveResponder,
   normalizeSSHConnectError,
 } from "@zcode/server/remote/sshAuth.js";
-import {
-  createSSHHostVerifier,
-  formatHostKeyRejectionError,
-  getSSHKnownHostsPath,
-  SSHHostKeyStore,
-  type SSHHostKeyRejection,
-} from "@zcode/server/remote/sshKnownHosts.js";
 import {
   createSSHUploadProgressReporter,
   formatSSHUploadError,
@@ -105,10 +98,6 @@ export class SSHBackend implements IRemoteBackend {
   private disposed = false;
   private hasEverConnected = false;
   private disconnectReported = false;
-  // 本次连接尝试中 hostVerifier 记录的拒绝原因。ssh2 对 verify(false) 只抛固定的
-  // "Host denied (verification failed)"，分不清密钥变更与存储故障；verifier 先行记录，
-  // onClientError 优先把它换成可区分、可操作的产品错误。
-  private hostKeyRejection: SSHHostKeyRejection | null = null;
   private readonly disconnectEmitter = new Emitter<RemoteDisconnectEvent>();
   readonly onDidDisconnect = this.disconnectEmitter.event;
 
@@ -118,13 +107,11 @@ export class SSHBackend implements IRemoteBackend {
       // dispose 期间保留监听器只为吸收这类迟到事件，不能再向上层重复报告或触发未捕获异常。
       return;
     }
-    const normalizedError = this.hostKeyRejection
-      ? formatHostKeyRejectionError(this.hostKeyRejection, getSSHKnownHostsPath())
-      : normalizeSSHConnectError(error);
+    const normalizedError = normalizeSSHConnectError(error);
     // ready 之后如果底层连接抖动，ssh2 仍会发出 "error" 事件。
     // 若没有常驻监听，Node 会把它当成未捕获异常直接抛出，可能导致 host 进程崩溃。
     // 这里先记录错误详情再上报断连；上层收到断连后会退出 host，反过来会丢掉真实 error 文案。
-    console.error(...safeLogArgs(["[ssh] client error:", normalizedError]));
+    console.error("[ssh] client error:", normalizedError);
     this.reportDisconnect("error", normalizedError);
   };
 
@@ -141,24 +128,6 @@ export class SSHBackend implements IRemoteBackend {
     this.client.on("error", this.onClientError);
     this.client.on("close", this.onClientClose);
     this.client.on("end", this.onClientEnd);
-    // SSH 主机密钥 TOFU 校验（spec: ssh-remote-hardening.md 缺陷 1）。
-    // 不注入 hostVerifier 时 ssh2 接受任意主机密钥，中间人可冒充目标主机完成密钥交换，
-    // 用户密码 / 私钥口令会直接交给冒充者——这正是会执行任意命令的远端 Agent 部署链路。
-    // 存储键复用 buildSshRemoteHostKey（已排除密码与私钥口令），known_hosts 不落凭据。
-    const hostVerifier = createSSHHostVerifier({
-      store: new SSHHostKeyStore(),
-      target: {
-        kind: "ssh",
-        host: options.host,
-        port: options.port,
-        username: options.username,
-        privateKeyPath: options.privateKeyPath,
-        password: options.password,
-      } satisfies SSHConnectOptions,
-      onRejection: (rejection) => {
-        this.hostKeyRejection = rejection;
-      },
-    });
     this.config = buildSSHConnectConfig({
       host: options.host,
       port: options.port,
@@ -167,7 +136,6 @@ export class SSHBackend implements IRemoteBackend {
       passphrase: options.privateKeyPassphrase,
       password: options.password,
       agent: options.agent,
-      hostVerifier,
     });
     if (resolveZCodeRuntimeEnv(process.env) === "development") {
       this.config.debug = (message: string) => {
@@ -177,7 +145,7 @@ export class SSHBackend implements IRemoteBackend {
         if (!shouldLogSSHDebugMessage(message)) {
           return;
         }
-        console.debug(...safeLogArgs([`[ssh2] ${message}`]));
+        console.debug(`[ssh2] ${message}`);
       };
     }
     if (typeof options.password === "string" && options.password.length > 0) {
@@ -256,9 +224,7 @@ export class SSHBackend implements IRemoteBackend {
 
     if (platform !== reportedPlatform) {
       console.warn(
-        ...safeLogArgs([
-          `[ssh] detect: uname reported ${reportedPlatform}, but kernel ostype is ${kernelOstype}; fallback to ${platform}`,
-        ]),
+        `[ssh] detect: uname reported ${reportedPlatform}, but kernel ostype is ${kernelOstype}; fallback to ${platform}`,
       );
     }
 
@@ -277,7 +243,7 @@ export class SSHBackend implements IRemoteBackend {
     throwIfUploadAborted(options?.signal);
     this.assertNotDisposed();
     const uploadLabel = formatSSHUploadLabel(resolved);
-    console.log(...safeLogArgs([`[ssh] upload: resolved ${uploadLabel} to ${resolved}`]));
+    console.log(`[ssh] upload: resolved ${uploadLabel} to ${resolved}`);
     const dir = posix.dirname(resolved);
     await this.execSimple(`mkdir -p ${quotePosixShellArg(dir)}`);
 
@@ -302,9 +268,7 @@ export class SSHBackend implements IRemoteBackend {
       // 新连接会创建新的 backend，自然会重新探测 SFTP 能力。
       this.execUploadOnly = true;
       console.warn(
-        ...safeLogArgs([
-          `[ssh] upload: switching ${uploadLabel} from sftp to exec pipe after ${this.describeUploadFailure(error)}`,
-        ]),
+        `[ssh] upload: switching ${uploadLabel} from sftp to exec pipe after ${this.describeUploadFailure(error)}`,
       );
       await this.uploadViaExec(localPath, resolved, options);
     }
@@ -328,7 +292,7 @@ export class SSHBackend implements IRemoteBackend {
           // remote deploy 会执行大量短命令，成功退出的 code=0 日志没有排查价值且会刷屏。
           // 这里只保留失败退出码，正常流程由上层的阶段日志和进度日志表达。
           if (code !== 0) {
-            console.warn(...safeLogArgs([`[ssh] exec channel failed: code=${code}`]));
+            console.warn(`[ssh] exec channel failed: code=${code}`);
           }
           onClose.fire(code ?? 0);
         };
@@ -469,9 +433,7 @@ export class SSHBackend implements IRemoteBackend {
           return;
         }
         console.log(
-          ...safeLogArgs([
-            `[ssh] upload: started via sftp for ${uploadLabel} (${localPath} -> ${resolvedRemotePath})`,
-          ]),
+          `[ssh] upload: started via sftp for ${uploadLabel} (${localPath} -> ${resolvedRemotePath})`,
         );
 
         const readStream = createReadStream(localPath);
@@ -487,7 +449,7 @@ export class SSHBackend implements IRemoteBackend {
           settled = true;
           options?.signal?.removeEventListener("abort", abortOnce);
           reportProgress(transferredBytes, true);
-          console.log(...safeLogArgs([`[ssh] upload: completed via sftp for ${uploadLabel}`]));
+          console.log(`[ssh] upload: completed via sftp for ${uploadLabel}`);
           sftp.end();
           resolve();
         };
@@ -543,9 +505,7 @@ export class SSHBackend implements IRemoteBackend {
             return;
           }
           console.error(
-            ...safeLogArgs([
-              `[ssh] upload: local read failed for ${uploadLabel}: ${formatSSHUploadError(error)}`,
-            ]),
+            `[ssh] upload: local read failed for ${uploadLabel}: ${formatSSHUploadError(error)}`,
           );
           rejectOnce(error, "local-read", `Failed to read local file ${localPath}`);
         });
@@ -570,9 +530,7 @@ export class SSHBackend implements IRemoteBackend {
     const parentDir = posix.dirname(resolvedRemotePath);
     const command = `mkdir -p ${quotePosixShellArg(parentDir)} && cat > ${quotePosixShellArg(resolvedRemotePath)}`;
     console.log(
-      ...safeLogArgs([
-        `[ssh] upload: started via exec pipe for ${uploadLabel} (${localPath} -> ${resolvedRemotePath})`,
-      ]),
+      `[ssh] upload: started via exec pipe for ${uploadLabel} (${localPath} -> ${resolvedRemotePath})`,
     );
     const stream = await this.exec(command);
 
@@ -622,15 +580,11 @@ export class SSHBackend implements IRemoteBackend {
         options?.signal?.removeEventListener("abort", abortOnce);
         reportProgress(transferredBytes, true);
         if (code !== 0) {
-          console.error(
-            ...safeLogArgs([
-              `[ssh] upload: exec pipe failed for ${uploadLabel}: exit code ${code}`,
-            ]),
-          );
+          console.error(`[ssh] upload: exec pipe failed for ${uploadLabel}: exit code ${code}`);
           reject(new Error(`SSH exec upload failed with exit code ${code}`));
           return;
         }
-        console.log(...safeLogArgs([`[ssh] upload: completed via exec pipe for ${uploadLabel}`]));
+        console.log(`[ssh] upload: completed via exec pipe for ${uploadLabel}`);
         resolve();
       });
     });

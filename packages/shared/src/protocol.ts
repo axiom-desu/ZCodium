@@ -1,10 +1,10 @@
+import type { RemoteAssetInstallMode } from "./remoteAssetInstallMode.js";
 import type { RemoteResourcePackageSelection } from "./remoteResourcePackages.js";
 import type { ProviderFamilyDomain } from "./model-provider-family.js";
 import type { ProviderFamilyConnectionSelectionSettings } from "./provider-family-connection-selection.js";
+import type { ZCodeProvider } from "./zcode-task-types-core.js";
 import type { WorkspacePurpose } from "./workspacePurpose.js";
-import type { DynamicWorkflowMode } from "./dynamic-workflow-feature.js";
 import type { EmbeddedBrowserViewportPreference } from "./browser-use/command-metadata.js";
-import type { AppToolSearchMode } from "./app-runtime-preferences.js";
 
 // ── Domain types ──
 
@@ -131,6 +131,7 @@ export interface SSHRemoteTargetSnapshot {
   /** 用户建立连接时选择的 SSH config Host alias，仅用于 UI 展示。 */
   sshConfigAlias?: string;
   privateKeyPath?: string;
+  assetInstallMode?: RemoteAssetInstallMode;
   resourcePackages?: RemoteResourcePackageSelection;
   /**
    * SSH 密码不会写入 setting.json。
@@ -155,24 +156,10 @@ export interface DockerRemoteTargetSnapshot {
   container: string;
 }
 
-export interface ServerRemoteTargetSnapshot {
-  kind: "server";
-  url: string;
-  name?: string;
-  workspacePath?: string;
-  serverId?: string;
-  /**
-   * Server token 不写入 setting.json。
-   * 这里只保存 credentialService 的键名，恢复时再读取真实 token。
-   */
-  tokenCredentialKey?: string;
-}
-
 export type RemoteTargetSnapshot =
   | SSHRemoteTargetSnapshot
   | WSLRemoteTargetSnapshot
-  | DockerRemoteTargetSnapshot
-  | ServerRemoteTargetSnapshot;
+  | DockerRemoteTargetSnapshot;
 
 export interface RemoteWorkspaceSessionSnapshot {
   /** 远程 workspace 的真实绝对路径 */
@@ -248,6 +235,8 @@ export interface ResourceUsageSnapshot {
 }
 
 export interface AppSettings {
+  /** 当前 App/Host 不再显示提交前体验套餐推荐；不改变任何入口的模型选择。 */
+  startPlanRecommendationDismissed?: boolean;
   recentProjects: string[]; // 最近项目列表，最多保留 10 个
   locale: Locale; // 界面语言
   /**
@@ -285,8 +274,6 @@ export interface AppSettings {
   computerUseComposerEntryHidden?: boolean;
   /** 自动归档已完成旧任务的总开关 */
   taskAutoArchiveEnabled?: boolean;
-  /** 自动归档修复后的一次性关闭标记；只用于设置迁移，不参与归档判断。 */
-  taskAutoArchiveResetVersion?: 1;
   /** 自动归档阈值；当任务最后更新时间早于该天数时允许被归档 */
   taskAutoArchiveOlderThanDays?: number;
   /** Windows 桌面端关闭窗口时隐藏到托盘；其它平台忽略 */
@@ -323,9 +310,10 @@ export interface AppSettings {
   /** Agent 提问五分钟无人回答时是否允许自动继续；缺失按开启兼容旧配置。 */
   askUserQuestionAutoResolutionEnabled?: boolean;
   /** 是否完整保留 Model I/O；开启后不轮转、不限额重置、不压缩或裁剪，鉴权信息仍会脱敏。 */
+  modelIoFullRetentionEnabled?: boolean;
   /** 设置页中每个 Provider Family 当前唯一的结构化连接选择。 */
   providerFamilyConnectionSelections?: ProviderFamilyConnectionSelectionSettings;
-  /** ZAI / BigModel 账号 provider family 运行域。 */
+  /** 用户通过 WelcomeScreen 成功连接后确认的 ZAI / BigModel provider family 运行域。 */
   providerFamilyDomain?: ProviderFamilyDomain;
   /** 最近一次设置或清空 providerFamilyDomain 的时间。 */
   providerFamilyDomainUpdatedAt?: number;
@@ -333,13 +321,6 @@ export interface AppSettings {
   providerFamilyDomainMigrated?: boolean;
   /** 新建或冷恢复 Session 是否为 Bash 注入 bfs/ugrep 增强；默认启用。 */
   nativeSearchEnhancementsEnabled?: boolean;
-  /** 新建或冷恢复 Session 的工具搜索模式；缺省 Off，热 resume 保持原值。 */
-  toolSearchMode?: AppToolSearchMode;
-  /**
-   * 用户选的动态工作流模式（docs/dynamic-workflow/launch.md「The user's choice」）。缺席 = 跟随服务端
-   * 提供的模式；只在功能已提供且执行端引擎受支持时生效。patch 侧用 `""` 哨兵表示「删除选择」。
-   */
-  dynamicWorkflowMode?: DynamicWorkflowMode;
   /** 新建或冷恢复 Session 是否启用 Memory；默认关闭。 */
   memoryEnabled?: boolean;
   onboardingOccupation?:
@@ -361,17 +342,11 @@ export interface AppSettings {
   proactiveSuggestionsEnabled?: boolean;
   /** 上次关闭时的完整 workspace 会话（含本地与远端 workspace） */
   lastWorkspaceSession?: PersistedWorkspaceSessionEntry[];
-  /** Source Server/Profile/workspace 目录；Host Directory 的唯一持久化位置（不另建 DB）。 */
-  sourceServers?: import("./source-server/contracts.js").SourceServerRecord[];
-  connectionProfiles?: import("./source-server/contracts.js").ConnectionProfile[];
-  sourceServerWorkspaceHistory?: import("./source-server/contracts.js").SourceServerWorkspaceHistoryEntry[];
-  /** 旧 legacy 远端条目已迁移到 Source Directory；只用于一次性迁移判定。 */
-  sourceServerDirectoryMigrationVersion?: 1;
   /** 上次关闭时激活的 tab 索引 */
   lastActiveTabIndex?: number;
   /** 每个 workspace 的最后活跃 taskId，下次打开自动恢复 */
   lastActiveTaskByWorkspace?: Record<string, string>;
-  /** 数据目录的根路径（替代 homedir），默认为 os.homedir()；.zcodium/v2 后缀不变 */
+  /** 数据目录的根路径（替代 homedir），默认为 os.homedir()；.zcode/v2 后缀不变 */
   dataBaseDir?: string;
   /** 自动更新安装完成后，等待首次启动展示的版本说明 */
   pendingPostUpdateReleaseNotes?: {
@@ -391,18 +366,4 @@ export interface AppSettings {
   settingsSyncFirstRunPromptHandled?: boolean;
   /** 设置页里的临时 endpoint override；正式/测试默认 base url 由 ZCODE_BASE_URL env 管理。 */
   zcodeEndpointOrigin?: string;
-  /** 手机远控：外部端点设备注册 Sid；passHash 存 credential store（web-remote-control:external-relay:pass_hash）。 */
-  webRemoteControlExternalRelayDevice?: { deviceSid: string };
-  /** 手机远控：上次开启时的工作区 / 初始任务，用于启动恢复。 */
-  webRemoteControlLastEnabledContext?: {
-    workspacePath: string;
-    workspaceIdentity?: string;
-    initialTaskId?: string;
-  };
-  /** 手机远控端点模式：lan = 仅同网直连（默认）；custom = 用户自备隧道 / relay。 */
-  webRemoteControlEndpointMode?: "lan" | "custom";
-  /** 手机远控：custom 模式的用户自备端点地址（如 wss://域名/ws）。 */
-  webRemoteControlCustomEndpointUrl?: string;
-  /** 手机远控：本机设备标识（首次开启时生成，写入 QR 的 mid 参数）。 */
-  webRemoteControlDeviceMid?: string;
 }

@@ -10,13 +10,10 @@ import type {
   TraceId,
   TurnId,
 } from "@zcode/contracts";
-import type { ModelCallWrapper, ModelToolCall } from "@zcode/contracts";
-import type { ToolScheduleItem } from "../tool/scheduler.js";
+import type { ModelToolCall as ToolCall } from "@zcode/contracts";
 
-// 内部调用保存目标身份；包装标记只在模型协议出口还原，执行/调度不读取包装参数。
-export interface ToolCall extends ModelToolCall {
-  modelCallWrapper?: ModelCallWrapper;
-}
+// Re-export ToolCall for consumers of this module
+export type { ModelToolCall as ToolCall } from "@zcode/contracts";
 
 // Note: ModelMessage is defined locally to avoid conflicts with contracts' ModelMessage
 // which uses ToolCallPayload[] instead of ModelToolCall[]
@@ -124,6 +121,12 @@ export interface ToolScheduleState {
   items: ToolScheduleItem[];
   parallelGroups: ToolCallId[][];
   executionOrder: ToolCallId[];
+}
+
+export interface ToolScheduleItem {
+  toolCallId: ToolCallId;
+  dependencies: ToolCallId[];
+  canRunParallel: boolean;
 }
 
 export interface PermissionRequestState {

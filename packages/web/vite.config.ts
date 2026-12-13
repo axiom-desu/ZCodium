@@ -1,3 +1,4 @@
+import { readFileSync } from "node:fs";
 import { resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { defineConfig, loadEnv } from "vite";
@@ -5,24 +6,38 @@ import react from "@vitejs/plugin-react";
 import tailwindcss from "@tailwindcss/vite";
 import { pdfJsCMapsPlugin } from "../ui/vite/pdfJsCMapsPlugin.js";
 import { thirdPartyNoticesVitePlugin } from "../../scripts/third-party-notices.mjs";
-import { collectRollingAppVersion } from "../../scripts/rolling-app-version.mjs";
 // Vite 配置在 Node 加载期执行，不能导入 @zcode/shared 根入口。
 // 根入口包含 NodeNext 风格的源码 re-export，Node 会按真实文件查找 .js 并在 bootstrap 阶段失败。
-import { pickProductEndpointEnv } from "@zcode/shared/zcodeEndpoint";
+import {
+  resolveRuntimeZCodeEndpointOrigin,
+  pickProductEndpointEnv,
+  resolveZaiOAuthClientId,
+  resolveZaiOAuthOrigin,
+} from "@zcode/shared/zcodeEndpoint";
 
 const HERE = fileURLToPath(new URL(".", import.meta.url));
 const REPO_ROOT = resolve(HERE, "../..");
-// 版本串唯一来源：与桌面 app、server 同源（scripts/rolling-app-version.mjs）。
-const { appVersion: version } = collectRollingAppVersion();
+const { version } = JSON.parse(readFileSync(resolve(REPO_ROOT, "package.json"), "utf-8"));
 
 function resolveZCodeEnv(value: string | undefined): "test" | "production" {
   return value?.trim().toLowerCase() === "production" ? "production" : "test";
 }
 
 export default defineConfig(({ mode }) => {
-  // 启动脚本和 CI 显式传入的环境优先于本地 .env 文件。
+  // `.env*` 只提供链接常量；当前产品环境由启动脚本或 CI 注入 ZCODE_ENV。
+  // 启动脚本通过 process.env 显式选择 test/production；它必须优先于 .env 文件，
+  // 否则 share:test 可能被 mode 的旧配置误解析到错误 endpoint。
   const env = { ...loadEnv(mode, REPO_ROOT, ""), ...process.env };
   const zcodeEnv = resolveZCodeEnv(env.ZCODE_ENV);
+  const endpointEnv = {
+    ...env,
+    ZCODE_ENV: zcodeEnv,
+  };
+  const zcodeEndpointOrigin = resolveRuntimeZCodeEndpointOrigin(endpointEnv);
+  const zaiOAuthOrigin = resolveZaiOAuthOrigin(endpointEnv);
+  // ZAI OAuth client_id 是公开标识，允许注入浏览器包；secret/token 不得走 VITE_。
+  const zaiOAuthClientId = resolveZaiOAuthClientId(endpointEnv);
+
   return {
     plugins: [pdfJsCMapsPlugin(), react(), tailwindcss(), thirdPartyNoticesVitePlugin()],
     resolve: {
@@ -41,6 +56,13 @@ export default defineConfig(({ mode }) => {
     server: {
       port: 5173,
       proxy: {
+        // Web 登录本地调试时，OAuth token 交换必须先命中线上同源接口。
+        // 该专用代理放在 `/api` 通配代理之前，避免被转发到本地 server 导致 404。
+        "/api/v1/oauth/token": {
+          target: zcodeEndpointOrigin,
+          changeOrigin: true,
+          secure: true,
+        },
         // 将 /ws 和 /api 请求代理到 server（默认 3030 端口）
         "/ws": { target: "ws://localhost:3030", ws: true },
         "/api": { target: "http://localhost:3030" },
@@ -64,18 +86,16 @@ export default defineConfig(({ mode }) => {
       __ZCODE_VERSION__: JSON.stringify(version),
       __ZCODE_COMMIT__: JSON.stringify(env.ZCODE_COMMIT || "unknown"),
       __ZCODE_ENV__: JSON.stringify(zcodeEnv),
+      "import.meta.env.VITE_ZCODE_BASE_URL": JSON.stringify(zcodeEndpointOrigin),
+      // 兼容旧 Web runtime 读取名；新代码统一读 VITE_ZCODE_BASE_URL。
+      "import.meta.env.VITE_ZCODE_ENDPOINT_ORIGIN": JSON.stringify(zcodeEndpointOrigin),
+      // 明确注入 OAuth 公开配置，避免 Web 端在不同 mode 下隐式依赖源码 fallback。
+      "import.meta.env.VITE_ZAI_OAUTH_CLIENT_ID": JSON.stringify(zaiOAuthClientId),
+      "import.meta.env.VITE_ZAI_OAUTH_ORIGIN": JSON.stringify(zaiOAuthOrigin),
     },
     build: {
       // 生产不在浏览器产物暴露 sourceMappingURL，避免客户端侧还原业务源码。
       sourcemap: mode === "production" ? "hidden" : true,
-      rollupOptions: {
-        // 多入口：index.html（Web 工作台）+ mobile.html（手机远控 SPA）。
-        // 移动端产物由桌面 main 的 web-remote 静态目录托管（electron-builder extraResources）。
-        input: {
-          index: resolve(HERE, "index.html"),
-          mobile: resolve(HERE, "mobile.html"),
-        },
-      },
     },
   };
 });

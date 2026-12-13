@@ -6,24 +6,22 @@ export {
   IProviderSettingsService,
   type ModelSelectionView,
   type ModelSelectionViewInput,
-  type ListProviderModelsInput,
-  type ProviderModelCatalogMetadata,
-  type ProviderModelCatalogResult,
   type ProviderSettingsProviderView,
   type ProviderSettingsView,
 } from "./model-provider/providerFacadeServices.js";
+export {
+  createAccountRequestAuthService,
+  type IAccountRequestAuthService,
+  type AccountRequestAuthInput,
+  type AccountRequestAuthMaterial,
+  type AccountRequestAuthResolver,
+} from "./model-provider/accountRequestAuthService.js";
 export { IProviderProvisioningTargetService } from "./model-provider/providerProvisioning.js";
 export {
   collectServiceMemoryDiagnostics,
   memoryDiagnosticsRegistry,
   registerMemoryDiagnosticsProvider,
 } from "./memoryDiagnostics.js";
-
-export { IMobileProjectDirectoryService } from "./mobile-project-directory/contract.js";
-export type {
-  MobileProjectRoot,
-  MobileProjectRootIdentity,
-} from "./mobile-project-directory/contract.js";
 
 // Accessor
 export type { IServiceAccessor } from "./accessor.js";
@@ -77,18 +75,15 @@ export { ISettingService } from "./setting/setting.js";
 // Credential service — ICredentialService is both a type (interface) and value (descriptor)
 export { ICredentialService } from "./credential/credential.js";
 
-// Source Server 管理服务 — 只导出 descriptor/类型；实现位于 desktop Host。
-export {
-  ISourceServerManagementService,
-  type CreateConnectionProfileInput,
-  type UpdateConnectionProfileInput,
-} from "./source-server-management/sourceServerManagement.js";
-
 // Broadcast service — IBroadcastService is both a type (interface) and value (descriptor)
 export { IBroadcastService } from "./broadcast/broadcast.js";
 
-// Onboarding 完成记录服务（仅本地持久化）
+// Onboarding 完成记录服务（本地持久化，后续上传服务器）
 export { IOnboardingRecordService } from "./onboarding/onboardingRecord.js";
+export type {
+  CreateOnboardingRecordServiceOptions,
+  OnboardingRecordServiceFactory,
+} from "./onboarding/onboardingRecord.js";
 // 这里只能导出 descriptor 和类型。根 index 会被 renderer 经 value import 拉进浏览器包，
 // 若 value 导出 createOnboardingRecordService，会连带 fs/atomicFileUtils → @zcode/shared/node →
 // node:timers/promises 整条 Node 链进浏览器，模块加载直接抛错导致整个应用黑屏。
@@ -131,26 +126,6 @@ export type {
 export type { ZCodeTaskListItem } from "./session/zcodeTaskListTypes.js";
 
 export { IWindowControllerService } from "./window-controller/windowController.js";
-// 根入口必须保持 browser-safe：project/contract.js 只导出描述符与类型。
-// createProjectService / legacy-single-root 等 Node 工厂依赖 node:crypto/node:fs，
-// 只能从 @zcode/services/node 取，否则 renderer 打包会把 node:* 带进来。
-export { IProjectService } from "./project/contract.js";
-export type {
-  ProjectDirectories,
-  ProjectRoot,
-  ProjectTask,
-  ProjectTaskGroup,
-  ProjectTaskGroupColor,
-  ProjectTaskGroupMember,
-  ProjectTaskGroupMoveInput,
-  ProjectTaskGroupNode,
-  ProjectTaskGroupStructure,
-  ProjectTaskGroupTopOrder,
-  ProjectTaskRef,
-  ProjectTree,
-  SaveProjectInput,
-  VirtualProject,
-} from "./project/contract.js";
 export type {
   WindowHostControllerFrame,
   WindowHostControllerMutation,
@@ -164,8 +139,6 @@ export {
   type ZCodeAgentLocalRuntimeChildProcesses,
   ZCODE_AGENT_RUNTIME_UNAVAILABLE_CODE,
 } from "./zcode-agent/zcodeAgent.js";
-// Host 会话偏好（本地/远端 Host 同一构造点）；纯函数，renderer 可安全导入。
-export { buildHostSessionRuntimePreferences } from "./zcode-agent/hostSessionRuntimePreferences.js";
 export {
   isZCodeAgentMcpStatusModeUnsupportedError,
   ZCODE_AGENT_MCP_STATUS_MODE_UNSUPPORTED_ERROR_CODE,
@@ -223,16 +196,6 @@ export type {
   ZCodeSessionWorkspaceTarget,
 } from "./zcode-session/zcodeSession.js";
 
-// Bots service — IBotsService is both a type (interface) and value (descriptor).
-export { IBotsService } from "./bots/bots.js";
-export type {
-  BotBindCodeResult,
-  BotCreateBindCodeParams,
-  BotListWorkspaceRefsParams,
-  BotSaveBotParams,
-  BotTestResult,
-} from "./bots/bots.js";
-
 // Hooks service — IHooksService is both a type (interface) and value (descriptor).
 export { IHooksService } from "./hooks/hooks.js";
 
@@ -249,6 +212,9 @@ export type { SessionRealtimePort } from "./session/sessionRealtimePort.js";
 // FileWatcher service — IFileWatcherService is both a type (interface) and value (descriptor)
 export { IFileWatcherService } from "./fileWatcher/fileWatcher.js";
 
+// OAuth service — IOAuthService is both a type (interface) and value (descriptor)
+export { IOAuthService } from "./oauth/oauth.js";
+
 // UsageStats service — IUsageStatsService is both a type (interface) and value (descriptor)
 export { IUsageStatsService } from "./usage-stats/usageStats.js";
 
@@ -256,7 +222,10 @@ export { IUsageStatsService } from "./usage-stats/usageStats.js";
 export type { IStorageService } from "./storage/contract.js";
 
 // CodingPlanSubscription service — ICodingPlanSubscriptionService is both a type (interface) and value (descriptor)
-export { ICodingPlanSubscriptionService } from "./coding-plan-subscription/codingPlanSubscription.js";
+export {
+  ICodingPlanSubscriptionService,
+  type OffPeakClientConfig,
+} from "./coding-plan-subscription/codingPlanSubscription.js";
 export {
   IClientScenesService,
   type ClientSceneConfig,
@@ -266,6 +235,9 @@ export {
   type ClientScenesResponse,
 } from "./client-scenes/clientScenes.js";
 export { isValidCronExpr } from "./session/automationCronValidation.js";
+// 闲时任务管理服务（与 automation 服务面独立）；接口/描述符 browser-safe。
+export { IOffPeakTaskService } from "./session/offPeakTask.js";
+export type { OffPeakUpdateTaskParams } from "./session/offPeakTask.js";
 
 // Skills service — ISkillsService is both a type (interface) and value (descriptor)
 export { ISkillsService } from "./skills/skills.js";
@@ -282,6 +254,11 @@ export {
   type CuaPermissionStatusUnavailable,
   isCuaPermissionStatusAvailable,
 } from "./cua-permission-broker/cuaPermissionService.js";
+export {
+  ICuaPipSessionService,
+  type CuaPipSessionService,
+} from "./cua-permission-broker/cuaPipSession.js";
+
 // Plugins service — IPluginsService is both a type (interface) and value (descriptor)
 export { IPluginsService } from "./plugins/plugins.js";
 // 设置页插件管理薄服务（UI 平台能力面不再直触 zcodeAgentService）
@@ -295,6 +272,8 @@ export { ICommandsService } from "./commands/commands.js";
 
 export { ISettingsSyncService } from "./settings-sync/settingsSync.js";
 
+export { IFeedbackService } from "./feedback/feedback.js";
+export type { FeedbackUploadProgress } from "./feedback/feedback.js";
 export { IPromptAttachmentTransferService } from "./prompt-attachment-transfer/promptAttachmentTransfer.js";
 export type {
   PromptAttachmentStageParams,
@@ -302,39 +281,21 @@ export type {
   PromptAttachmentTransferPhase,
   PromptAttachmentTransferProgress,
 } from "./prompt-attachment-transfer/promptAttachmentTransfer.js";
-// 插件 UI 桥：描述符、参数类型与工厂；App-Provided Tools 另有独立描述符。
-export {
-  createPluginUiBridgeService,
-  createPluginUiAppToolsService,
-  createPluginUiSamplingService,
-  IPluginUiSamplingService,
-  type PluginUiSamplingParams,
-  type PluginUiCancelSamplingParams,
-  PluginUiBridgeError,
-  IPluginUiAppToolsService,
-  type PluginUiAppToolInstanceParams,
-  type PluginUiAppToolCallParams,
-  type PluginUiAppToolAcceptedResult,
-  type PluginUiRegisterAppToolsParams,
-  type PluginUiRegisterAppToolsResult,
-  type PluginUiResolveAppToolCallParams,
-} from "./plugin-ui-bridge/index.js";
-export {
-  IPluginUiBridgeService,
-  type PluginUiCallToolParams,
-  type PluginUiCallToolResult,
-  type PluginUiPrepareSandboxParams,
-  type PluginUiReadResourceParams,
-  type PluginUiReadResourceResult,
-  type PluginUiPluginScope,
-  type PluginUiListResourcesParams,
-  type PluginUiListResourcesResult,
-  type PluginUiListResourceTemplatesResult,
-  type PluginUiResourceSubscriptionParams,
-  type PluginUiSurfaceEntry,
-  type PluginUiWorkspaceTarget,
-} from "./plugin-ui-bridge/contract.js";
+export type {
+  CreateFeedbackTicketInput,
+  FeedbackAttachment,
+  FeedbackAttachmentKind,
+  FeedbackComment,
+  FeedbackDeviceInfo,
+  FeedbackListQuery,
+  FeedbackListResult,
+  FeedbackReporter,
+  FeedbackTicketDetail,
+  FeedbackTicketFramework,
+  FeedbackTicketModule,
+  FeedbackTicketSeverity,
+  FeedbackTicketStatus,
+  FeedbackTicketSummary,
+  FeedbackTicketType,
+} from "@zcode/shared";
 export { IClientConfigService } from "./client-config/clientConfig.js";
-
-export { IGenUiService } from "./gen-ui/contract.js";
-export type { GenUiPrepareParams } from "./gen-ui/contract.js";

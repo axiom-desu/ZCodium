@@ -1,4 +1,3 @@
-import { PersistedToolSearchContentSchema } from "@zcode/contracts";
 import {
   COMPLETED_TOOL_PART_METADATA_SCHEMA_VERSION,
   type CompletedToolPartMetadata,
@@ -7,7 +6,9 @@ import {
 import { createMcpToolDisplay } from "../../tool/executor/result-display.js";
 
 export function mcpToolPartMetadata(
-  presentation: { serverName: string; toolName: string; description?: string } | undefined,
+  presentation:
+    | { serverName: string; toolName: string; description?: string }
+    | undefined,
 ): CompletedToolPartMetadata | undefined {
   const display = createMcpToolDisplay(presentation);
   return display
@@ -15,9 +16,9 @@ export function mcpToolPartMetadata(
     : undefined;
 }
 
-export function completedToolPartMetadata(result: ToolExecutionResult): CompletedToolPartMetadata {
-  // 只保存严格校验的有序文本/引用数组；字符串与失败结果不产生发现记录。
-  const modelContent = PersistedToolSearchContentSchema.safeParse(result.modelContent);
+export function completedToolPartMetadata(
+  result: ToolExecutionResult,
+): CompletedToolPartMetadata {
   const serialization = result.serialization
     ? {
         truncated: result.serialization.truncated,
@@ -31,7 +32,6 @@ export function completedToolPartMetadata(result: ToolExecutionResult): Complete
     : undefined;
   return {
     schemaVersion: COMPLETED_TOOL_PART_METADATA_SCHEMA_VERSION,
-    ...(modelContent.success ? { modelContent: modelContent.data } : {}),
     ...(result.display ? { display: result.display } : {}),
     ...(serialization ? { serialization } : {}),
     // resume 需要恢复模型当时真实读到的文件快照；只依赖 tool_result 文本

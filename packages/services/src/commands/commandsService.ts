@@ -6,13 +6,10 @@ import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "nod
 import {
   ZCODE_COMMAND_AGENT_SOURCE,
   ZCODE_COMMAND_AGENT_SOURCES,
-  ZCODE_PLUGIN_MANIFEST_DIR_NAME,
-  ZCODE_USER_DATA_DIR_NAME,
-  ZCODE_WORKSPACE_CONFIG_DIR_NAME,
   type CommandAgentSource,
-  type CommandConfig,
   type CommandCreateParams,
   type CommandDeleteParams,
+  type CommandConfig,
   type CommandSetEnabledParams,
   type CommandUpdateParams,
   type CommandsListResult,
@@ -23,7 +20,6 @@ import {
   type ZCodeCommand,
 } from "@zcode/shared";
 import { DEFAULT_ENABLED_OFFICIAL_PLUGIN_IDS } from "@zcode/shared";
-import { withFileLock } from "@zcode/shared/node";
 import type { ICommandsService } from "./commands.js";
 import { CommandFileParser, type CommandFileFormat } from "./commandFileParser.js";
 import { readInstalledPluginRoots } from "#src/plugins/installedPluginRoots.js";
@@ -50,14 +46,14 @@ const ENABLE_OVERRIDE_KEY = "enable";
 const HOME_PREFIX = "~/";
 const ZCODE_OFFICIAL_PLUGIN_MARKETPLACE = "zcode-plugins-official";
 const ZCODE_INLINE_PLUGIN_MARKETPLACE = "inline";
-const ZCODE_PLUGIN_MANIFEST_PATH = join(ZCODE_PLUGIN_MANIFEST_DIR_NAME, "plugin.json");
+const ZCODE_PLUGIN_MANIFEST_PATH = join(".zcode-plugin", "plugin.json");
 const CLAUDE_PLUGIN_MANIFEST_PATH = join(".claude-plugin", "plugin.json");
 const CODEX_PLUGIN_MANIFEST_PATH = join(".codex-plugin", "plugin.json");
 const ZCODE_COMMAND_DESCRIPTOR: CommandAgentSourceDescriptor = {
   agentSource: "zcodeAgent",
   directorySource: "zcode",
-  userDirectorySegments: [ZCODE_USER_DATA_DIR_NAME, "commands"],
-  workspaceDirectorySegments: [ZCODE_WORKSPACE_CONFIG_DIR_NAME, "commands"],
+  userDirectorySegments: [".zcode", "commands"],
+  workspaceDirectorySegments: [".zcode", "commands"],
   fileExtension: ".md",
   format: "markdown",
   namespaceSeparator: "/",
@@ -90,7 +86,7 @@ function getUserCommandsRoot(agentSource?: CommandAgentSource): string {
 }
 
 function getUserCliConfigPath(): string {
-  return join(resolveUserHomeDir(), ZCODE_USER_DATA_DIR_NAME, "cli", "config.json");
+  return join(resolveUserHomeDir(), ".zcode", "cli", "config.json");
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -111,22 +107,6 @@ async function writeUserCliConfig(config: Record<string, unknown>): Promise<void
   const filePath = getUserCliConfigPath();
   await mkdir(dirname(filePath), { recursive: true });
   await writeFile(filePath, `${JSON.stringify(config, null, 2)}\n`, "utf-8");
-}
-
-/**
- * 在跨进程锁内完成 config.json 的读-改-写。
- *
- * Bug 原因：config.json 由 Main、Host 与 CLI 共同写入，原先各调用点锁外读、锁外写，
- * 后写的一方用旧快照整文件覆盖其他进程刚写入的字段（跨进程丢更新）。
- * 修复依据：与 credentialService 相同，让跨进程锁覆盖读取、合并和原子替换的全过程。
- */
-async function updateUserCliConfig(
-  update: (config: Record<string, unknown>) => Record<string, unknown>,
-): Promise<void> {
-  const filePath = getUserCliConfigPath();
-  await withFileLock(filePath, async () => {
-    await writeUserCliConfig(update(await readUserCliConfig()));
-  });
 }
 
 function readCommandEnabledOverrides(config: Record<string, unknown>): Map<string, boolean> {
@@ -223,7 +203,7 @@ function readStorageDirFromConfig(config: Record<string, unknown>): string {
   const storage = isRecord(config.storage) ? config.storage : {};
   return typeof storage.dir === "string" && storage.dir.trim().length > 0
     ? storage.dir
-    : "~/.zcodium";
+    : "~/.zcode";
 }
 
 function readPluginConfigFromConfig(config: Record<string, unknown>): PluginConfigSummary {
@@ -544,7 +524,7 @@ export function createCommandsService(_options?: CommandsServiceOptions): IComma
     const enabledOverrides = await readCommandEnabledOverridesFromUserConfig();
 
     // ZCode Agent 需要先合并所有 workspace 目录，再合并所有 user 目录；
-    // 按每个目录交错读取 project/user 会让 user .zcodium 抢在 workspace .agents 前面。
+    // 按每个目录交错读取 project/user 会让 user .zcode 抢在 workspace .agents 前面。
     for (const agentSource of agentSources) {
       const descriptors =
         agentSource === ZCODE_COMMAND_AGENT_SOURCE
@@ -617,7 +597,7 @@ export function createCommandsService(_options?: CommandsServiceOptions): IComma
       descriptor.format,
     );
     await writeFile(filePath, content, "utf-8");
-    await updateUserCliConfig((config) => setCommandEnabledOverride(config, filePath, true));
+    await writeUserCliConfig(setCommandEnabledOverride(await readUserCliConfig(), filePath, true));
 
     const parsed = CommandFileParser.parseCommandFile(content, filePath, descriptor.format);
     if (!parsed) {
@@ -698,17 +678,13 @@ export function createCommandsService(_options?: CommandsServiceOptions): IComma
       enabledOverrides.has(params.oldFilePath)
     ) {
       // 禁用状态按命令文件路径存放；编辑命令改名会换文件路径，必须迁移 override，
-      // 否则用户刚禁用的命令会因为改名重新启用。迁移是 config 的纯函数，放进锁内基于最新值计算，
-      // 避免用锁外旧快照整文件写回。
-      const previousFilePath = params.oldFilePath;
-      const previousEnabled = enabledOverrides.get(previousFilePath) ?? true;
-      await updateUserCliConfig((config) =>
-        setCommandEnabledOverride(
-          setCommandEnabledOverride(config, previousFilePath, true),
-          newFilePath,
-          previousEnabled,
-        ),
+      // 否则用户刚禁用的命令会因为改名重新启用。
+      const migratedConfig = setCommandEnabledOverride(
+        setCommandEnabledOverride(await readUserCliConfig(), params.oldFilePath, true),
+        newFilePath,
+        enabledOverrides.get(params.oldFilePath) ?? true,
       );
+      await writeUserCliConfig(migratedConfig);
     }
 
     const parsed = CommandFileParser.parseCommandFile(content, newFilePath, descriptor.format);
@@ -749,13 +725,18 @@ export function createCommandsService(_options?: CommandsServiceOptions): IComma
         throw error;
       }
     }
-    await updateUserCliConfig((config) => setCommandEnabledOverride(config, params.filePath, true));
+    await writeUserCliConfig(
+      setCommandEnabledOverride(await readUserCliConfig(), params.filePath, true),
+    );
   }
 
   async function setCommandEnabled(params: CommandSetEnabledParams): Promise<void> {
-    await updateUserCliConfig((config) =>
-      setCommandEnabledOverride(config, params.filePath, params.enabled),
+    const nextConfig = setCommandEnabledOverride(
+      await readUserCliConfig(),
+      params.filePath,
+      params.enabled,
     );
+    await writeUserCliConfig(nextConfig);
   }
 
   async function getPrimaryUserCommandsDirectory(params?: {
@@ -1015,7 +996,7 @@ async function discoverCommandsFromDirectorySources(params: {
       scope: params.scope,
       ...(params.projectPath ? { projectPath: params.projectPath } : {}),
     });
-    // `.zcodium` 是强优先级来源；只要读到有效命令，同 scope 的 `.agents` 就不再参与。
+    // `.zcode` 是强优先级来源；只要读到有效命令，同 scope 的 `.agents` 就不再参与。
     if (descriptor.directorySource === "zcode" && discoveredCount > 0) {
       break;
     }

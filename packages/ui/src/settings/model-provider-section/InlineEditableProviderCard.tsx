@@ -7,7 +7,6 @@ import {
   type ProviderSettingsFormModel,
 } from "@/lib/providerSettingsFormTypes.js";
 import type { ModelConnectivityResult } from "@zcode/shared";
-import type { ProviderModelCatalogResult } from "@zcode/services";
 import {
   isApiKeyAccess,
   type ProviderApiType,
@@ -145,7 +144,6 @@ export function InlineEditableProviderCard({
   onDeletePersonalModel,
   onDelete,
   onTestModel,
-  onFetchModels,
   onReorderModelIds,
   readOnlyEndpoints,
   presetApiKeyUrl,
@@ -173,8 +171,6 @@ export function InlineEditableProviderCard({
   onDeletePersonalModel?: (providerId: string, modelId: string) => Promise<unknown>;
   onDelete?: () => void | Promise<void>;
   onTestModel?: (providerId: string, modelId: string) => Promise<ModelConnectivityResult>;
-  /** 拉取该 Provider 的模型目录；仅 API Key 型自定义 Provider 装配。 */
-  onFetchModels?: (providerId: string) => Promise<ProviderModelCatalogResult>;
   onReorderModelIds?: (modelIds: string[]) => Promise<void>;
   readOnlyEndpoints?: boolean;
   presetApiKeyUrl?: string;
@@ -292,34 +288,43 @@ export function InlineEditableProviderCard({
         ? target.operation === "delete"
           ? {
               pending: "settings.modelProvider.modelDeleting",
+              success: "settings.modelProvider.modelDeleteSuccess",
               failure: "settings.modelProvider.modelDeleteFailure",
             }
           : {
               pending: "settings.modelProvider.modelSaving",
+              success: "settings.modelProvider.modelSaveSuccess",
               failure: "settings.modelProvider.modelSaveFailure",
             }
         : {
             pending: "settings.modelProvider.providerSaving",
+            success: "settings.modelProvider.providerSaveSuccess",
             failure: "settings.modelProvider.providerSaveFailure",
           };
-      if (target.modelId)
+      notification.showFeedback({
+        key: dedupeKey,
+        message: notification.formatMessage(
+          {
+            id: messageIds.pending,
+          },
+          messageValues,
+        ),
+        state: "pending",
+        durationMs: 0,
+      });
+      try {
+        await operation();
+        if (!shouldApplyProviderSaveCompletion(draftRevisionRef.current, revision)) return;
         notification.showFeedback({
           key: dedupeKey,
           message: notification.formatMessage(
             {
-              id: messageIds.pending,
+              id: messageIds.success,
             },
             messageValues,
           ),
-          state: "pending",
-          durationMs: 0,
+          state: "success",
         });
-      try {
-        await operation();
-        if (!shouldApplyProviderSaveCompletion(draftRevisionRef.current, revision)) return;
-        // 成功由输入值、模型列表和弹窗关闭体现，自动保存不堆叠横幅干扰编辑。
-        // 失败反馈仍保留；显式连通性测试由独立入口展示结果。
-        notification.dismissFeedback(dedupeKey);
       } catch (error) {
         selfSaveRequestedRef.current = false;
         if (shouldApplyProviderSaveCompletion(draftRevisionRef.current, revision)) {
@@ -803,17 +808,6 @@ export function InlineEditableProviderCard({
 
       {statusSection}
 
-      {/* 账号连接方式已从本仓库移除：这里只给只读说明，不再渲染任何看起来可填的控件，
-          避免用户以为填了 Key 或点了开关就能连上。 */}
-      {isAccountProvider ? (
-        <p
-          role="note"
-          className="rounded-lg border border-border bg-surface px-3 py-2 text-ui-base text-foreground-subtle"
-        >
-          {intl.formatMessage({ id: "settings.modelProvider.accountAccessRetired" })}
-        </p>
-      ) : null}
-
       <div className="space-y-3">
         {isAccountProvider ? null : (
           <ProviderConnectionSection
@@ -852,19 +846,8 @@ export function InlineEditableProviderCard({
           providerName={getProviderFormLabel(provider)}
           providerEnabled={provider.enabled}
           providerAccess={provider.config.access}
-          apiFormat={apiFormat}
           models={models}
           onTestModel={onTestModel ? handleTestModel : undefined}
-          onFetchModels={
-            onFetchModels
-              ? async () => {
-                  // 与连通性测试同一顺序：目录读取用的是已落盘配置，
-                  // 先把本卡片草稿 flush 出去，否则会拿旧 baseUrl/apiKey 发请求。
-                  await commitPendingDraft("model-catalog");
-                  return onFetchModels(provider.providerId);
-                }
-              : undefined
-          }
           onModelCommit={handleModelCommit}
           onModelEnabledChange={handleModelEnabledChange}
           onDeleteModel={handleDeleteModel}

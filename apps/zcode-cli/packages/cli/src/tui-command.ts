@@ -1,4 +1,3 @@
-import { safeLogArgs, safeDiagnosticFrames } from "@zcode/shared";
 import type { RunContext, GlobalOptions } from "@zcode/shared-types";
 import { resolveZCodeRuntimeEnv } from "@zcode/shared";
 import { createNodeClipboardImageReader } from "./clipboard-image.js";
@@ -12,12 +11,7 @@ import { resolveTuiStartupLocale } from "./tui-startup-locale.js";
 import { createWorkspacePathSuggestionProvider } from "./tui-workspace-paths.js";
 import { resolveWorkspaceGitBranch } from "./tui-workspace-git.js";
 import { createCliModeState, currentCliMode } from "./tui-command-state.js";
-import type {
-  CliPermissionMode,
-  CliResumeRequest,
-  RunDependencies,
-  ToolSearchMode,
-} from "./cli-types.js";
+import type { CliPermissionMode, CliResumeRequest, RunDependencies } from "./cli-types.js";
 
 export const runTuiCommand = async (
   ctx: RunContext,
@@ -28,7 +22,6 @@ export const runTuiCommand = async (
   resumeRequest?: CliResumeRequest,
   toolDisallowlist?: readonly string[],
   forceMcs = false,
-  toolSearchMode: ToolSearchMode = "off",
 ): Promise<number> => {
   try {
     const modeState = createCliModeState(mode);
@@ -51,7 +44,6 @@ export const runTuiCommand = async (
       startupLocale,
       toolDisallowlist,
       forceMcs,
-      toolSearchMode,
       options.browserUse,
       options.browserExecutable,
     );
@@ -77,7 +69,7 @@ export const runTuiCommand = async (
             initialMode: currentCliMode(modeState),
             initialModel: metadata.model,
             initialThoughtLevel: metadata.thoughtLevel,
-            modelSetupRequired: metadata.modelSetupRequired,
+            loginRequired: metadata.loginRequired,
             locale: metadata.locale ?? startupLocale,
             theme: metadata.theme ?? "auto",
             modelOptions: metadata.modelOptions,
@@ -118,10 +110,10 @@ export const runTuiCommand = async (
       await promptHandler.close?.();
     }
   } catch (error) {
-    const message = JSON.stringify(safeLogArgs([error]));
+    const message = error instanceof Error ? error.message : String(error);
     ctx.stderr.write(`Error: ${message}\n`);
     if (options.verbose && error instanceof Error && error.stack) {
-      ctx.stderr.write(`${safeDiagnosticFrames(error.stack).join("\n")}\n`);
+      ctx.stderr.write(`${error.stack}\n`);
     }
     return 1;
   }

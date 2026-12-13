@@ -1,16 +1,13 @@
-import { selectBrowserFileData } from "@zcode/ui";
+import { recordArmsCustomEventForE2E } from "@zcode/ui";
 import { DesktopCommandIds, buildLocalMediaPreviewUrl, type IPlatformService } from "@zcode/shared";
 
 import { desktopBrowserPlatformBridge } from "./desktopBrowserPlatformBridge.js";
-import { createDesktopPluginSandboxPlatform } from "./plugin-sandbox/desktopPluginSandboxPlatform.js";
 
 export function createDesktopPlatform(options: {
   isLocalDevelopmentRuntime: boolean;
 }): IPlatformService {
   return {
-    selectFileData: selectBrowserFileData,
     canSelectFilePath: true,
-    pluginSandbox: createDesktopPluginSandboxPlatform(),
     createLocalMediaPreviewUrl: buildLocalMediaPreviewUrl,
     isLocalDevelopmentRuntime: options.isLocalDevelopmentRuntime,
     selectDirectory: () => window.zcode.selectDirectory(),
@@ -19,31 +16,15 @@ export function createDesktopPlatform(options: {
     createTempTextAttachment: (payload) => window.zcode.createTempTextAttachment(payload),
     onRemoteConnectionLog: (handler) => window.zcode.onRemoteConnectionLog(handler),
     onRemoteSessionClosed: (handler) => window.zcode.onRemoteSessionClosed(handler),
-    onBotRemoteWorkspaceReconnected: (handler) =>
-      window.zcode.onBotRemoteWorkspaceReconnected(handler),
     activateOrSetWorkspace: (path) =>
       window.zcode.activateOrSetWorkspace?.(path) ?? Promise.resolve({ activated: false }),
     connectRemote: (remoteOptions, requestId, context) =>
       window.zcode.connectRemote(remoteOptions, requestId, context),
     cancelPendingRemoteConnection: (requestId) =>
       window.zcode.cancelPendingRemoteConnection?.(requestId) ?? Promise.resolve(),
-    requestSourceSettingsAttachment: (sourceServerId) =>
-      window.zcode.requestSourceSettingsAttachment(sourceServerId),
     bindRemoteWorkspaceSessionContext: (context) =>
       window.zcode.bindRemoteWorkspaceSessionContext?.(context) ?? Promise.resolve(),
     disposeRemoteSession: (sessionId) => window.zcode.disposeRemoteSession(sessionId),
-    startWebRemoteControl: (request) => window.zcode.startWebRemoteControl(request),
-    stopWebRemoteControl: () => window.zcode.stopWebRemoteControl(),
-    getWebRemoteControlStatus: () => window.zcode.getWebRemoteControlStatus(),
-    refreshWebRemoteControlPairing: (request) =>
-      window.zcode.refreshWebRemoteControlPairing(request),
-    syncWebRemoteControlWorkspaces: (payload) =>
-      window.zcode.syncWebRemoteControlWorkspaces(payload),
-    syncWebRemoteControlTasks: (payload) => window.zcode.syncWebRemoteControlTasks(payload),
-    onWebRemoteControlStatusChanged: (handler) =>
-      window.zcode.onWebRemoteControlStatusChanged(handler),
-    onWebRemoteControlReconnectWorkspace: (handler) =>
-      window.zcode.onWebRemoteControlReconnectWorkspace(handler),
     isDockerAvailable: () => window.zcode.isDockerAvailable(),
     listWSLDistros: () => window.zcode.listWSLDistros(),
     listDockerContainers: () => window.zcode.listDockerContainers(),
@@ -57,7 +38,6 @@ export function createDesktopPlatform(options: {
     canOpenCommunity: (locale) => window.zcode.canOpenCommunity(locale),
     openInFileManager: (path) => window.zcode.openInFileManager(path),
     openExternalFile: (path) => window.zcode.openExternalFile(path),
-    getBuiltinProviderConfigFile: () => window.zcode.getBuiltinProviderConfigFile(),
     openCuaPermissionOnboarding: window.zcode.openCuaPermissionOnboarding
       ? (permissionOptions) =>
           window.zcode.openCuaPermissionOnboarding?.(permissionOptions) ??
@@ -68,21 +48,32 @@ export function createDesktopPlatform(options: {
           window.zcode.prepareCuaHelperPermissionDrag?.() ??
           Promise.resolve({ success: false, error: "not_supported" })
       : undefined,
-    requestCuaPermissions: window.zcode.requestCuaPermissions
-      ? () =>
-          window.zcode.requestCuaPermissions?.() ??
-          Promise.resolve({ ok: false, accessibility: false, screenRecording: false })
-      : undefined,
-    openCuaPermissionSystemSettings: window.zcode.openCuaPermissionSystemSettings
-      ? () => window.zcode.openCuaPermissionSystemSettings?.() ?? Promise.resolve(false)
-      : undefined,
     startCuaHelperPermissionDrag: window.zcode.startCuaHelperPermissionDrag
       ? () => window.zcode.startCuaHelperPermissionDrag?.()
       : undefined,
+    registerOAuthState: (payload) => window.zcode.registerOAuthState(payload),
+    onOAuthCallback: (callback) => window.zcode.onOAuthCallback(callback),
+    onPaymentCallback: (callback) => window.zcode.onPaymentCallback(callback),
+    onShareImport: (callback) => window.zcode.onShareImport?.(callback) ?? (() => {}),
     notifyRendererReady: () => window.zcode.notifyRendererReady(),
-    reportDiagnostic: (record) => window.zcode.reportDiagnostic(record),
-    reportRendererHeapSample: (sample) => window.zcode.reportRendererHeapSample(sample),
+    reportTelemetryEvent: (payload) => window.zcode.reportTelemetryEvent(payload),
+    reportArmsCustomEvent: (payload) => {
+      recordArmsCustomEventForE2E(payload);
+      return window.zcode.reportArmsCustomEvent(payload);
+    },
+    getRendererActionTraceConfig: window.zcode.getRendererActionTraceConfig
+      ? () => window.zcode.getRendererActionTraceConfig!()
+      : undefined,
+    onRendererActionTraceConfigChanged: window.zcode.onRendererActionTraceConfigChanged
+      ? (callback) => window.zcode.onRendererActionTraceConfigChanged!(callback)
+      : undefined,
     reportLocalTtftBatch: (batch) => window.zcode.reportLocalTtftBatch(batch),
+    reportRendererActionTraceBatch: window.zcode.reportRendererActionTraceBatch
+      ? (batch) => window.zcode.reportRendererActionTraceBatch!(batch)
+      : undefined,
+    reportRendererHeapSample: window.zcode.reportRendererHeapSample
+      ? (sample) => window.zcode.reportRendererHeapSample!(sample)
+      : undefined,
     showTaskNotification: (payload) => window.zcode.showTaskNotification(payload),
     syncWindowTabs: (paths) => window.zcode.syncWindowTabs(paths),
     syncWindowUnreadCount: (count) => window.zcode.syncWindowUnreadCount(count),
@@ -109,6 +100,8 @@ export function createDesktopPlatform(options: {
       return window.zcode.onOpenWorkspace?.(handler) ?? (() => {});
     },
     onOpenWorkspacePath: (handler) => window.zcode.onOpenWorkspacePath?.(handler) ?? (() => {}),
+    onOpenFeedbackDialog: (handler) => window.zcode.onOpenFeedbackDialog?.(handler) ?? (() => {}),
+    onOpenTicketsPanel: (handler) => window.zcode.onOpenTicketsPanel?.(handler) ?? (() => {}),
     onWindowFullscreenChanged: (handler) => window.zcode.onWindowFullscreenChanged(handler),
     getDesktopWindowChromeState: window.zcode.getDesktopWindowChromeState
       ? () => window.zcode.getDesktopWindowChromeState!()
@@ -165,5 +158,7 @@ export function createDesktopPlatform(options: {
       window.zcode.getSystemLocale?.() ??
       Promise.resolve(navigator.language.toLowerCase().startsWith("zh") ? "zh-CN" : "en-US"),
     setTitleBarTheme: (theme) => window.zcode.setTitleBarTheme(theme),
+    getDeviceId: () =>
+      (window as Window & { __ZCODE_DEVICE_ID__?: string }).__ZCODE_DEVICE_ID__ ?? "",
   };
 }

@@ -1,7 +1,6 @@
 import { randomUUID } from "node:crypto";
 import { appendFile, mkdir, readFile, readdir, rename, writeFile } from "node:fs/promises";
 import { homedir } from "node:os";
-import { ZCODE_USER_DATA_DIR_NAME } from "@zcode/shared";
 import { dirname, extname, isAbsolute, join, normalize, parse } from "node:path";
 import type {
   WorkflowDefinition,
@@ -33,7 +32,7 @@ interface WorkflowIndexFile {
   runs: WorkflowRunListItem[];
 }
 
-const DEFAULT_WORKFLOW_ROOT = join(homedir(), ZCODE_USER_DATA_DIR_NAME, "cli", "workflows");
+const DEFAULT_WORKFLOW_ROOT = join(homedir(), ".zcode", "cli", "workflows");
 const WORKFLOW_DEFINITION_FILE_EXTENSION = ".json";
 
 export class NodeWorkflowStore implements WorkflowStorePort {

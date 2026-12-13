@@ -1,5 +1,4 @@
 import { join } from "node:path";
-import { tmpdir } from "node:os";
 import { createNodeContextSourceAdapter } from "@zcode/adapters/context";
 import { createNodeExecutionAdapter } from "@zcode/adapters/exec";
 import { createNodeFileSystemAdapter } from "@zcode/adapters/fs";
@@ -21,6 +20,7 @@ import {
   type WorkflowAgentRunner,
 } from "@zcode/core";
 import {
+  type AgentExecutionTelemetryPort,
   createChildTraceContext,
   createSessionId,
   type ContextSourcePort,
@@ -43,6 +43,7 @@ import type { PrepareUserExecutionBoundary, ZCodeAppOptions } from "./types.js";
 import { createWorkflowMethods, type WorkflowFacade } from "./workflow-methods.js";
 
 interface CreateWorkflowFacadeDeps {
+  agentTelemetry: AgentExecutionTelemetryPort;
   appOptions: ZCodeAppOptions;
   appVersion: string;
   artifactStore?: ToolArtifactStorePort;
@@ -291,21 +292,23 @@ function createWorkflowChildRuntime(
       workingDirectory: deps.workingDirectory,
     },
     {
+      agentTelemetry: deps.agentTelemetry,
+      agentTelemetryCausation: deps.agentTelemetry.captureCausation(),
       // Workflow 在父工具返回后独立调度，不能伪装成父 Span 的同步 Child。
-
+      agentTelemetryCausationMode: "linked_root",
       eventStore: createInMemorySessionEventStore(),
       sessionStore: deps.sessionStore,
       logger: deps.logger,
       executionPort:
         deps.appOptions.executionPort ??
         createNodeExecutionAdapter({
+          onToolExecResource: deps.appOptions.onToolExecResource,
           network: {
             httpProxy: deps.configResult.config.network.httpProxy,
             noProxy: deps.configResult.config.network.noProxy,
             caCertFile: deps.configResult.config.network.caCertFile,
           },
           outputRootDir: join(deps.storageRoot, "cli", "exec"),
-          bashOutputTempDir: tmpdir(),
           processEnv: deps.appOptions.env ?? process.env,
         }),
       fileSystemPort: deps.appOptions.fileSystemPort ?? createNodeFileSystemAdapter(),
@@ -337,7 +340,7 @@ function createWorkflowChildRuntime(
       eventSink: deps.eventSink,
       modelFactory: deps.modelFactory,
       resolveEffectiveModelSelection: deps.appOptions.resolveEffectiveModelSelection,
-      // 权限交互端口由父 runtime 派生（permissionBroker）：
+      // 对外交互端口由父 runtime 派生（permissionBroker + providerRuntimeHeadersPort）：
       // 子会话不是协议客户端认识的身份，直接透传 appOptions 的端口会让反向请求发到一个
       // 客户端找不到的 session 上、response 永不回来。
       ...deps.runtime.createChildClientPorts({

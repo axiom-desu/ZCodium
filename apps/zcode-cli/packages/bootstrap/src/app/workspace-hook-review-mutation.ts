@@ -3,6 +3,7 @@ import {
   createWorkspaceHookBundleSnapshot,
   type WorkspaceHookBundleSnapshot,
 } from "@zcode/contracts";
+import { digestSummary, workspaceIdentitySummary } from "@zcode/core";
 import {
   buildWorkspaceHookBundleSnapshot,
   readWorkspaceHookProjectSources,
@@ -27,7 +28,7 @@ export function createWorkspaceHookReviewMutationPort(
   options: WorkspaceHookReviewMutationPortOptions,
 ): WorkspaceHookReviewMutationPort {
   const workingDirectory = resolve(options.workingDirectory);
-  const editableConfigPath = resolve(workingDirectory, ".zcodium", "config.json");
+  const editableConfigPath = resolve(workingDirectory, ".zcode", "config.json");
   const lockKey = editableConfigPath;
 
   return {
@@ -39,13 +40,19 @@ export function createWorkspaceHookReviewMutationPort(
         if (current.workspaceIdentity !== input.snapshot.workspaceIdentity) {
           throw new WorkspaceHookMutationError(
             "workspace_hooks_snapshot_mismatch",
-            "Workspace Hook identity changed after review",
+            // 消息会经 controller 进入 telemetry.errorMessage，故此处即脱敏：
+            // identity 本身是绝对路径，禁止上报完整 workspace path。
+            `Workspace Hook identity changed after review (expected ${workspaceIdentitySummary(
+              input.snapshot.workspaceIdentity,
+            )}, got ${workspaceIdentitySummary(current.workspaceIdentity)})`,
           );
         }
         if (current.bundleDigest !== input.snapshot.bundleDigest) {
           throw new WorkspaceHookMutationError(
             "workspace_hooks_bundle_changed",
-            "Workspace Hook bundle changed after review",
+            `Workspace Hook bundle changed after review (expected ${digestSummary(
+              input.snapshot.bundleDigest,
+            )}, got ${digestSummary(current.bundleDigest)})`,
           );
         }
 
@@ -71,7 +78,7 @@ async function rebuildSnapshot(
   });
   if (discovery.errors.length > 0) {
     // 只报文件名，不报绝对路径（「不记录 source path」）；
-    // 完整路径与原始错误保留在 cause 里，走 logger 的 debug 通道而不进 diagnostics。
+    // 完整路径与原始错误保留在 cause 里，走 logger 的 debug 通道而不进 telemetry。
     const failed = discovery.errors[0]?.path;
     throw new WorkspaceHookMutationError(
       "workspace_hooks_config_unreadable",

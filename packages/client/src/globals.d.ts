@@ -27,12 +27,17 @@ import type {
   ApplicationIconInfo,
   ApplicationIconRequest,
   Locale,
+  OAuthStateRegistration,
   PostUpdateReleaseNotesPayload,
   RemoteConnectionRuntimeLog,
   RemoteSessionClosedEvent,
-  BotRemoteWorkspaceReconnectedEvent,
   RemoteTarget,
   SSHConfigAliasOption,
+  RendererTelemetryEventPayload,
+  RendererActionTraceBatchV1,
+  RendererActionTraceConfigV1,
+  RendererHeapSample,
+  TelemetryRendererContext,
   TaskNotificationPayload,
   WindowScreenshotResult,
   EmbeddedBrowserDataClearResult,
@@ -49,16 +54,6 @@ import type {
  */
 declare global {
   interface Window {
-    /** 插件 UI 沙箱 preload 命名空间；旧 preload 下为 undefined。 */
-    zcodePluginSandbox?: {
-      supportsRetainedMove?: boolean;
-      copyImage?(
-        input: import("@zcode/shared/mcp-apps").PluginSandboxCaptureRequest,
-      ): Promise<void>;
-      getOwnerWebContentsId(): Promise<number>;
-      disposeSandbox(sandboxId: string, initId?: number): Promise<void>;
-      consumeUserGesture(sandboxId: string): Promise<boolean>;
-    };
     zcode: {
       connectRemote(
         options: RemoteTarget,
@@ -71,8 +66,6 @@ declare global {
       ): Promise<{ success: boolean; error?: string; sessionId?: string }>;
       /** 取消当前窗口尚未建立完成的远程连接 */
       cancelPendingRemoteConnection?(requestId?: string): Promise<void>;
-      /** 为已在线 Source 请求配置专用 attachment；端口经 window message 投递 */
-      requestSourceSettingsAttachment?(sourceServerId: string): Promise<{ attachmentId: string }>;
       /** 绑定远程 logical session 的 canonical workspace context */
       bindRemoteWorkspaceSessionContext?(context: {
         remoteSessionId: string;
@@ -109,10 +102,6 @@ declare global {
       onRemoteConnectionLog(handler: (entry: RemoteConnectionRuntimeLog) => void): () => void;
       /** 订阅远程 workspace session 关闭事件，返回 disposer */
       onRemoteSessionClosed(handler: (event: RemoteSessionClosedEvent) => void): () => void;
-      /** 订阅 Bot 触发的远程 workspace 重连成功事件，返回 disposer */
-      onBotRemoteWorkspaceReconnected(
-        handler: (event: BotRemoteWorkspaceReconnectedEvent) => void,
-      ): () => void;
       /** 检查目录是否已在其他窗口打开 */
       activateOrSetWorkspace?(path: string): Promise<{ activated: boolean }>;
       /** 同步当前窗口所有 tab 的 workspace 路径到 main 进程 */
@@ -197,7 +186,6 @@ declare global {
       openInFileManager(path: string): Promise<{ success: boolean; error?: string }>;
       /** 使用系统默认应用打开本地文件 */
       openExternalFile(path: string): Promise<{ success: boolean; error?: string }>;
-      getBuiltinProviderConfigFile(): Promise<BuiltinProviderConfigFileInfo>;
       /** 打开 ZCode Computer Use 完整权限引导 */
       openCuaPermissionOnboarding?(
         options?: OpenCuaPermissionOnboardingOptions,
@@ -208,11 +196,31 @@ declare global {
       prepareCuaHelperPermissionDrag?(): Promise<PrepareCuaHelperPermissionDragResult>;
       /** 从权限浮窗拖拽 Helper.app 到 macOS 权限列表 */
       startCuaHelperPermissionDrag?(): void;
+      /** 上报 OAuth state 用于 deep link 路由 */
+      registerOAuthState(payload: OAuthStateRegistration): void;
+      /** 注册 OAuth deep link 回调，返回 disposer */
+      onOAuthCallback(cb: (url: string) => void): () => void;
+      /** 注册支付 deep link 回调，返回 disposer */
+      onPaymentCallback(cb: (url: string) => void): () => void;
       /** 通知 main process renderer 已就绪 */
       notifyRendererReady(): void;
+      /** 同步当前 renderer 的 telemetry 上下文到 main process */
+      syncTelemetryContext(context: TelemetryRendererContext): void;
+      /** 通过 main process 统一上报业务 telemetry 事件 */
+      reportTelemetryEvent(payload: RendererTelemetryEventPayload): Promise<void>;
+      /** 读取 Desktop Renderer 用户操作 Trace 灰度配置。 */
+      getRendererActionTraceConfig?(): Promise<RendererActionTraceConfigV1>;
+      /** 订阅 Renderer 用户操作 Trace 灰度配置变化。 */
+      onRendererActionTraceConfigChanged?(
+        callback: (config: RendererActionTraceConfigV1) => void,
+      ): () => void;
+      /** 发送已结束的 ui_action batch；Main 不返回业务结果。 */
+      reportRendererActionTraceBatch?(batch: RendererActionTraceBatchV1): void;
+      /** 主窗口 renderer 的 60 秒 heap 读数；单向 send，Main 不回执。 */
+      reportRendererHeapSample?(sample: RendererHeapSample): void;
       /** 触发任务状态对应的系统通知 */
       showTaskNotification(payload: TaskNotificationPayload): void;
-      /** 导出日志：打包 ~/.zcodium/v2 及外部 agent 日志为 zip 并在 Finder 中显示 */
+      /** 导出日志：打包 ~/.zcode/v2 及外部 agent 日志为 zip 并在 Finder 中显示 */
       exportLogs(): Promise<{
         success: boolean;
         path?: string;

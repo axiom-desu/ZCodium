@@ -2,7 +2,6 @@ import { Output, jsonSchema } from "ai";
 import type { ModelToolChoice } from "@zcode/contracts";
 import type { EnvRecord } from "./model-execution.js";
 import { toAiSdkMessages } from "./transform.js";
-import { toolSearchHeaders } from "./tool-search.js";
 import { toAiSdkTools } from "./tool-transform.js";
 import type {
   AiSdkGenerateTextOptions,
@@ -10,18 +9,49 @@ import type {
   AiSdkStreamTextOptions,
   ResolvedAiSdkModel,
 } from "./runner-runtime.js";
+import { createModelRequestAttributionHeaders, type ModelStatusContext } from "./runner-status.js";
+
+type ExperimentalIncludeWithResponseBody = {
+  requestBody?: boolean;
+  responseBody?: boolean;
+};
+
+/** zcode-plan 业务码常只出现在 finish chunk 的 response.body，流式路径需显式开启。 */
+function shouldIncludeStreamResponseBody(resolved: ResolvedAiSdkModel): boolean {
+  return (
+    resolved.providerKind === "openai-compatible" && resolved.accountAccess?.mode === "start-plan"
+  );
+}
+
+function mergeRequestHeaders(
+  providerHeaders: Record<string, string> | undefined,
+  attributionHeaders: Record<string, string>,
+): Record<string, string> {
+  return {
+    ...providerHeaders,
+    ...attributionHeaders,
+  };
+}
 
 export function createGenerateTextOptions(input: {
+  anthropicMetadataUserId?: string;
   env?: EnvRecord;
+  includeModelIO: boolean;
   request: AiSdkModelTextRequest;
   resolved: ResolvedAiSdkModel;
+  statusContext: ModelStatusContext;
 }): AiSdkGenerateTextOptions {
   const providerOptions = mergeProviderOptions(
     input.resolved.providerOptions,
     input.request.providerOptions,
   );
-  const requestProviderOptions = withNativeGenerateOutputFormat({
+  const providerOptionsWithMetadata = mergeAnthropicRequestMetadata({
+    metadataUserId: input.anthropicMetadataUserId,
+    providerKind: input.resolved.providerKind,
     providerOptions,
+  });
+  const requestProviderOptions = withNativeGenerateOutputFormat({
+    providerOptions: providerOptionsWithMetadata,
     responseJsonSchema: input.request.responseJsonSchema,
     resolved: input.resolved,
   });
@@ -32,14 +62,12 @@ export function createGenerateTextOptions(input: {
       providerOptions,
       providerKind: input.resolved.providerKind,
       inputFormat: input.resolved.properties?.inputFormat,
-      toolSearchEnabled: input.request.toolSearchEnabled,
     }),
     tools: toAiSdkTools(input.request.tools, {
       providerKind: input.resolved.providerKind,
       modelId: input.resolved.modelId,
       requiresMfjsToolSchema: input.resolved.properties.requiresMfjsToolSchema,
       supportsNativeWebSearch: input.resolved.properties.supportsNativeWebSearch,
-      toolSearchEnabled: input.request.toolSearchEnabled,
     }),
     toolChoice: toAiSdkToolChoice(input.request.toolChoice),
     temperature: input.request.temperature,
@@ -54,26 +82,40 @@ export function createGenerateTextOptions(input: {
       : undefined,
     providerOptions: requestProviderOptions,
     abortSignal: input.request.abortSignal,
-    // 会话/请求/trace 标识只用于本地执行，不能自动作为归因头发送给模型服务。
-    // beta 大小写无关合并去重，不覆盖调用方已有的 anthropic-beta 内容。
-    headers: toolSearchHeaders(input.resolved.headers, input.request.toolSearchEnabled),
+    headers: mergeRequestHeaders(
+      input.resolved.headers,
+      createModelRequestAttributionHeaders(input.statusContext),
+    ),
     // ZCode owns system-message construction in core/context. Keep AI SDK from
     // printing its generic system-message warning to process stderr.
     allowSystemInMessages: true,
     maxRetries: 0,
+    experimental_include: input.includeModelIO
+      ? {
+          requestBody: true,
+          responseBody: true,
+        }
+      : undefined,
   }) as AiSdkGenerateTextOptions;
 }
 
 export function createStreamTextOptions(input: {
+  anthropicMetadataUserId?: string;
   env?: EnvRecord;
+  includeModelIO: boolean;
   request: AiSdkModelTextRequest;
   resolved: ResolvedAiSdkModel;
+  statusContext: ModelStatusContext;
 }): AiSdkStreamTextOptions {
   const providerOptions = mergeProviderOptions(
     input.resolved.providerOptions,
     input.request.providerOptions,
   );
-  const requestProviderOptions = providerOptions;
+  const requestProviderOptions = mergeAnthropicRequestMetadata({
+    metadataUserId: input.anthropicMetadataUserId,
+    providerKind: input.resolved.providerKind,
+    providerOptions,
+  });
   return removeUndefined({
     model: input.resolved.model,
     messages: toAiSdkMessages(input.request.messages, {
@@ -81,14 +123,12 @@ export function createStreamTextOptions(input: {
       providerOptions,
       providerKind: input.resolved.providerKind,
       inputFormat: input.resolved.properties?.inputFormat,
-      toolSearchEnabled: input.request.toolSearchEnabled,
     }),
     tools: toAiSdkTools(input.request.tools, {
       providerKind: input.resolved.providerKind,
       modelId: input.resolved.modelId,
       requiresMfjsToolSchema: input.resolved.properties.requiresMfjsToolSchema,
       supportsNativeWebSearch: input.resolved.properties.supportsNativeWebSearch,
-      toolSearchEnabled: input.request.toolSearchEnabled,
     }),
     toolChoice: toAiSdkToolChoice(input.request.toolChoice),
     temperature: input.request.temperature,
@@ -100,8 +140,10 @@ export function createStreamTextOptions(input: {
     seed: input.request.seed,
     providerOptions: requestProviderOptions,
     abortSignal: input.request.abortSignal,
-    // beta 大小写无关合并去重，不覆盖调用方已有的 anthropic-beta 内容。
-    headers: toolSearchHeaders(input.resolved.headers, input.request.toolSearchEnabled),
+    headers: mergeRequestHeaders(
+      input.resolved.headers,
+      createModelRequestAttributionHeaders(input.statusContext),
+    ),
     // ZCode owns system-message construction in core/context. Keep AI SDK from
     // printing its generic system-message warning to process stderr.
     allowSystemInMessages: true,
@@ -109,7 +151,22 @@ export function createStreamTextOptions(input: {
     // AI SDK 会吞掉 Anthropic message_start 等 metadata 事件；compact 需要
     // 在 adapter 内观察 raw event 才能精确结束 SSE retry，raw chunk 不会上送 Core/UI。
     includeRawChunks: input.request.preserveProviderStreamBoundaries ? true : undefined,
+    // zcode-plan 的业务码可能只在流式响应尾部 body 里，需保留 responseBody 供错误分类读取。
+    experimental_include: createStreamExperimentalInclude(input),
   }) as AiSdkStreamTextOptions;
+}
+
+function createStreamExperimentalInclude(input: {
+  includeModelIO: boolean;
+  resolved: ResolvedAiSdkModel;
+}): ExperimentalIncludeWithResponseBody | undefined {
+  if (input.includeModelIO) {
+    return {
+      requestBody: true,
+      responseBody: true,
+    };
+  }
+  return shouldIncludeStreamResponseBody(input.resolved) ? { responseBody: true } : undefined;
 }
 
 function toAiSdkToolChoice(
@@ -146,6 +203,29 @@ function withNativeGenerateOutputFormat(input: {
     // Lite role 的真实模型 ID 可能不在 AI SDK 的静态能力表中；
     // 显式 schema 必须继续生成目标 output_config，而不能退化成 JSON tool。
     anthropic: { ...anthropicOptions, structuredOutputMode: "outputFormat" },
+  };
+}
+
+function mergeAnthropicRequestMetadata(input: {
+  metadataUserId: string | undefined;
+  providerKind: ResolvedAiSdkModel["providerKind"];
+  providerOptions: Record<string, unknown> | undefined;
+}): Record<string, unknown> | undefined {
+  if (input.providerKind !== "anthropic" || input.metadataUserId === undefined) {
+    return input.providerOptions;
+  }
+
+  const anthropicOptions = asPlainRecord(input.providerOptions?.anthropic) ?? {};
+  const metadata = asPlainRecord(anthropicOptions.metadata) ?? {};
+  return {
+    ...input.providerOptions,
+    anthropic: {
+      ...anthropicOptions,
+      metadata: {
+        ...metadata,
+        userId: input.metadataUserId,
+      },
+    },
   };
 }
 

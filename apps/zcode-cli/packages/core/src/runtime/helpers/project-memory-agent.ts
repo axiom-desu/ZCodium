@@ -1,5 +1,5 @@
-import type { Model, ModelToolContract, TraceContext } from "../deps.js";
-import type { ModelApiOperation } from "@zcode/contracts";
+import type { Model, ModelInputMessage, ModelToolContract, TraceContext } from "../deps.js";
+import type { AgentTelemetryCausation, ModelApiOperation } from "@zcode/contracts";
 import {
   PermissionService,
   createDenyPermissionBroker,
@@ -11,10 +11,12 @@ import type { RuntimeMessageEntry } from "../../agent/message-history.js";
 import type { ReadFileStateMap } from "../../tool/types.js";
 import type { AgentRuntimeInternal } from "../internal.js";
 import { getSessionShellSelectionFromConfig } from "../methods/session-shell-environment.js";
-import { prepareRuntimeProviderRequest } from "./runtime-provider-request-messages.js";
+import { buildRuntimeProviderRequestMessages } from "./runtime-provider-request-messages.js";
+import { createRefreshRuntimeHeadersBeforeModelAttempt } from "../methods/model-runtime-headers.js";
 import { createRuntimeModel, withModelInvocationContext } from "../methods/runtime-model.js";
 
 export interface ProjectMemoryAgentContext {
+  causation?: AgentTelemetryCausation;
   memoryRoot: string;
   providerEntries: readonly RuntimeMessageEntry[];
   midConversationSystem: AgentRuntimeInternal["config"]["midConversationSystem"];
@@ -42,16 +44,25 @@ export function captureProjectMemoryAgentContext(
     createRuntimeModel(runtime, {
       selection: runtime.getSessionModelSelection(),
     });
-  const model = withModelInvocationContext(baseModel, () => ({
+  const model = withModelInvocationContext(baseModel, (request) => ({
+    // Extraction 是 transcript 的消费者；不把它自己的请求写回同一 model-io 目录，
+    // 避免后台链路占用 rollout 槽位并在后续 Extraction 中自反馈。
     metadata: {
       ...traceContextToLogContext(input.traceContext),
       querySource: input.operation,
+      skipTranscript: true,
     },
     modelRequestSessionType: "other",
     modelCall: { operation: input.operation },
+    refreshRuntimeHeadersBeforeAttempt: createRefreshRuntimeHeadersBeforeModelAttempt(runtime, {
+      abortSignal: request.abortSignal,
+      model,
+      traceContext: input.traceContext,
+    }),
     traceContext: input.traceContext,
   }));
   return {
+    causation: runtime.agentTelemetry.captureCausation(),
     memoryRoot: input.memoryRoot,
     // Extraction 会跨异步边界消费这份成员浅快照；它依赖 RuntimeMessageEntry
     // 进入 MessageHistory 后保持不可变。后续只能 append、整体 replace 或 copy-on-write，
@@ -61,33 +72,28 @@ export function captureProjectMemoryAgentContext(
     model,
     operation: input.operation,
     readFileState: new Map(runtime.readFileState),
-    // Memory 的既有执行策略不允许 ToolSearch；历史引用只在此请求投影中降级。
-    tools: runtime
-      .getTools(model)
-      .filter((tool) => tool.name !== "ToolSearch")
-      .map((tool) => ({ ...tool })),
+    tools: runtime.getTools(model).map((tool) => ({ ...tool })),
     traceContext: input.traceContext,
     workingDirectory: runtime.workingDirectory,
     workspaceRoot: runtime.workspaceRoot,
   };
 }
 
-export function prepareProjectMemoryAgentRequest(
+export function buildProjectMemoryAgentProviderMessages(
+  runtime: AgentRuntimeInternal,
   context: ProjectMemoryAgentContext,
   prompt: string,
-) {
-  return prepareRuntimeProviderRequest(
+): ModelInputMessage[] {
+  const entries: RuntimeMessageEntry[] = [
+    ...context.providerEntries,
+    { message: { content: prompt, role: "user" } },
+  ];
+  return buildRuntimeProviderRequestMessages(
     {
       config: { midConversationSystem: context.midConversationSystem },
     },
-    {
-      applyCacheControl: true,
-      entries: context.providerEntries,
-      model: context.model,
-      prompt,
-      tools: context.tools,
-    },
-  ).request;
+    { applyCacheControl: true, entries, model: context.model },
+  ).messages;
 }
 
 export function createProjectMemoryAgentToolExecutor(

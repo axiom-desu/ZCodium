@@ -14,10 +14,8 @@ import { createCustomAboutDialogHtml } from "./aboutWindow.js";
 
 interface DesktopBuildMetadata {
   appVersion?: string;
-  upstreamBaseline?: string;
   buildCommitId?: string;
   buildTime?: string;
-  releaseBuildNumber?: number | null;
   electronBuilderVersion?: string;
 }
 
@@ -25,7 +23,6 @@ interface AboutSnapshot {
   appVersion: string;
   buildCommitId: string;
   buildTime: string;
-  releaseBuildNumber: number | null;
   environment: string;
   electronVersion: string;
   electronBuilderVersion: string;
@@ -55,38 +52,34 @@ interface AboutSnapshotOptions {
   };
 }
 
+const ABOUT_APPLICATION_NAME = "ZCode Desktop App";
 // 自定义 About 内容本体是 256x280；原生窗口如果同尺寸会让内容贴满透明窗口边界。
 // 这里给 BrowserWindow 额外留出背景呼吸空间，避免正式 About 看起来比 demo 更局促。
 const ABOUT_WINDOW_WIDTH = 256;
 const ABOUT_WINDOW_HEIGHT = 312;
-// 展示名取运行时应用名（app.setName(runtimeApplicationName) 之后的 app.name，构建期
-// 产品身份经 desktopRuntimeEnv 解析）：正式包是 ZCodium Exp，Preview 包自 2026-10 起是
-// ZCodium Rust。之前这里硬编码 "ZCodium Exp"，Preview 包的 About 会显示错误的产品名。
-const ABOUT_APPLICATION_NAME_FALLBACK = "ZCodium Exp";
-
 const ABOUT_MESSAGES: Record<
   Locale,
   {
-    aboutTitle: (applicationName: string) => string;
-    buildLabel: string;
+    aboutTitle: string;
+    versionLabel: string;
     okButtonLabel: string;
     optimizedForAppleSilicon: string;
-    copyright: (year: number, applicationName: string) => string;
+    copyright: (year: number) => string;
   }
 > = {
   "zh-CN": {
-    aboutTitle: (applicationName) => `关于 ${applicationName}`,
-    buildLabel: "构建",
+    aboutTitle: "关于 ZCode",
+    versionLabel: "版本",
     okButtonLabel: "确定",
     optimizedForAppleSilicon: "已针对 Apple Silicon 优化。",
-    copyright: (year, applicationName) => `版权所有 © ${year} ${applicationName}。`,
+    copyright: (year) => `版权所有 © ${year} ZCode。`,
   },
   "en-US": {
-    aboutTitle: (applicationName) => `About ${applicationName}`,
-    buildLabel: "Build",
+    aboutTitle: "About ZCode",
+    versionLabel: "version",
     okButtonLabel: "OK",
     optimizedForAppleSilicon: "Optimized for Apple Silicon.",
-    copyright: (year, applicationName) => `Copyright © ${year} ${applicationName}.`,
+    copyright: (year) => `Copyright © ${year} ZCode.`,
   },
 };
 
@@ -106,14 +99,6 @@ function normalizePackageVersion(version: string | undefined): string {
 
 function getAboutMessages(locale: Locale): (typeof ABOUT_MESSAGES)[Locale] {
   return ABOUT_MESSAGES[locale] ?? ABOUT_MESSAGES[DEFAULT_LOCALE];
-}
-
-/**
- * About 展示名：优先运行时应用名（`app.setName(runtimeApplicationName)` 后的 `app.name`，
- * 随构建期产品身份变化——正式包 ZCodium Exp，Preview 包 ZCodium Rust），空值时回退。
- */
-export function resolveAboutApplicationName(appName: string | undefined | null): string {
-  return appName?.trim() || ABOUT_APPLICATION_NAME_FALLBACK;
 }
 
 function readJsonFile<T>(filePath: string): T | null {
@@ -168,10 +153,6 @@ export function createAboutSnapshot(options: AboutSnapshotOptions = {}): AboutSn
     appVersion: normalizeValue(options.appVersion ?? buildMetadata?.appVersion ?? ZCODE_VERSION),
     buildCommitId: normalizeValue(buildMetadata?.buildCommitId ?? ZCODE_COMMIT),
     buildTime: normalizeValue(buildMetadata?.buildTime ?? ZCODE_BUILD_TIME),
-    releaseBuildNumber:
-      typeof buildMetadata?.releaseBuildNumber === "number"
-        ? buildMetadata.releaseBuildNumber
-        : null,
     environment: normalizeValue(options.environment ?? ZCODE_ENV),
     electronVersion: normalizeValue(runtimeVersions.electron),
     electronBuilderVersion: resolveElectronBuilderVersion(buildMetadata),
@@ -187,31 +168,9 @@ export function createAboutSnapshot(options: AboutSnapshotOptions = {}): AboutSn
   };
 }
 
-/**
- * About 展示的构建信息。滚动更新下不展示内部版本串（`3.14.3-20261008.1234`）：
- * 官方发布构建带 CI 注入的发布序号，展示 `2026-10-08 · #4382`；
- * 自建构建没有发布序号，展示短 commit id，让用户报问题时能直接定位源码。
- */
-export function formatAboutBuildValue(
-  snapshot: Pick<AboutSnapshot, "buildTime" | "buildCommitId" | "releaseBuildNumber">,
-): string {
-  const buildDate = /^\d{4}-\d{2}-\d{2}/.exec(normalizeValue(snapshot.buildTime))?.[0];
-  const date = buildDate ?? "unknown";
-  const releaseBuildNumber = snapshot.releaseBuildNumber;
-  if (
-    typeof releaseBuildNumber === "number" &&
-    Number.isInteger(releaseBuildNumber) &&
-    releaseBuildNumber > 0
-  ) {
-    return `${date} · #${releaseBuildNumber}`;
-  }
-
-  return `${date} · ${normalizeValue(snapshot.buildCommitId)}`;
-}
-
 export function formatAboutDetail(snapshot: AboutSnapshot): string {
   return [
-    `Build: ${formatAboutBuildValue(snapshot)}`,
+    `Version: ${snapshot.appVersion}`,
     `Commit: ${snapshot.buildCommitId}`,
     `Build Time: ${snapshot.buildTime}`,
     `Environment: ${snapshot.environment}`,
@@ -232,11 +191,10 @@ export function formatAboutDetail(snapshot: AboutSnapshot): string {
 }
 
 function formatAboutCopyright(
-  applicationName: string,
   year = new Date().getFullYear(),
   locale: Locale = DEFAULT_LOCALE,
 ): string {
-  return getAboutMessages(locale).copyright(year, applicationName);
+  return getAboutMessages(locale).copyright(year);
 }
 
 function formatAboutOptimizationLine(
@@ -266,7 +224,6 @@ export async function showAboutDialog(
     buildMetadata: readBuildMetadata(),
   });
   const aboutMessages = getAboutMessages(locale);
-  const applicationName = resolveAboutApplicationName(app.name);
   // 之前只有 macOS 使用自绘 About，Windows/Linux 仍走原生 message box。
   // 问题原因：各平台原生消息框的排版、图标和按钮样式差异很大，无法复用 macOS 参考样式。
   // 这里统一使用自绘 modal，保证 About 的品牌展示和多语言文案在三端一致。
@@ -283,7 +240,7 @@ export async function showAboutDialog(
     maximizable: false,
     fullscreenable: false,
     show: false,
-    title: aboutMessages.aboutTitle(applicationName),
+    title: aboutMessages.aboutTitle,
     icon: existsSync(iconPath) ? iconPath : undefined,
     webPreferences: {
       contextIsolation: true,
@@ -298,11 +255,11 @@ export async function showAboutDialog(
   void aboutWindow.loadURL(
     `data:text/html;charset=utf-8,${encodeURIComponent(
       createCustomAboutDialogHtml({
-        applicationName,
-        buildLabel: aboutMessages.buildLabel,
-        buildValue: formatAboutBuildValue(snapshot),
-        copyright: formatAboutCopyright(applicationName, undefined, locale),
+        applicationName: ABOUT_APPLICATION_NAME,
+        appVersion: snapshot.appVersion,
+        copyright: formatAboutCopyright(undefined, locale),
         optimizationLine: formatAboutOptimizationLine(snapshot, locale),
+        versionLabel: aboutMessages.versionLabel,
         okButtonLabel: aboutMessages.okButtonLabel,
       }),
     )}`,

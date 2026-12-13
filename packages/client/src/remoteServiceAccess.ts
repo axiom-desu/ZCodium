@@ -1,4 +1,3 @@
-import { IGenUiService } from "@zcode/services";
 import { ProxyChannel, type IChannelClient } from "@zcode/rpc";
 import {
   IFileService,
@@ -16,9 +15,8 @@ import {
   IZCodeSessionService,
   ICuaPermissionService,
   IConversationShareService,
-  IProjectService,
-  IBotsService,
   IFileWatcherService,
+  IOAuthService,
   IModelSelectionService,
   IProviderSettingsService,
   IProviderProvisioningTargetService,
@@ -26,12 +24,10 @@ import {
   ICodingPlanSubscriptionService,
   IClientConfigService,
   IClientScenesService,
+  IOffPeakTaskService,
   ISkillsService,
   ISkillSyncService,
   IMcpSyncService,
-  IPluginUiAppToolsService,
-  IPluginUiSamplingService,
-  IPluginUiBridgeService,
   IPluginSyncService,
   IPluginsService,
   IPluginManagementService,
@@ -40,9 +36,9 @@ import {
   IHooksService,
   IMemoryService,
   ISettingsSyncService,
+  IFeedbackService,
   IPromptAttachmentTransferService,
   IWindowControllerService,
-  ISourceServerManagementService,
   type IServiceAccessor,
 } from "@zcode/services";
 
@@ -66,14 +62,12 @@ export class RemoteServiceAccess implements IServiceAccessor {
   readonly windowControllerService: IWindowControllerService;
   readonly zcodeAgentService: IZCodeAgentService;
   readonly zcodeSessionService: IZCodeSessionService;
-  // cuaPermissionService 在 IServiceAccessor 上是可选（远端/bots host 不提供），但桌面 renderer
+  // cuaPermissionService 在 IServiceAccessor 上是可选（远端 host 不提供），但桌面 renderer
   // 经 RPC 一定能拿到（main host 始终注册此 descriptor；非 macOS / 未启用时方法返回 available:false）。
   readonly cuaPermissionService: ICuaPermissionService;
   readonly conversationShareService: IConversationShareService;
-  /** 只有 Host 握手声明 virtualProjects 才创建；旧 Host 缺省，UI 走显式只读 legacy。 */
-  readonly projectService?: IProjectService;
-  readonly botsService: IBotsService;
   readonly fileWatcherService: IFileWatcherService;
+  readonly oauthService: IOAuthService;
   readonly providerSettingsService: IProviderSettingsService;
   readonly modelSelectionService: IModelSelectionService;
   /** Host-only target proxy；不属于 IServiceAccessor，避免向 Renderer 暴露 Secret 写入接口。 */
@@ -82,13 +76,10 @@ export class RemoteServiceAccess implements IServiceAccessor {
   readonly codingPlanSubscriptionService: ICodingPlanSubscriptionService;
   readonly clientConfigService: IClientConfigService;
   readonly clientScenesService: IClientScenesService;
+  readonly offPeakTaskService: IOffPeakTaskService;
   readonly skillsService: ISkillsService;
   readonly skillSyncService: ISkillSyncService;
   readonly mcpSyncService: IMcpSyncService;
-  readonly genUiService: IGenUiService;
-  readonly pluginUiBridgeService: IPluginUiBridgeService;
-  readonly pluginUiSamplingService: IPluginUiSamplingService;
-  readonly pluginUiAppToolsService: IPluginUiAppToolsService;
   readonly pluginSyncService: IPluginSyncService;
   readonly pluginsService: IPluginsService;
   readonly pluginManagementService: IPluginManagementService;
@@ -97,16 +88,10 @@ export class RemoteServiceAccess implements IServiceAccessor {
   readonly hooksService: IHooksService;
   readonly memoryService: IMemoryService;
   readonly settingsSyncService: ISettingsSyncService;
+  readonly feedbackService: IFeedbackService;
   readonly promptAttachmentTransferService: IPromptAttachmentTransferService;
-  /** Host 公开的 Source Server 管理端口；旧 Host 可缺失。 */
-  readonly sourceServerManagementService?: ISourceServerManagementService;
 
-  constructor(channelClient: IChannelClient, options: { virtualProjects?: boolean } = {}) {
-    if (options.virtualProjects) {
-      this.projectService = ProxyChannel.toService<IProjectService>(
-        channelClient.getChannel(IProjectService.channelName),
-      );
-    }
+  constructor(channelClient: IChannelClient) {
     this.fileService = ProxyChannel.toService<IFileService>(
       channelClient.getChannel(IFileService.channelName),
     );
@@ -157,11 +142,11 @@ export class RemoteServiceAccess implements IServiceAccessor {
     this.conversationShareService = ProxyChannel.toService<IConversationShareService>(
       channelClient.getChannel(IConversationShareService.channelName),
     );
-    this.botsService = ProxyChannel.toService<IBotsService>(
-      channelClient.getChannel(IBotsService.channelName),
-    );
     this.fileWatcherService = ProxyChannel.toService<IFileWatcherService>(
       channelClient.getChannel(IFileWatcherService.channelName),
+    );
+    this.oauthService = ProxyChannel.toService<IOAuthService>(
+      channelClient.getChannel(IOAuthService.channelName),
     );
     this.providerSettingsService = ProxyChannel.toService<IProviderSettingsService>(
       channelClient.getChannel(IProviderSettingsService.channelName),
@@ -187,6 +172,9 @@ export class RemoteServiceAccess implements IServiceAccessor {
     this.clientScenesService = ProxyChannel.toService<IClientScenesService>(
       channelClient.getChannel(IClientScenesService.channelName),
     );
+    this.offPeakTaskService = ProxyChannel.toService<IOffPeakTaskService>(
+      channelClient.getChannel(IOffPeakTaskService.channelName),
+    );
     this.skillsService = ProxyChannel.toService<ISkillsService>(
       channelClient.getChannel(ISkillsService.channelName),
     );
@@ -195,18 +183,6 @@ export class RemoteServiceAccess implements IServiceAccessor {
     );
     this.mcpSyncService = ProxyChannel.toService<IMcpSyncService>(
       channelClient.getChannel(IMcpSyncService.channelName),
-    );
-    this.genUiService = ProxyChannel.toService<IGenUiService>(
-      channelClient.getChannel(IGenUiService.channelName),
-    );
-    this.pluginUiBridgeService = ProxyChannel.toService<IPluginUiBridgeService>(
-      channelClient.getChannel(IPluginUiBridgeService.channelName),
-    );
-    this.pluginUiSamplingService = ProxyChannel.toService<IPluginUiSamplingService>(
-      channelClient.getChannel(IPluginUiSamplingService.channelName),
-    );
-    this.pluginUiAppToolsService = ProxyChannel.toService<IPluginUiAppToolsService>(
-      channelClient.getChannel(IPluginUiAppToolsService.channelName),
     );
     this.pluginSyncService = ProxyChannel.toService<IPluginSyncService>(
       channelClient.getChannel(IPluginSyncService.channelName),
@@ -232,11 +208,11 @@ export class RemoteServiceAccess implements IServiceAccessor {
     this.settingsSyncService = ProxyChannel.toService<ISettingsSyncService>(
       channelClient.getChannel(ISettingsSyncService.channelName),
     );
+    this.feedbackService = ProxyChannel.toService<IFeedbackService>(
+      channelClient.getChannel(IFeedbackService.channelName),
+    );
     this.promptAttachmentTransferService = ProxyChannel.toService<IPromptAttachmentTransferService>(
       channelClient.getChannel(IPromptAttachmentTransferService.channelName),
-    );
-    this.sourceServerManagementService = ProxyChannel.toService<ISourceServerManagementService>(
-      channelClient.getChannel(ISourceServerManagementService.channelName),
     );
   }
 }

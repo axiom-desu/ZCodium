@@ -5,19 +5,19 @@ import { AppView } from "./app-view.js";
 import type { PromptInputEditor } from "./app-input-pane.js";
 import { selectionCopyStatus, type SelectionCopyResult } from "./app-copy.js";
 import { useClipboardImagePaste } from "./app-clipboard-image.js";
-import { useTuiDraftEditing } from "./app-draft-edit.js";
 import { useFileMentionController } from "./app-file-mentions.js";
-import { createTuiInitialState } from "./app-initial-state.js";
 import { useTuiKeyboardControls } from "./app-keyboard.js";
 import { useTuiModeSwitcher } from "./app-mode.js";
 import { createTuiPermissionRequester } from "./app-permission.js";
+import { appendAgentResult } from "./app-submit.js";
 import { useSubmitValue } from "./app-submit-controller.js";
-import { filterSlashCommands, tuiSlashCommands, trySubmitTuiQuit } from "./app-input.js";
+import { filterSlashCommands, reconcileSlashSelection } from "./app-input.js";
 import { useEffortCommandController } from "./app-effort-command.js";
 import { useInputHistory } from "./app-input-history.js";
 import { useModeCommandController } from "./app-mode-command.js";
 import { useModelCommandController } from "./app-model-command.js";
 import { useSidebarController } from "./app-sidebar-layout.js";
+import { createSelectionState } from "./app-selection-state.js";
 import { resolveComposerSubmittedText } from "./app-submit-resolver.js";
 import type {
   ApprovalPrompt,
@@ -51,20 +51,34 @@ export function TuiApp({
   onExit,
   options,
 }: TuiAppProps): React.ReactElement {
-  const [initialState] = useState(() => createTuiInitialState(options));
+  // Startup sentinels are diagnostics, not user-visible transcript messages.
+  const initialResult = options.initialResult;
+  const initialLoginRequired = initialResult?.loginRequired ?? options.loginRequired ?? false;
+  const initialLocale = options.locale ?? "en-US";
+  const initialCopy = getZCodeCopy(initialLocale).tui;
   useTuiThemeSync(options);
-  const [messages, setMessages] = useState<Message[]>(initialState.messages);
+  const [messages, setMessages] = useState<Message[]>(() =>
+    initialResult
+      ? appendAgentResult([], initialResult, { workspaceDirectory: options.workspaceDirectory })
+      : [],
+  );
   const [draft, setDraftState] = useState("");
+  const [, setDraftAttachmentsState] = useState<DraftAttachment[]>([]);
   const [busy, setBusy] = useState(false);
-  const [mode, setMode] = useState(initialState.mode);
-  const [model, setModel] = useState(initialState.model);
-  const [thoughtLevel, setThoughtLevel] = useState(initialState.thoughtLevel);
-  const [locale, setLocale] = useState(initialState.locale);
+  const [mode, setMode] = useState(initialResult?.mode ?? options.initialMode ?? "build");
+  const [model, setModel] = useState(initialResult?.model ?? options.initialModel ?? "unknown");
+  const [thoughtLevel, setThoughtLevel] = useState(
+    initialResult?.thoughtLevel ?? options.initialThoughtLevel ?? "",
+  );
+  const [locale, setLocale] = useState(initialLocale);
   const [lastEvent, setLastEvent] = useState("idle");
   const [lastError, setLastError] = useState<string | undefined>();
   const copy = useMemo(() => getZCodeCopy(locale), [locale]);
-  const [modelSetupRequired, setModelSetupRequired] = useState(initialState.modelSetupRequired);
-  const [status, setStatus] = useState(initialState.status);
+  const [loginRequired, setLoginRequired] = useState(initialLoginRequired);
+  const [status, setStatus] = useState(
+    initialResult?.selection?.prompt ??
+      (initialLoginRequired ? initialCopy.loginRequired.status : initialCopy.status.ready),
+  );
   const [statusDetails, setStatusDetails] = useState<string[]>([]);
   const [traceId, setTraceId] = useState<string | undefined>();
   const [activeTurnId, setActiveTurnId] = useState<TurnId | undefined>();
@@ -76,17 +90,11 @@ export function TuiApp({
   const [modifiedFiles, setModifiedFiles] = useState<ModifiedFileStat[]>([]);
   const [liveModelText, setLiveModelText] = useState("");
   const [queuedInputs, setQueuedInputs] = useState<QueuedInput[]>([]);
-  const [selection, setSelection] = useState<SelectionState | undefined>(initialState.selection);
+  const [selection, setSelection] = useState<SelectionState | undefined>(() =>
+    createSelectionState(initialResult?.selection),
+  );
   const [slashSelection, setSlashSelection] = useState<SlashSelectionState | undefined>();
-  const [approvalQueue, setApprovalQueueState] = useState<ApprovalPrompt[]>([]);
-  const approvalQueueRef = useRef<ApprovalPrompt[]>([]);
-  // 快速同批按键发生在下一次 render 之前；同步 owner 保存最新局部审批，state 只投影给界面。
-  const setApprovalQueue = useCallback((action: React.SetStateAction<ApprovalPrompt[]>) => {
-    const next = typeof action === "function" ? action(approvalQueueRef.current) : action;
-    approvalQueueRef.current = next;
-    setApprovalQueueState(next);
-  }, []);
-  const getCurrentApproval = useCallback(() => approvalQueueRef.current[0], []);
+  const [approvalQueue, setApprovalQueue] = useState<ApprovalPrompt[]>([]);
   const [inputCursorToEndVersion, setInputCursorToEndVersion] = useState(0);
   // dwf 运行态镜像：共享 reducer 逐事件维护 + 冷启动一次性补种，无第二时钟。
   const workflowRuns = useTuiWorkflowRuns({ copy: copy.tui, options, setMessages });
@@ -94,7 +102,8 @@ export function TuiApp({
   const subagents = useSubagents(options);
 
   const abortControllerRef = useRef<AbortController | undefined>(undefined);
-  const exitRequestedRef = useRef(false);
+  const draftRef = useRef("");
+  const draftAttachmentsRef = useRef<DraftAttachment[]>([]);
   const inputEditorRef = useRef<PromptInputEditor | null>(null);
   const inputHistoryIndexRef = useRef(0);
   const inputHistoryDraftAttachmentsRef = useRef<DraftAttachment[] | undefined>(undefined);
@@ -104,12 +113,9 @@ export function TuiApp({
   const modifiedFileToolCallIdsRef = useRef(new Set<string>());
   const toolNamesByIdRef = useRef(new Map<string, string>());
 
-  const slashCommands = useMemo(
-    () => tuiSlashCommands(options.slashCommands, copy.tui.terminal.quit),
-    [options.slashCommands, copy.tui.terminal.quit],
-  );
+  const slashCommands = options.slashCommands ?? [];
   const [effortOptions, setEffortOptions] = useState<NonNullable<TuiOptions["effortOptions"]>>(
-    initialState.effortOptions,
+    () => initialResult?.effortOptions ?? options.effortOptions ?? [],
   );
   const filteredSlashCommands = useMemo(
     () => filterSlashCommands(draft, slashCommands),
@@ -119,22 +125,50 @@ export function TuiApp({
   const modelCommand = useModelCommandController(draft, options);
   const modeCommand = useModeCommandController(draft);
 
-  const { draftAttachmentsRef, draftRef, setDraftAttachments, setDraftValue } = useTuiDraftEditing({
-    effortCommand,
-    exitRequestedRef,
-    inputEditorRef,
-    inputHistoryDraftAttachmentsRef,
-    inputHistoryDraftRef,
-    inputHistoryIndexRef,
-    modeCommand,
-    modelCommand,
-    setDraftState,
-    setSlashSelection,
-    slashCommands,
-  });
+  const setDraftAttachments = useCallback((action: React.SetStateAction<DraftAttachment[]>) => {
+    const nextAttachments =
+      typeof action === "function" ? action(draftAttachmentsRef.current) : action;
+    draftAttachmentsRef.current = nextAttachments;
+    setDraftAttachmentsState(nextAttachments);
+  }, []);
+
+  const setDraftValue = useCallback(
+    (value: string) => {
+      draftRef.current = value;
+      setDraftState(value);
+      setDraftAttachments((current) =>
+        current.filter((attachment) => value.includes(attachment.placeholder)),
+      );
+      inputHistoryIndexRef.current = 0;
+      inputHistoryDraftAttachmentsRef.current = undefined;
+      inputHistoryDraftRef.current = undefined;
+      const nextModelSelection = modelCommand.reconcileDraft(value);
+      const nextEffortSelection = nextModelSelection
+        ? undefined
+        : effortCommand.reconcileDraft(value);
+      const nextModeSelection =
+        nextModelSelection || nextEffortSelection ? undefined : modeCommand.reconcileDraft(value);
+      if (nextModelSelection) {
+        effortCommand.setSelection(undefined);
+        modeCommand.setSelection(undefined);
+      } else if (nextEffortSelection) {
+        modelCommand.setSelection(undefined);
+        modeCommand.setSelection(undefined);
+      } else if (nextModeSelection) {
+        effortCommand.setSelection(undefined);
+        modelCommand.setSelection(undefined);
+      }
+      setSlashSelection(
+        nextModelSelection || nextEffortSelection || nextModeSelection
+          ? undefined
+          : reconcileSlashSelection(value, slashCommands),
+      );
+    },
+    [effortCommand, modeCommand, modelCommand, setDraftAttachments, slashCommands],
+  );
 
   const applyResult = useTuiApplyResult({
-    fallback: { locale, modelSetupRequired, mode, model },
+    fallback: { locale, loginRequired, mode, model },
     modifiedFileToolCallIds: modifiedFileToolCallIdsRef.current,
     setActiveTurnId,
     setCacheStats,
@@ -143,7 +177,7 @@ export function TuiApp({
     setLastEvent,
     setLiveModelText,
     setLocale,
-    setModelSetupRequired,
+    setLoginRequired,
     setMessages,
     setMode,
     setModel,
@@ -189,7 +223,7 @@ export function TuiApp({
 
   const requestPermission = useMemo(
     () => createTuiPermissionRequester({ setApprovalQueue, setStatus }),
-    [setApprovalQueue],
+    [],
   );
 
   const resolveSubmittedText = useCallback(
@@ -209,12 +243,6 @@ export function TuiApp({
     [effortCommand, filteredSlashCommands, modeCommand, modelCommand, slashSelection],
   );
 
-  const requestExit = useCallback(() => {
-    if (exitRequestedRef.current) return;
-    exitRequestedRef.current = true;
-    abortControllerRef.current?.abort();
-    onExit(0);
-  }, [onExit]);
   const submitValue = useSubmitValue({
     activeTurnId,
     applyResult,
@@ -239,18 +267,7 @@ export function TuiApp({
     setStatus,
     setStatusDetails,
     turnRef: abortControllerRef,
-    requestExit,
-    quitSummary: copy.tui.terminal.quit,
   });
-  const tryQuit = useCallback(
-    (value = draftRef.current, origin: "composer" | "approval" = "composer") =>
-      trySubmitTuiQuit({
-        draft: value,
-        hasAttachments: origin === "composer" && draftAttachmentsRef.current.length > 0,
-        submit: requestExit,
-      }),
-    [requestExit],
-  );
 
   const pasteClipboardImage = useClipboardImagePaste({
     abortControllerRef,
@@ -314,7 +331,7 @@ export function TuiApp({
   useTuiKeyboardControls({
     readOnlyView: subagents.selected ? { back: subagents.back } : undefined,
     abortControllerRef,
-    getCurrentApproval,
+    approvalQueue,
     busy,
     copyCurrentSelection,
     effortSelection: effortCommand.selection,
@@ -323,9 +340,7 @@ export function TuiApp({
     filteredModeOptions: modeCommand.filteredOptions,
     filteredModelOptions: modelCommand.filteredOptions,
     handleFileMentionKey: fileMentions.handleKey,
-    onExit: requestExit,
-    tryQuit,
-    quitHint: copy.tui.terminal.quit,
+    onExit,
     pasteClipboardImage,
     recallNextInput,
     recallPreviousInput,
@@ -367,7 +382,7 @@ export function TuiApp({
     inputCursorToEndVersion,
     lastError,
     lastEvent,
-    modelSetupRequired,
+    loginRequired,
     liveModelText,
     mode,
     model,

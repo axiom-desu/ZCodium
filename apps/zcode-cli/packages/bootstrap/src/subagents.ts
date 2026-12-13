@@ -1,5 +1,5 @@
 import { existsSync, readdirSync, readFileSync, statSync } from "node:fs";
-import { basename, join, resolve } from "node:path";
+import { join } from "node:path";
 import { migrateUserSubagentMarkdown, migrateSubagentStateFile } from "@zcode/shared/node";
 import {
   parseAgentProfileFromMarkdown,
@@ -13,6 +13,7 @@ import {
   parsePluginSubagentModelSelectionOverrides,
   modelSelectionSchema,
   type BuiltInSubagentModelSelectionOverrides,
+  type BuiltInSubagentName,
   type PluginSubagentModelSelectionOverrides,
 } from "@zcode/shared";
 
@@ -20,7 +21,6 @@ interface LoadZCodeAgentProfilesInput {
   logger?: Logger;
   storageRoot: string;
   workingDirectory: string;
-  additionalDirectories?: readonly string[];
 }
 
 interface LoadZCodeAgentProfilesResult {
@@ -51,21 +51,10 @@ export async function loadZCodeAgentProfiles(
 ): Promise<LoadZCodeAgentProfilesResult> {
   const migration = await migrateUserSubagentMarkdown(join(input.storageRoot, "agents"));
   await migrateSubagentStateFile(join(input.storageRoot, "v2", "agents-state.json"));
-  const roots: Array<{ path: string; source: "user" | "project"; namespace?: string }> = [
+  const roots = [
     { path: join(input.storageRoot, "agents"), source: "user" as const },
-    { path: join(input.workingDirectory, ".zcodium", "agents"), source: "project" as const },
+    { path: join(input.workingDirectory, ".zcode", "agents"), source: "project" as const },
   ];
-  // 附加目录显式加入发现范围；命名空间防同名覆盖，仍按 project scope 安全检查。
-  for (const directory of new Set(
-    (input.additionalDirectories ?? []).map((path) => resolve(path)),
-  )) {
-    if (directory === resolve(input.workingDirectory)) continue;
-    roots.push({
-      path: join(directory, ".zcodium", "agents"),
-      source: "project",
-      namespace: basename(directory),
-    });
-  }
   const diagnostics: AgentProfileParseDiagnostic[] = [];
   for (const failure of migration.failures) {
     diagnostics.push({
@@ -100,11 +89,7 @@ export async function loadZCodeAgentProfiles(
         });
       }
       if (result.profile) {
-        // 与上游 runtime-subagents 同名规则：附加目录的 profile 用 `<目录>/<name>` 限定。
-        const scopedProfile = root.namespace
-          ? { ...result.profile, name: `${root.namespace}/${result.profile.name}` }
-          : result.profile;
-        const profile = sanitizeProjectAgentProfile(scopedProfile);
+        const profile = sanitizeProjectAgentProfile(result.profile);
         if (isDisabledUserProfile(profile, agentState.disabledAgentIds)) {
           continue;
         }
@@ -132,7 +117,7 @@ function sanitizeProjectAgentProfile(profile: AgentProfile): AgentProfile {
     return profile;
   }
 
-  // 项目级 .zcodium/agents/*.md 是仓库内容，不能通过 frontmatter
+  // 项目级 .zcode/agents/*.md 是仓库内容，不能通过 frontmatter
   // 把 child runtime 切到 bypass/yolo；用户级与受信插件 profile 不受影响。
   const { permissionMode: _permissionMode, ...safeProfile } = profile;
   return safeProfile;

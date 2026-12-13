@@ -3,7 +3,7 @@ import {
   InMemoryWorkspaceHookPolicyProvider,
   WorkspaceHookTrustCoordinator,
   createWorkspaceHookRuntimeAdmission,
-  emitWorkspaceHookDiagnostics,
+  emitWorkspaceHookTelemetry,
   type WorkspaceHookAdmissionState,
   type WorkspaceHookReviewTarget,
   type WorkspaceHookRuntimeAdmissionPort,
@@ -87,7 +87,7 @@ export function createWorkspaceHookRuntimeSecurity(input: {
   snapshot?: WorkspaceHookBundleSnapshot;
   userConfigPath: string;
   workingDirectory: string;
-  /** 测试注入临时 HOME；生产不传，Trust store 落在真实 ~/.zcodium/security。 */
+  /** 测试注入临时 HOME；生产不传，Trust store 落在真实 ~/.zcode/security。 */
   homeDir?: string;
 }): WorkspaceHookRuntimeSecurity | undefined {
   if (!input.snapshot) return undefined;
@@ -211,7 +211,7 @@ async function loadWorkspaceHookTrustStore(input: {
     });
   } catch (error) {
     input.coordinator.replacePersistentTrustRecords([], { status: "corrupt" });
-    emitWorkspaceHookDiagnostics(input.logger, "workspace_hook.trust_store_failure", {
+    emitWorkspaceHookTelemetry(input.logger, "workspace_hook.trust_store_failure", {
       reasonCode: "workspace_hooks_trust_store_corrupt",
     });
     input.logger.warn("Workspace Hook Trust store bootstrap failed closed", {

@@ -1,7 +1,3 @@
-import {
-  isRetiredAccountCommand,
-  retiredAccountCommandResponse,
-} from "../retired-account-command.js";
 import type { TuiSubmitPrompt } from "@zcode/tui";
 import {
   formatAvailableCommandNames,
@@ -28,31 +24,33 @@ import {
   formatSlashCommandHelp,
   parseSlashCommand,
 } from "./slash-commands.js";
-import { modelSetupRequiredResponse } from "../tui-model-availability.js";
+import {
+  buildLoginSelection,
+  emitLoginAuthorizeMessage,
+  formatLoginResult,
+  formatProviderSetupResult,
+  loginSetupResponse,
+  parseApiKeyLoginArgs,
+} from "./login-flow.js";
+import { loginRequiredResponse } from "../tui-login-state.js";
 import type { CommandCenterDeps } from "./types.js";
 
 export function createCommandCenter(deps: CommandCenterDeps): TuiSubmitPrompt {
   return async (input, options) => {
     const promptInput = normalizeTuiPromptInput(input);
     const command = parseSlashCommand(promptInput.text);
-    if (command && isRetiredAccountCommand(command.rawName)) {
-      return { response: retiredAccountCommandResponse(deps.getLocale?.()) };
-    }
     const hasAttachments = (promptInput.attachments?.length ?? 0) > 0;
 
     if (!command) {
-      if (await isModelSetupRequired(deps)) {
+      if (await isLoginRequired(deps)) {
         return {
-          modelSetupRequired: true,
+          loginRequired: true,
           mode: deps.getMode?.(),
-          response: modelSetupRequiredResponse(deps.getLocale?.()),
+          response: loginRequiredResponse(deps.getLocale?.()),
         };
       }
       const app = await deps.getApp();
-      return {
-        ...attachCurrentSessionMetadata(await app.submitPrompt(input, options), deps, app),
-        modelSetupRequired: false,
-      };
+      return attachCurrentSessionMetadata(await app.submitPrompt(input, options), deps, app);
     }
 
     if (hasAttachments) {
@@ -84,6 +82,123 @@ export function createCommandCenter(deps: CommandCenterDeps): TuiSubmitPrompt {
         };
       }
 
+      if (command.name === "login") {
+        if (command.args.length === 0) {
+          return {
+            loginRequired: await isLoginRequired(deps),
+            mode: deps.getMode?.(),
+            response: loginSetupResponse(deps.getLocale?.()),
+            selection: buildLoginSelection(deps.getLocale?.()),
+          };
+        }
+        if (command.args === "zai-coding-plan") {
+          if (!deps.login) {
+            return {
+              mode: deps.getMode?.(),
+              response: "Z.AI Coding Plan login is not available in this client.",
+            };
+          }
+
+          return {
+            loginRequired: false,
+            mode: deps.getMode?.(),
+            response: formatLoginResult(
+              await deps.login({
+                abortSignal: options.abortSignal,
+                onAuthorizeUrl: async (data) => {
+                  await emitLoginAuthorizeMessage(
+                    options,
+                    data.authorize_url,
+                    "Z.AI",
+                    await deps.getApp(),
+                  );
+                },
+              }),
+            ),
+          };
+        }
+        if (command.args === "bigmodel-coding-plan") {
+          if (!deps.loginBigmodel) {
+            return {
+              mode: deps.getMode?.(),
+              response: "BigModel Coding Plan login is not available in this client.",
+            };
+          }
+
+          return {
+            loginRequired: false,
+            mode: deps.getMode?.(),
+            response: formatProviderSetupResult(
+              await deps.loginBigmodel({
+                abortSignal: options.abortSignal,
+                onAuthorizeUrl: async (data) => {
+                  await emitLoginAuthorizeMessage(
+                    options,
+                    data.authorize_url,
+                    "BigModel",
+                    await deps.getApp(),
+                  );
+                },
+              }),
+            ),
+          };
+        }
+
+        const apiKeyCommand = parseApiKeyLoginArgs(command.args);
+        if (apiKeyCommand) {
+          if (!deps.configureApiKey) {
+            return {
+              mode: deps.getMode?.(),
+              response: "Manual API key setup is not available in this client.",
+            };
+          }
+          if (!apiKeyCommand.apiKey) {
+            return {
+              loginRequired: await isLoginRequired(deps),
+              mode: deps.getMode?.(),
+              response: `Usage: /login ${apiKeyCommand.kind} <api-key>`,
+            };
+          }
+          return {
+            loginRequired: false,
+            mode: deps.getMode?.(),
+            response: formatProviderSetupResult(
+              await deps.configureApiKey({
+                apiKey: apiKeyCommand.apiKey,
+                providerId: apiKeyCommand.providerId,
+              }),
+            ),
+          };
+        }
+
+        return {
+          mode: deps.getMode?.(),
+          response:
+            "Usage: /login [zai-coding-plan|bigmodel-coding-plan|zai-coding-plan-api-key <api-key>|bigmodel-coding-plan-api-key <api-key>]",
+        };
+      }
+
+      if (command.name === "logout") {
+        if (command.args.length > 0) {
+          return {
+            mode: deps.getMode?.(),
+            response: "Usage: /logout",
+          };
+        }
+        if (!deps.logout) {
+          return {
+            mode: deps.getMode?.(),
+            response: "Logout is not available in this client.",
+          };
+        }
+
+        const result = await deps.logout();
+        return {
+          mode: deps.getMode?.(),
+          response: `Logged out from Coding Plan accounts. Credentials: ${result.credentialsPath}`,
+        };
+      }
+
       if (command.name === "compact") {
         const app = await deps.getApp();
         const prompt = command.args ? `/compact ${command.args}` : "/compact";
@@ -96,14 +211,6 @@ export function createCommandCenter(deps: CommandCenterDeps): TuiSubmitPrompt {
         // TUI 已知 slash command 若没有显式分支，会落到文件末尾的
         // resume 兜底。/init 是普通 prompt command，必须交给 app.submitPrompt
         // 进入 bootstrap resolver，才能和 app --stdio 复用同一套展开逻辑。
-        return attachCurrentSessionMetadata(await app.submitPrompt(prompt, options), deps, app);
-      }
-
-      if (command.name === "workflow") {
-        const app = await deps.getApp();
-        const prompt = command.args ? `/workflow ${command.args}` : "/workflow";
-        // 与 /init 同款：原文交给 app.submitPrompt，由 bootstrap 的 builtin resolver 展开成
-        // 「先加载 dynamic-workflows 技能，再写脚本调 CreateWorkflow」的提示词。
         return attachCurrentSessionMetadata(await app.submitPrompt(prompt, options), deps, app);
       }
 
@@ -271,7 +378,7 @@ function parseForkTarget(args: string): string | undefined {
   return trimmed;
 }
 
-async function isModelSetupRequired(deps: CommandCenterDeps): Promise<boolean> {
+async function isLoginRequired(deps: CommandCenterDeps): Promise<boolean> {
   if (!deps.hasSelectableModels) return false;
   try {
     return !(await deps.hasSelectableModels());

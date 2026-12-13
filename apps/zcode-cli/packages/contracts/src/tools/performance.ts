@@ -11,7 +11,7 @@ export const ToolCommandStatusSchema = z.enum([
 
 export type ToolCommandStatus = z.infer<typeof ToolCommandStatusSchema>;
 
-export const CommandExecutionPerformanceSchema = z
+export const CommandExecutionTelemetrySchema = z
   .object({
     runMs: z.number().int().nonnegative().optional(),
     firstOutputMs: z.number().int().nonnegative().optional(),
@@ -26,12 +26,19 @@ export const CommandExecutionPerformanceSchema = z
     name: z.string().max(128).optional(),
     count: z.number().int().nonnegative().optional(),
     status: ToolCommandStatusSchema,
+    /**
+     * 本地诊断字段；远端 Trace Exporter 必须显式忽略，避免成为高基数远端维度。
+     */
+    hash: z
+      .string()
+      .regex(/^[a-f0-9]{16}$/u)
+      .optional(),
   })
   .strict();
 
-export type CommandExecutionPerformance = z.infer<typeof CommandExecutionPerformanceSchema>;
+export type CommandExecutionTelemetry = z.infer<typeof CommandExecutionTelemetrySchema>;
 
-export const FileSystemExecutionPerformanceSchema = z
+export const FileSystemExecutionTelemetrySchema = z
   .object({
     readMs: z.number().int().nonnegative().optional(),
     writeMs: z.number().int().nonnegative().optional(),
@@ -42,9 +49,11 @@ export const FileSystemExecutionPerformanceSchema = z
   })
   .strict();
 
-export type FileSystemExecutionPerformance = z.infer<typeof FileSystemExecutionPerformanceSchema>;
+export type FileSystemExecutionTelemetry = z.infer<
+  typeof FileSystemExecutionTelemetrySchema
+>;
 
-export const PatchExecutionPerformanceSchema = z
+export const PatchExecutionTelemetrySchema = z
   .object({
     matchMs: z.number().int().nonnegative().optional(),
     hunkCount: z.number().int().nonnegative().optional(),
@@ -52,42 +61,44 @@ export const PatchExecutionPerformanceSchema = z
   })
   .strict();
 
-export type PatchExecutionPerformance = z.infer<typeof PatchExecutionPerformanceSchema>;
+export type PatchExecutionTelemetry = z.infer<typeof PatchExecutionTelemetrySchema>;
 
-export const ToolExecutionPerformanceDetailSchema = z.discriminatedUnion("kind", [
+export const ToolExecutionTelemetryDetailSchema = z.discriminatedUnion("kind", [
   z
     .object({
       kind: z.literal("command"),
-      command: CommandExecutionPerformanceSchema,
+      command: CommandExecutionTelemetrySchema,
     })
     .strict(),
   z
     .object({
       kind: z.literal("filesystem"),
-      filesystem: FileSystemExecutionPerformanceSchema,
+      filesystem: FileSystemExecutionTelemetrySchema,
     })
     .strict(),
   z
     .object({
       kind: z.literal("patch"),
-      filesystem: FileSystemExecutionPerformanceSchema,
-      patch: PatchExecutionPerformanceSchema,
+      filesystem: FileSystemExecutionTelemetrySchema,
+      patch: PatchExecutionTelemetrySchema,
     })
     .strict(),
 ]);
 
-export type ToolExecutionPerformanceDetail = z.infer<typeof ToolExecutionPerformanceDetailSchema>;
+export type ToolExecutionTelemetryDetail = z.infer<
+  typeof ToolExecutionTelemetryDetailSchema
+>;
 
 /**
  * 工具执行结果摘要，随 ToolCallResult 事件落本地存储；命令专属字段只能进入判别 detail，
  * 避免非命令工具伪造 exitCode 等不适用事实。
  */
-export const ToolExecutionPerformanceSchema = z
+export const ToolExecutionTelemetrySchema = z
   .object({
     totalMs: z.number().int().nonnegative().optional(),
     permissionWaitMs: z.number().int().nonnegative().optional(),
-    detail: ToolExecutionPerformanceDetailSchema.optional(),
+    detail: ToolExecutionTelemetryDetailSchema.optional(),
   })
   .strict();
 
-export type ToolExecutionPerformance = z.infer<typeof ToolExecutionPerformanceSchema>;
+export type ToolExecutionTelemetry = z.infer<typeof ToolExecutionTelemetrySchema>;

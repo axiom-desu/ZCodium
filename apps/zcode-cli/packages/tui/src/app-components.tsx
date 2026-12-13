@@ -196,7 +196,7 @@ export function actionPanelContentWidthForTerminal(
   return normalizeSlashCommandContentWidth(mainWidth - PANEL_HORIZONTAL_CHROME_COLUMNS);
 }
 
-export function ModelSetupRequiredPanel({
+export function LoginRequiredPanel({
   copy = DEFAULT_TUI_COPY,
 }: {
   copy?: TuiCopy;
@@ -204,7 +204,7 @@ export function ModelSetupRequiredPanel({
   return h(
     "box",
     {
-      title: copy.modelSetupRequired.title,
+      title: copy.loginRequired.title,
       style: {
         backgroundColor: palette.panel,
         border: true,
@@ -217,8 +217,8 @@ export function ModelSetupRequiredPanel({
         width: "100%",
       },
     },
-    h("text", { style: { fg: palette.warning } }, copy.modelSetupRequired.message),
-    h("text", { style: { fg: palette.muted } }, copy.modelSetupRequired.help),
+    h("text", { style: { fg: palette.warning } }, copy.loginRequired.message),
+    h("text", { style: { fg: palette.muted } }, copy.loginRequired.help),
   );
 }
 

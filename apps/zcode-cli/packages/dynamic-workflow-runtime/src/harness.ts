@@ -9,7 +9,7 @@
  * 时序（happy path）：
  *
  *   parent                         child(vm)
- *     │  write <cwd>/.zcodium/workflow-runs/<runId>.mjs（payload: lowered+args 内嵌）
+ *     │  write <cwd>/.zcode/workflow-runs/<runId>.mjs（payload: lowered+args 内嵌）
  *     │  spawn(node <entry>)
  *     │──────────────────────────▶│  build __host in context
  *     │◀── create-actor(local#1) ──│  createActor 同步返回 local#1
@@ -51,26 +51,6 @@ import { writeChildEntryFile, type HarnessWarning } from "./child-entry-file.js"
 export type DriverFactory = (sink: WorkflowReportSink) => WorkflowDriver;
 
 /**
- * run 的**活体控制面**：harness 在引擎构造好之后把这一世的引擎交给它，于是持有句柄的那一侧
- * （run service）能够到活着的引擎。两条命令——就地改本 run 的并发上界，以及补全一处留白。
- *
- * 外加两个只读面 `openHoles` / `filledHoles`：run 快照里 `holes[].state === "waiting"` 必须从引擎的
- * 停驻表投影（进程死过之后没有 promise 在等，光看事件会把没人问的留白报成在等），而这条绑定是
- * run service 够到活引擎的唯一接缝。
- *
- * 收窄成 `Pick<…>` 而不是整个引擎：控制面是一条**命令**通道，不是让
- * 宿主绕过 harness 去驱动 run 生命周期的后门（结算仍然只经 complete/stop/fail 那三条路）。
- *
- * 与 `signal` 同规：harness 只做接线，不解释、不校验、不兜底；命令的存活判定与 no-op 语义
- * 全在引擎里（`setMaxConcurrency` 返回 false 即这次什么也没发生）。
- */
-export interface RunControlBinding {
-  bind(
-    engine: Pick<WorkflowEngine, "setMaxConcurrency" | "fillHole" | "openHoles" | "filledHoles">,
-  ): void;
-}
-
-/**
  * {@link runWorkflowScript} 的入参。执行体来自 `scriptText` 或 `lowered`（后者优先）；
  * 两者同时给出正是「编译一次」的形态——调用方自己编译得到 `lowered`，同时把作者写的
  * `scriptText` 交下来落库。
@@ -104,12 +84,6 @@ export interface RunWorkflowOptions {
   validate: ValidateFn;
   /** 外部取消信号：中止在飞 ask 并 kill 子进程，run 结算 cancelled。 */
   signal?: AbortSignal;
-  /**
-   * 活体控制面的绑定口（见 {@link RunControlBinding}）。与 `signal` 同一条缝递进来：
-   * 那个是「停下这个 run」的通道，这个是「改这个 run 的一项设置」的通道。缺席即本次启动
-   * 没有控制面（如 snippet 执行）。
-   */
-  control?: RunControlBinding;
   /** 墙钟超时（ms）：到点 kill 子进程，run 结算 failed。缺省不限。 */
   timeoutMs?: number;
   /** 子进程堆上限（MB），映射为 `--max-old-space-size`。缺省 256。 */
@@ -127,7 +101,7 @@ export interface RunWorkflowOptions {
    */
   childSpawn?: { argsPrefix: readonly string[] };
   /**
-   * 非致命状况的上报口（今日只有一种：入口文件写不进项目 `.zcodium/`，回落到了 OS 临时目录）。
+   * 非致命状况的上报口（今日只有一种：入口文件写不进项目 `.zcode/`，回落到了 OS 临时目录）。
    * harness 是 app-free 的，没有 logger；bootstrap 把它接到自己的 warn 日志。
    */
   onWarning?: (warning: HarnessWarning) => void;
@@ -176,15 +150,8 @@ export interface RunWorkflowOptions {
     phaseNames?: string[];
     subagentModel?: string;
     phaseAlongside?: number[][];
-    /** `phaseNames` 里未补全留白的下标；脚本没有留白时缺席。 */
-    holes?: number[];
   };
   importedCache?: ImportedRunCache;
-  /**
-   * 站点 → 词法出生阶段名（`collectSitePhases`）；verbatim 转交 `EngineConfig.sitePhases`。
-   * 缺席即空表：引擎对每个站点都退回动态当前阶段（老编译产物、snippet、直接投喂 lowered 体）。
-   */
-  sitePhases?: ReadonlyMap<string, string>;
   /**
    * 建 run 时的用量起点（前驱 run 的 `spentTokens`）；与其余元数据同规：**verbatim 转交
    * EngineConfig**，harness 不读、不加工。读前驱的行发生在 run service。
@@ -242,13 +209,9 @@ export async function runWorkflowScript(options: RunWorkflowOptions): Promise<Ru
     ...(options.resumedFrom === undefined ? {} : { resumedFrom: options.resumedFrom }),
     ...(options.launch === undefined ? {} : { launch: options.launch }),
     ...(options.importedCache === undefined ? {} : { importedCache: options.importedCache }),
-    ...(options.sitePhases === undefined ? {} : { sitePhases: options.sitePhases }),
     ...(options.inheritedTokens === undefined ? {} : { inheritedTokens: options.inheritedTokens }),
     cwd: options.cwd ?? process.cwd(),
   });
-  // 控制面一构造好就绑：run 从第一条事件起就可被改设置，而**不必**等子进程起来——下面那条
-  // spawn 失败路径也经引擎结算，句柄在那之后照样安全（命令自己的 settled 判定负责收口）。
-  options.control?.bind(engine);
 
   const maxOldSpaceSizeMb = options.maxOldSpaceSizeMb ?? DEFAULT_MAX_OLD_SPACE_MB;
   const cwd = options.cwd ?? process.cwd();
@@ -580,10 +543,6 @@ function handleRequest(
       return;
     }
     promise = engine.publishArtifact(message.siteId, op, message.args ?? []);
-  } else if (message.type === "hole") {
-    // 留白：引擎把 promise 停在站点下，主代理经控制面 fillHole 放行后才有 `{code}` 可答；
-    // 在此之前它就是一条在飞请求（docs/execution-engine.md「The vm cell」）。
-    promise = engine.hole(message.siteId, message.name ?? "", message.prompt);
   } else {
     // op/args 原样转交引擎：本层不看 op、不校验元数（那是 driver 的职责）。缺失 args 归一为空数组，
     // 让 driver 的实参校验大声拒绝，而不是在这里悄悄编一个默认值。

@@ -4,8 +4,8 @@
 
 import http from "node:http";
 import https from "node:https";
+import { Readable } from "node:stream";
 import { ProxyAgent } from "proxy-agent";
-import { readIncomingResponse, toWebResponse } from "../network/incoming-response.js";
 import {
   createHttpClientError,
   isHttpClientPortError,
@@ -28,6 +28,7 @@ import {
 } from "./public-egress-policy.js";
 import { readResponseBody } from "./response-body.js";
 
+const TRACE_HEADER = "x-zcode-trace-id";
 const DEFAULT_TIMEOUT_MS = 180_000;
 const DEFAULT_MAX_RESPONSE_BYTES = 10 * 1024 * 1024;
 
@@ -168,14 +169,13 @@ function fetchHttpResponse(
     return fetch(url.toString(), {
       body: request.body ? Buffer.from(request.body) : undefined,
       method: request.method ?? "GET",
-      // trace 属于本地执行上下文；出站只使用显式请求头，避免向目标站点泄露内部身份。
-      headers: new Headers(request.headers),
+      headers: buildHeaders(request),
       redirect: request.redirect ?? "manual",
       signal,
     });
   }
 
-  const headers = new Headers(request.headers);
+  const headers = buildHeaders(request);
   const transport = url.protocol === "https:" ? https : http;
   const agent = createRequestAgent(url, proxyUrl, tlsCaCertificates);
   const lookup = publicDnsLookup
@@ -199,16 +199,24 @@ function fetchHttpResponse(
         lookup: proxyUrl ? undefined : lookup,
       },
       (message) => {
-        // 同 proxy-fetch：回调里抛 RangeError 没人接得住，会把 agent 进程带走。
-        let response: Response;
-        try {
-          response = toWebResponse(readIncomingResponse(message));
-        } catch (error) {
-          message.destroy();
-          reject(error);
-          return;
+        const responseHeaders = new Headers();
+        for (const [name, value] of Object.entries(message.headers)) {
+          if (Array.isArray(value)) {
+            for (const item of value) {
+              responseHeaders.append(name, item);
+            }
+          } else if (value !== undefined) {
+            responseHeaders.append(name, String(value));
+          }
         }
-        resolve(response);
+
+        resolve(
+          new Response(Readable.toWeb(message) as ReadableStream<Uint8Array>, {
+            headers: responseHeaders,
+            status: message.statusCode ?? 502,
+            statusText: message.statusMessage,
+          }),
+        );
       },
     );
 
@@ -292,6 +300,14 @@ function safeProxyHost(proxyUrl: string): string | undefined {
   } catch {
     return undefined;
   }
+}
+
+function buildHeaders(request: HttpClientRequest): Headers {
+  const headers = new Headers(request.headers);
+  if (request.trace?.traceId && !headers.has(TRACE_HEADER)) {
+    headers.set(TRACE_HEADER, request.trace.traceId);
+  }
+  return headers;
 }
 
 function headersToOutgoing(headers: Headers): http.OutgoingHttpHeaders {

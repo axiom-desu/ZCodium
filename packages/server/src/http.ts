@@ -1,4 +1,3 @@
-import { safeLogArgs } from "@zcode/shared";
 /* eslint-disable max-lines -- HTTP、WebSocket 与静态资源路由集中注册，保持同一鉴权顺序。 */
 import { randomUUID } from "node:crypto";
 import { readFile, stat } from "node:fs/promises";
@@ -18,26 +17,21 @@ import {
 } from "@zcode/rpc";
 import {
   ServiceCollection,
-  IProjectService,
-  IZCodeTaskService,
   IZCodeAgentService,
   createZCodeAgentConnectionScope,
   IFileService,
   IGitService,
   ISystemService,
   ITerminalService,
-  IBotsService,
   IProviderProvisioningTargetService,
 } from "@zcode/services";
 import {
-  botProviders,
   formatLogPrefix,
   formatZodError,
   remoteTargetSchema,
   SERVER_REMOTE_PROTOCOL_VERSION,
   ZCODE_RPC_HOST_CAPABILITY_HEADER,
   ZCODE_VERSION,
-  type BotProvider,
   type ServerRemoteInfo,
   type ServerRemoteWorkspaceInfo,
 } from "@zcode/shared";
@@ -84,7 +78,7 @@ function wrapWebSocket(ws: WebSocket): ISocket {
 }
 
 const log = (...args: unknown[]) =>
-  console.log(...safeLogArgs([formatLogPrefix("zcode-server:http", process.pid), ...args]));
+  console.log(formatLogPrefix("zcode-server:http", process.pid), ...args);
 
 function setupChannelServer(
   ws: WebSocket,
@@ -104,28 +98,7 @@ function setupChannelServer(
         role: clientMode === "desktop-continuous" ? "trusted-host-relay" : "terminal-client",
       })
     : undefined;
-  let closed = false;
-  const assertAttachment = () => {
-    if (closed) throw new Error("project.stale-attachment");
-  };
   const overrides = new Map<string, unknown>();
-  const tasks = services.getOptional(IZCodeTaskService);
-  if (tasks && typeof tasks.createTaskExistingRuntime === "function") {
-    overrides.set(
-      IZCodeTaskService.channelName,
-      new Proxy(tasks, {
-        get(target, property, receiver) {
-          if (property === "createTaskExistingRuntime")
-            return (
-              params: Parameters<IZCodeTaskService["createTask"]>[0],
-              expected: Parameters<IZCodeTaskService["createTaskExistingRuntime"]>[1],
-            ) => target.createTaskExistingRuntime(params, expected, assertAttachment);
-          const value = Reflect.get(target, property, receiver) as unknown;
-          return typeof value === "function" ? value.bind(target) : value;
-        },
-      }),
-    );
-  }
   if (connectionScope) {
     overrides.set(IZCodeAgentService.channelName, connectionScope.service);
   }
@@ -143,7 +116,6 @@ function setupChannelServer(
   }
   services.exposeOnChannelServer(server, overrides);
   socket.onClose(() => {
-    closed = true;
     void connectionScope?.dispose();
     rawServer.dispose();
   });
@@ -157,8 +129,6 @@ function generateId(): string {
 }
 
 interface HttpServerOptions {
-  /** 服务启动入口拥有本地资源目录，HTTP 连接请求不能覆盖。 */
-  bundledRemoteAssetsDir?: string;
   serverId?: string;
   name?: string;
   host?: string;
@@ -167,9 +137,6 @@ interface HttpServerOptions {
   spaFallback?: boolean;
   staticRoot?: string;
   workspaces?: ServerRemoteWorkspaceInfo[];
-  /** 只有 Host 实际注册 ProjectService 才声明；旧/裁剪 server 不伪造项目能力。 */
-  virtualProjects?: boolean;
-  existingRuntimeAdmission?: boolean;
 }
 
 function readTrimmedEnv(name: string): string | undefined {
@@ -209,8 +176,7 @@ function createServerInfo(options: HttpServerOptions): ServerRemoteInfo {
     capabilities: {
       desktopContinuous: true,
       websocketRpc: true,
-      ...(options.virtualProjects ? { virtualProjects: true as const } : {}),
-      ...(options.existingRuntimeAdmission ? { existingRuntimeAdmission: true as const } : {}),
+      processResourceTelemetry: true,
     },
   };
 }
@@ -348,13 +314,7 @@ export function createHttpServer(
     });
   }
 
-  const serverInfoOptions = {
-    ...options,
-    virtualProjects: Boolean(services.getOptional(IProjectService)),
-    existingRuntimeAdmission:
-      typeof services.getOptional(IZCodeTaskService)?.createTaskExistingRuntime === "function",
-  };
-  app.get("/api/server-info", (c) => c.json(createServerInfo(serverInfoOptions)));
+  app.get("/api/server-info", (c) => c.json(createServerInfo(options)));
   app.post("/api/rpc-host-capability", (c) => c.json(hostCapabilities.issue()));
 
   // 普通 `/ws` 永远是 terminal-client；浏览器/任意客户端设置旧 mode header
@@ -393,9 +353,7 @@ export function createHttpServer(
 
     try {
       const backend = await createRemoteBackend(body);
-      const connection = await connectRemote(backend, {
-        bundledRemoteAssetsDir: options.bundledRemoteAssetsDir,
-      });
+      const connection = await connectRemote(backend);
       const id = generateId();
       remoteConnections.set(id, connection);
 
@@ -405,53 +363,6 @@ export function createHttpServer(
       return c.json({ error: message }, 500);
     }
   });
-
-  const handleBotCallback = async (c: Context) => {
-    const provider = c.req.param("provider") as BotProvider;
-    if (!botProviders.includes(provider)) {
-      return c.json({ error: `Unsupported provider: ${provider}` }, 400);
-    }
-    if (provider !== "webhook") {
-      return c.json({ error: `Provider ${provider} does not support HTTP callbacks.` }, 400);
-    }
-    const botsService = services.getOptional(IBotsService);
-    if (!botsService) {
-      return c.json({ error: "Bots service is not available." }, 503);
-    }
-    const rawBodyText = await c.req.text().catch(() => "");
-    let rawBody: unknown = {};
-    if (rawBodyText) {
-      try {
-        rawBody = JSON.parse(rawBodyText) as unknown;
-      } catch {
-        rawBody = { payload: rawBodyText };
-      }
-    }
-    const webhookSecret = c.req.header("x-zcode-bot-secret");
-    const botId = c.req.param("botId");
-    const result = await botsService.handleProviderCallbackResponse(provider, {
-      ...(typeof rawBody === "object" && rawBody !== null ? rawBody : { payload: rawBody }),
-      rawBody: rawBodyText,
-      ...(botId ? { botId } : {}),
-      ...(webhookSecret ? { webhookSecret } : {}),
-    });
-    const responseBody = result.responseBody ?? { ok: result.ok, replies: result.replies };
-    if (result.status === 400) {
-      return c.json(responseBody, 400);
-    }
-    if (result.status === 401) {
-      return c.json(responseBody, 401);
-    }
-    if (result.status === 503) {
-      // Bugfix：Bot 业务失败必须把可重试状态透传给 HTTP provider；返回 200 会让
-      // webhook/网关误以为消息已消费，效果与提前提交 Telegram offset 相同。
-      return c.json(responseBody, 503);
-    }
-    return c.json(responseBody, 200);
-  };
-
-  app.post("/api/bots/:provider", handleBotCallback);
-  app.post("/api/bots/:provider/:botId", handleBotCallback);
 
   // 远程连接的 WebSocket 端点，将远程 services 桥接给浏览器
   app.get(

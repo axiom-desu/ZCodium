@@ -8,14 +8,6 @@ import { SAVED_WORKFLOW_MAX_NAME_CHARS, SavedWorkflowScopeSchema } from "./saved
 
 export const CREATE_WORKFLOW_TOOL_NAME = "CreateWorkflow";
 
-/**
- * 教模型写工作流的内置技能名（apps/zcode-cli/packages/bundled-skills/skills/<name>/SKILL.md）。
- * 四个创作工具（Create/Amend/Save/EvalWorkflowSnippet）的 resolveInput 以它为门：会话里没有
- * 加载过这份技能就拒绝提交脚本。
- * 住在 contracts 里是因为 core 的门与 bootstrap 的技能包都读它，而两者不能互相 import。
- */
-export const DYNAMIC_WORKFLOW_SKILL_NAME = "dynamic-workflows";
-
 /** 「恰好给一个执行体来源」的违规说明。写成常量是因为模型是它唯一的读者，三条路径同一句话。 */
 export const CREATE_WORKFLOW_SOURCE_ERROR =
   "Provide exactly one workflow source: `script` for a one-off script written inline, `saved` to run a workflow saved in this project, or `path` for a script file on disk (the file a previous result named). Passing more than one, or none, is ambiguous.";
@@ -37,11 +29,13 @@ export const CreateWorkflowSavedSourceSchema = z
       .string()
       .min(1)
       .max(SAVED_WORKFLOW_MAX_NAME_CHARS)
-      .describe("Name of a saved workflow (see ListSavedWorkflows)."),
+      .describe("Name of a workflow saved in this project or globally (see ListSavedWorkflows)."),
     args: z
       .record(z.unknown())
       .optional()
-      .describe("Values for the arguments the saved workflow declares."),
+      .describe(
+        "Values for the arguments the saved workflow declares. Unknown keys and type mismatches are rejected before anything runs.",
+      ),
     /** 解析回填：保存文件的落点。模型不填。 */
     path: z.string().min(1).optional(),
     /**
@@ -49,7 +43,7 @@ export const CreateWorkflowSavedSourceSchema = z
      * 归一化后 `scope` 变成**命中**的那一根，见 create-workflow-source.ts。
      */
     scope: SavedWorkflowScopeSchema.optional().describe(
-      "Which archive to take it from; omit for the normal lookup order.",
+      "Which archive to take the workflow from. Omit to use the normal lookup order (a project workflow hides a global one with the same name).",
     ),
   })
   .strict();
@@ -88,14 +82,16 @@ const CreateWorkflowModelInputSchema = z
       .min(1)
       .optional()
       .describe(
-        "Short run label in the user's language. Always pass it for an inline script; defaults to the saved workflow's name.",
+        "Short display label for this run, in the user's language (\"PR review\", \"代码评审\"). Always pass it for an inline script: it labels the run everywhere and names its draft file under .zcode/workflow-drafts/. Defaults to the saved workflow's name when running a saved workflow.",
       ),
     script: z
       .string()
       .optional()
-      .describe("The whole workflow script, inline. Exactly one of `script`, `saved` and `path`."),
+      .describe(
+        "Full TypeScript workflow script written against the dynamic-workflow facade, inline. Provide exactly one of `script`, `saved` and `path`. An inline script is saved to a file for you, and the result names it: revise it with `path`, not by pasting the script again.",
+      ),
     saved: CreateWorkflowSavedSourceSchema.optional().describe(
-      "A saved workflow to run, by name. Exactly one of `script`, `saved` and `path`.",
+      "Run a workflow saved in this project or globally instead of an inline script. Provide exactly one of `script`, `saved` and `path`.",
     ),
     /**
      * 第三条来源：
@@ -108,7 +104,7 @@ const CreateWorkflowModelInputSchema = z
       .min(1)
       .optional()
       .describe(
-        "A script file on disk (relative or absolute), usually the file a previous result named. Exactly one of `script`, `saved` and `path`.",
+        "A script file on disk, relative to the working directory or absolute — normally the file a previous CreateWorkflow/AmendWorkflow result named. Provide exactly one of `script`, `saved` and `path`. Prefer this over pasting a revised script: edit the file and pass its path.",
       ),
     /**
      * `path` 文件声明的实参。`saved` 有自己的 `saved.args`（同一套校验规则），内联脚本没有声明，
@@ -117,7 +113,9 @@ const CreateWorkflowModelInputSchema = z
     args: z
       .record(z.unknown())
       .optional()
-      .describe("Values for the arguments a `path` file declares. Only with `path`."),
+      .describe(
+        "Values for the arguments a `path` file declares in its `/* zcode-workflow` block. Only with `path`; with `saved` use `saved.args`. Unknown keys, missing required values and type mismatches are rejected before anything runs.",
+      ),
     /**
      * run 自己的并发上界。只压低、不抬高：
      * `resolveInput` 钳到 `[1, 天花板]`，确认窗与 handler 看到的就是将要生效的值。缺席即天花板。
@@ -129,7 +127,7 @@ const CreateWorkflowModelInputSchema = z
       .positive()
       .optional()
       .describe(
-        "Upper bound on subagents working at once. Only when the user asks to limit parallelism; never as a reaction to provider errors.",
+        'Upper bound on how many subagents work at the same time in this run. Set it ONLY when the user asks to limit parallelism ("at most 3 at a time", "don\'t run so many at once"). Never set it on your own initiative and never in response to provider rate limits or errors — the runtime already adapts to those. A value above what this machine allows is lowered to that maximum. Omit for the default.',
       ),
     /**
      * 本 run 子代理跑在哪个模型上。与
@@ -143,7 +141,7 @@ const CreateWorkflowModelInputSchema = z
       .min(1)
       .optional()
       .describe(
-        "Model for the subagents (`providerId/modelId` or a model id). Only when the user asks; you stay on the session model.",
+        'Model for the workflow\'s subagents, as `providerId/modelId` or a bare model id (optionally `$reasoningLevel`). Set it ONLY when the user asks for the subagents to run on a specific model ("run the subagents on GLM-5.3-Flash"). Pass the name the user used; if the tool answers that it cannot resolve it, pick from the listed ids or call ListModels. The main agent (you) keeps the session model regardless. Omit to run subagents on the session model.',
       ),
     // 修订续跑不在这里：它是 `AmendWorkflow` 的工作（amend-workflow.ts）。`.strict()` 让旧写法 `resume_from` 成为可见的 schema 错误，
     // 而不是被静默忽略后变成一次全价重跑。
@@ -214,9 +212,7 @@ export const CREATE_WORKFLOW_GRAPH_MAX_PHASE_EDGES = 128;
 export const CREATE_WORKFLOW_GRAPH_MAX_ID_CHARS = 64;
 export const CREATE_WORKFLOW_GRAPH_MAX_NAME_CHARS = 128;
 
-// `hole`：开着的留白自己的站点（展示面用它把这一站画成虚线灯）。
-// 站点 id 与阶段 id 同为 `hole#<8 位十六进制>`，run 的 `holes[]` 按 siteId 与它相接。
-export const CREATE_WORKFLOW_STEP_KINDS = ["ask", "world-read", "hole"] as const;
+export const CREATE_WORKFLOW_STEP_KINDS = ["ask", "world-read"] as const;
 
 // 名字只在运行时成形（`` agent(`研究员${i + 1}`) ``）时静态能拿到的那部分：第一个洞之前的
 // 字面量（head）与最后一个洞之后的字面量（tail）。两者至少有一个在场——分析器拿不到就整个
@@ -262,8 +258,6 @@ export const CreateWorkflowStepSchema = z
      * 划分是全的），要么全缺席（零标记脚本）。
      */
     phase: z.string().min(1).max(CREATE_WORKFLOW_GRAPH_MAX_ID_CHARS).optional(),
-    /** 这个站点是某次补全写进来的：值是那个留白的站点 id（名字键 `hole#<8 位十六进制>`）。 */
-    fill: z.string().min(1).max(CREATE_WORKFLOW_GRAPH_MAX_ID_CHARS).optional(),
     repeat: z.enum(["stack", "serial"]).optional(),
   })
   .strict();
@@ -361,8 +355,6 @@ export const CreateWorkflowPhaseSchema = z
       .min(1)
       .max(CREATE_WORKFLOW_GRAPH_MAX_PHASES)
       .optional(),
-    /** 这个阶段是某次补全写进来的：值是那个留白的站点 id。 */
-    fill: z.string().min(1).max(CREATE_WORKFLOW_GRAPH_MAX_ID_CHARS).optional(),
   })
   .strict();
 
@@ -388,25 +380,6 @@ export const CreateWorkflowCausalityGraphSchema = z
     phaseEdges: z
       .array(CreateWorkflowEdgeSchema)
       .max(CREATE_WORKFLOW_GRAPH_MAX_PHASE_EDGES)
-      .optional(),
-    phaseStreams: z
-      .array(z.object({ from: z.string().min(1).max(64), to: z.string().min(1).max(64) }).strict())
-      .max(CREATE_WORKFLOW_GRAPH_MAX_PHASE_EDGES)
-      .optional(),
-    // 留白是图上的阶段事实，不是输出根字段；放错层会被 strict 图 schema 拒收、导致 backend 丢图。
-    holes: z
-      .array(
-        z
-          .object({
-            siteId: z.string().min(1).max(CREATE_WORKFLOW_GRAPH_MAX_ID_CHARS),
-            name: z.string().min(1).max(CREATE_WORKFLOW_GRAPH_MAX_NAME_CHARS),
-            type: z.string().min(1).max(CREATE_WORKFLOW_GRAPH_MAX_NAME_CHARS),
-            phase: z.string().min(1).max(CREATE_WORKFLOW_GRAPH_MAX_ID_CHARS).optional(),
-            tail: z.boolean().optional(),
-          })
-          .strict(),
-      )
-      .max(CREATE_WORKFLOW_GRAPH_MAX_PHASES)
       .optional(),
     /**
      * 控制流可以在其后正常完成的阶段（控制流图阶段商里指向 sink 终端的边的源），阶段表序。
@@ -507,42 +480,6 @@ export const CreateWorkflowOutputSchema = z
     status: z.literal("backgrounded").optional(),
     /** 后台任务 id ≡ taskId ≡ runId（取消与状态查询都以它为键）。 */
     backgroundTaskId: z.string().min(1).optional(),
-    /**
-     * `AmendWorkflow` 只改并发、就地生效时才在场：**没有**新 run，所以既没有 `status: "backgrounded"` 也没有
-     * `backgroundTaskId`，run 还是调用里那一个。
-     *
-     * 是一个显式的块而不是让消费方按形状去猜：「ok 且没有 status」在这个工具上还有别的来路
-     * （没有 run 端口时的「只 typecheck」）。数都是绝对值，`maxConcurrency === ceiling` 即
-     * 「这个 run 没有自己的界」。
-     *
-     * ⚠ 这条事实**不跨 v4**：协议的 `toolOutputSchema` 只带 `text` / `display` / `truncated`，
-     * 所以它服务的是 CLI/TUI、进程内消费方，桌面 UI 读不到它。
-     */
-    retuned: z
-      .object({
-        runId: z.string().min(1),
-        maxConcurrency: z.number().int().positive(),
-        previous: z.number().int().positive(),
-        ceiling: z.number().int().positive(),
-      })
-      .strict()
-      .optional(),
-    /**
-     * `FillWorkflowHole` 补的是哪处留白：站点 id 与**名字**，外加草稿路径与行号。成功与被拒都在场，
-     * **跨 v4**——display 投影原样带上它，工具行靠它给自己起名。不能从行的入参读：transcript 存的是
-     * 模型自己的入参，resolveInput 回填的 `hole` 块到不了行。
-     */
-    fill: z
-      .object({
-        siteId: z.string().min(1).max(64),
-        name: z.string().min(1).max(128),
-        /** 成功补全的 journal durable 顺序；被拒补全缺席。 */
-        commitSequence: z.number().int().nonnegative().optional(),
-        draftPath: z.string().min(1).max(1_024).optional(),
-        line: z.number().int().positive().optional(),
-      })
-      .strict()
-      .optional(),
   })
   .strict();
 

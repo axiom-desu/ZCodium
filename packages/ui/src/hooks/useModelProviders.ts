@@ -1,11 +1,7 @@
 import { useState, useCallback, useMemo, useRef } from "react";
 import type { ProviderSettingsFormProvider } from "@/lib/providerSettingsFormTypes.js";
 import type { ModelConnectivityResult } from "@zcode/shared";
-import type {
-  ListProviderModelsInput,
-  ProviderModelCatalogResult,
-  ProviderSettingsView,
-} from "@zcode/services";
+import type { ProviderSettingsView } from "@zcode/services";
 import { useServices } from "@/hooks/useServices.js";
 import { logger } from "@/logger.js";
 import { useProviderSettingsServiceView } from "@/hooks/useProviderSettingsView.js";
@@ -69,8 +65,6 @@ export function useModelProviders(target: {
       commitProviderSettingsView(view);
     } catch (err) {
       logger.error("[useModelProviders] 加载模型供应商失败", err);
-      // 刷新失败要回到调用页面供重试，保留当前权威 View，不能静默伪装为成功。
-      throw err;
     } finally {
       // 用户连续触发刷新时，旧请求可能先返回。
       // 若不做 token 守卫，旧请求 finally 会把 refreshing 提前置 false，导致标题 loading 提示闪灭。
@@ -217,18 +211,6 @@ export function useModelProviders(target: {
     ],
   );
 
-  const fetchProviderModels = useCallback(
-    async (providerId: string): Promise<ProviderModelCatalogResult> => {
-      const input: ListProviderModelsInput = {
-        workspacePath: target.workspacePath,
-        ...(target.workspaceIdentity ? { workspaceIdentity: target.workspaceIdentity } : {}),
-        providerId,
-      };
-      return providerSettingsService.listProviderModels(input);
-    },
-    [providerSettingsService, target.workspaceIdentity, target.workspacePath],
-  );
-
   return {
     modelProviders: effectiveModelProviders,
     providerTemplates: providerSettingsView?.providerTemplates ?? [],
@@ -250,7 +232,6 @@ export function useModelProviders(target: {
     reorderProviderModels,
     saveDisplayOrder,
     testModelConnectivity,
-    fetchProviderModels,
     providerSettingsView,
   };
 }

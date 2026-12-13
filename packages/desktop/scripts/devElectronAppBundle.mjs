@@ -63,7 +63,7 @@ export async function prepareDevElectronAppBundle({
   const sourceExecutablePath = join(electronAppPath, "Contents", "MacOS", "Electron");
   const existingExecutablePath = join(appPath, "Contents", "MacOS", "Electron");
   // 源二进制的身份指纹，写在 .app 外面：放进 Contents 会污染 bundle 结构。
-  const sourceStampPath = join(dirname(appPath), ".zcodium-dev-electron-source.json");
+  const sourceStampPath = join(dirname(appPath), ".zcode-dev-electron-source.json");
   // 这里原本把两个 Electron 可执行文件（各 ~100MB+）整份读进内存做 equals，
   // 每次 dev 启动都要付一次全量读盘。源二进制由 npm 包解压产出，记录它的 size+mtime
   // 即可判定是否需要重拷，语义等价而开销是常数级。

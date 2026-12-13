@@ -1,12 +1,11 @@
 import { createConfig } from "@zcode/adapters/config";
-import type { McpElicitationPort, McpNotificationPort } from "@zcode/contracts";
 import { createNodeModelSelectionFacade } from "@zcode/provider-node";
 import { createNodeLoggerFactory } from "@zcode/adapters/logging";
 import {
   createMcpAdapterConnectionPool,
-  createMcpProcessTracker,
+  createMcpTelemetryTracker,
   type McpConnectionPool,
-  type McpProcessTracker,
+  type McpTelemetryTracker,
 } from "@zcode/adapters/mcp";
 import {
   zcodeProtocolNotifications,
@@ -32,14 +31,23 @@ import { startProcessProviderRegistryRuntime } from "./app/process-provider-regi
 import { scheduleStartupLogRetentionCleanup } from "./log-retention.js";
 import { StartupTimer, startupNow } from "./startup-logging.js";
 import { installZCodeProtocolAiSdkWarningLogger } from "./zcode-protocol/ai-sdk-warning-logger.js";
+import {
+  createOfficialMcpAuthHeadersPort,
+  type OfficialMcpAuthRequestContext,
+} from "./zcode-protocol/official-mcp-auth-port.js";
+import {
+  createOfficialMcpTrustedOriginRegistry,
+  OFFICIAL_MCP_DEV_TRUSTED_ORIGINS_ENV,
+  ZCODE_WORKSPACE_IDENTITY_ENV,
+  resolveRuntimeZCodeEndpointOrigin,
+} from "@zcode/shared";
 import { ZCodeProtocolAgentServer } from "./zcode-protocol/server.js";
 import { ZCodeProtocolNdjsonConnection } from "./zcode-protocol/transport.js";
 import { cleanupProtocolRuntime } from "./zcode-protocol/runtime-cleanup.js";
-import {
-  startProtocolMaintenance,
-  type ProtocolMaintenance,
-} from "./zcode-protocol/maintenance.js";
+import { startProtocolResourceSampler } from "./zcode-protocol/resource-sampler.js";
 import { acquireProtocolStartupResource } from "./zcode-protocol/startup-resource.js";
+import type { ZCodeProcessResourceSampler } from "./process-resource-sampler.js";
+import { prepareZCodeTelemetryEnv, shutdownZCodeTelemetry } from "./telemetry-bootstrap.js";
 
 function applyProtocolPresentationSurface(
   options: Omit<ZCodeAppOptions, "providerRegistry">,
@@ -87,11 +95,7 @@ export async function runZCodeProtocolAgent(
   const presentationSurface = options.presentationSurface ?? "terminal";
   const input = options.input ?? process.stdin;
   const output = options.output ?? process.stdout;
-  let diagnosticSink: ((record: import("@zcode/shared").DiagnosticRecord) => void) | undefined;
-  const loggerFactory = createNodeLoggerFactory({
-    env: options.env,
-    onDiagnostic: (record) => diagnosticSink?.(record),
-  });
+  const loggerFactory = createNodeLoggerFactory({ env: options.env });
   const traceContext = createRootTraceContext({
     attributes: {
       entrypoint: "zcode_protocol",
@@ -122,10 +126,10 @@ export async function runZCodeProtocolAgent(
   let nodeReplBrowserBroker: NodeReplBrowserBroker | undefined;
   let mcpConnectionPool: McpConnectionPool | undefined;
   let mcpPort: McpPort | undefined;
-  let mcpProcessesTracker: McpProcessTracker | undefined;
+  let mcpTelemetryTracker: McpTelemetryTracker | undefined;
   let mcpResourceSink: ((samples: ZCodeMcpResourceSample[]) => void) | undefined;
-  let mcpDiagnosticSink: ((event: ZCodeMcpTelemetryEvent) => void) | undefined;
-  let protocolMaintenance: ProtocolMaintenance | undefined;
+  let mcpTelemetrySink: ((event: ZCodeMcpTelemetryEvent) => void) | undefined;
+  let processResourceSampler: ZCodeProcessResourceSampler | undefined;
   let providerRegistryRuntime:
     | Awaited<ReturnType<typeof startProcessProviderRegistryRuntime>>
     | undefined;
@@ -163,32 +167,67 @@ export async function runZCodeProtocolAgent(
       module: "bootstrap.zcode_protocol",
       providerCount: providerRegistryRuntime.snapshot.registry.providers.length,
     });
-    mcpProcessesTracker =
+    const runtimeSurface = resolveProtocolRuntimeSurface(runtimeEnv);
+    const telemetryEnv = await acquireProtocolStartupResource({
+      signal: options.lifecycle?.signal,
+      logger,
+      disposeLate: () => shutdownZCodeTelemetry(),
+      create: () =>
+        prepareZCodeTelemetryEnv(runtimeEnv, {
+          cliVersion: options.version,
+          productVersion: options.env?.ZCODE_APP_VERSION,
+          runtimeSurface,
+        }),
+    });
+    const telemetryDeviceMid = telemetryEnv.ZCODE_TELEMETRY_DEVICE_MID;
+    mcpTelemetryTracker =
       configResult.config.features.mcp === false
         ? undefined
-        : createMcpProcessTracker({
-            onEvent: (event) => mcpDiagnosticSink?.(event),
+        : createMcpTelemetryTracker({
+            idSalt: traceContext.traceId,
+            onEvent: (event) => mcpTelemetrySink?.(event),
             onResourceSamples: (samples) => mcpResourceSink?.(samples),
           });
-    // MCP elicitation 归属到协议 server 的会话；pool 先于 server 创建，端口延迟绑定。
-    let elicitationServer: {
-      requestMcpElicitation: McpElicitationPort["requestElicitation"];
-      handleMcpNotification: McpNotificationPort["onNotification"];
-    } | null = null;
+    // 官方 MCP 身份头端口：连接池构造早于 server，故用惰性 holder 回填。
+    // server 就绪前该端口返回 official_auth_unavailable；HTTP tools/call 会匿名交给服务端
+    // 返回结构化权限错误，stdio 则把 reason 下发给插件。连接与工具发现都不受影响。
+    let officialMcpAuthContext: OfficialMcpAuthRequestContext | undefined;
+    // stdio 官方 MCP 没有 url 可供校验，targetOrigin 只能由宿主给出。
+    // 与下面 trustedOrigins 的 resolveZCodeApiOrigin 必须是同一个表达式，否则两侧判定分叉。
+    const resolveZCodeApiOrigin = (): string =>
+      resolveRuntimeZCodeEndpointOrigin(options.env ?? process.env);
+    const workspaceIdentity = (options.env ?? process.env)[ZCODE_WORKSPACE_IDENTITY_ENV]?.trim();
+    const officialMcpAuth = {
+      authHeadersPort: createOfficialMcpAuthHeadersPort({
+        resolveContext: () => officialMcpAuthContext,
+        // workspaceKey 必须遵守仓库约定 `workspaceIdentity?.trim() || workspacePath`，
+        // 否则同路径不同 identity 的远端 workspace 在审计上下文里无法区分。
+        // 注意：agent 进程当前没有 identity 来源，因此实际多为 undefined，key 退化为 path；
+        // 详见 official-mcp-auth-port.ts 的"剩余缺口"说明。
+        resolveWorkspace: ({ workspaceIdentity, workspacePath }) => {
+          const path = workspacePath ?? options.cwd;
+          if (!path) return undefined;
+          const identity = workspaceIdentity?.trim();
+          return {
+            ...(identity ? { workspaceIdentity: identity } : {}),
+            workspaceKey: identity || path,
+            workspacePath: path,
+          };
+        },
+      }),
+      resolveZCodeApiOrigin,
+      ...(workspaceIdentity ? { workspaceIdentity } : {}),
+      // 信任判定只看一条：目标 origin 等于当前 ZCode API origin（https）。pluginId 不参与。
+      // origin 运行时解析（跟随 production/test 与自建环境），不硬编码域名。
+      trustedOrigins: createOfficialMcpTrustedOriginRegistry({
+        devTrustedOriginsRaw: (options.env ?? process.env)[OFFICIAL_MCP_DEV_TRUSTED_ORIGINS_ENV],
+        resolveZCodeApiOrigin,
+      }),
+    };
     mcpConnectionPool =
       configResult.config.features.mcp === false
         ? undefined
         : createMcpAdapterConnectionPool({
-            elicitation: {
-              requestElicitation: (request, elicitationOptions) =>
-                elicitationServer
-                  ? elicitationServer.requestMcpElicitation(request, elicitationOptions)
-                  : Promise.resolve({ action: "decline" as const }),
-            },
-            // server 通知同样延迟绑定到协议 server。
-            notifications: {
-              onNotification: (notification) => elicitationServer?.handleMcpNotification(notification),
-            },
             clientVersion: options.version ?? "0.0.0",
             env: options.env,
             logger,
@@ -197,8 +236,8 @@ export async function runZCodeProtocolAgent(
               noProxy: configResult.config.network.noProxy,
               caCertFile: configResult.config.network.caCertFile,
             },
-            processTracker: mcpProcessesTracker,
-
+            officialMcpAuth,
+            telemetry: mcpTelemetryTracker,
             workingDirectory: options.cwd,
           });
     mcpPort = mcpConnectionPool?.acquireLease({ leaseId: "protocol-settings" });
@@ -224,8 +263,9 @@ export async function runZCodeProtocolAgent(
             };
           },
           env: {
-            ...runtimeEnv,
+            ...telemetryEnv,
             ...appOptions.env,
+            ...(telemetryDeviceMid ? { ZCODE_TELEMETRY_DEVICE_MID: telemetryDeviceMid } : {}),
           },
           ...(nodeReplBrowserBroker ? { nodeReplBrowserBroker } : {}),
           ...(mcpConnectionPool
@@ -237,6 +277,7 @@ export async function runZCodeProtocolAgent(
                   }),
               }
             : {}),
+          sourceTitle: "electron",
           onToolExecResource: (params) =>
             connection.send({ method: zcodeProtocolNotifications.toolExecResource, params }),
         }),
@@ -244,14 +285,15 @@ export async function runZCodeProtocolAgent(
       env: options.env,
       loggerFactory,
       mcpPort,
-      mcpProcesses: mcpProcessesTracker,
+      mcpTelemetry: mcpTelemetryTracker,
       sessionStore,
+      syncAccountProviderConfig: activeProviderRegistryRuntime.syncAccountProviderConfig,
       refreshProviderRegistry: async (reason) => {
         await activeProviderRegistryRuntime.runtime.registryService.refresh(reason);
       },
       version: options.version,
     }));
-    elicitationServer = server;
+    officialMcpAuthContext = server.officialMcpAuthRequestContext;
     if (configResult.config.features.mcp !== false) {
       nodeReplBrowserBroker = createNodeReplBrowserBroker({
         browserControlPort: server.browserControlPort,
@@ -276,16 +318,25 @@ export async function runZCodeProtocolAgent(
       takePostResponseBatch: (requestId) => server.takePostResponseBatch(requestId),
     });
     server.setNotificationSink((notification) => connection.send(notification));
-    mcpResourceSink = (params) =>
-      connection.send({ method: zcodeProtocolNotifications.mcpResourceSamples, params });
-    mcpDiagnosticSink = (params) =>
-      connection.send({ method: zcodeProtocolNotifications.mcpTelemetry, params });
-    diagnosticSink = (params) =>
-      connection.send({ method: zcodeProtocolNotifications.diagnostic, params });
+    mcpResourceSink = (samples) =>
+      connection.send({
+        method: zcodeProtocolNotifications.mcpResourceSamples,
+        params: samples,
+      });
+    mcpTelemetrySink = (event) => {
+      // 五分钟资源通知取代旧内存通知；tracker 内部孤儿事实仍保留原判据。
+      if (event.kind === "memory") return;
+      connection.send({
+        method: zcodeProtocolNotifications.mcpTelemetry,
+        params: event,
+      });
+    };
     connection.start();
-    mcpProcessesTracker?.start();
-    protocolMaintenance = startProtocolMaintenance(server, logger, (message) =>
-      connection.send(message),
+    mcpTelemetryTracker?.start();
+    processResourceSampler = startProtocolResourceSampler(
+      server,
+      (message) => connection.send(message),
+      logger,
     );
     startupTimer.complete("ZCode Protocol agent startup completed", {
       event: "zcode_protocol.startup.completed",
@@ -308,8 +359,8 @@ export async function runZCodeProtocolAgent(
       logger,
       deadlineAt: options.lifecycle?.deadlineAt,
       server: serverForCleanup,
-      protocolMaintenance,
-      mcpProcessesTracker,
+      processResourceSampler,
+      mcpTelemetryTracker,
       nodeReplBrowserBroker,
       mcpPort,
       mcpConnectionPool,
@@ -322,7 +373,14 @@ export async function runZCodeProtocolAgent(
       module: "bootstrap.zcode_protocol",
       status: "completed",
     });
-    await loggerFactory.flush();
-    diagnosticSink = undefined;
   }
+}
+
+function resolveProtocolRuntimeSurface(
+  env: NodeJS.ProcessEnv,
+): "desktop_local_host" | "remote_workspace_host" {
+  // Bug 根因：入口曾无条件覆盖 Host 注入值，远程 SSH/WSL/容器 Trace 被归入本地 Desktop。
+  return env.ZCODE_TELEMETRY_RUNTIME_SURFACE?.trim() === "remote_workspace_host"
+    ? "remote_workspace_host"
+    : "desktop_local_host";
 }

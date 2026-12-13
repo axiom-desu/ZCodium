@@ -42,7 +42,7 @@ Run `npm run bootstrap` after cloning the repository. It checks the local Node.j
 
 zcode plugins are local bundles that can contribute skills, custom commands, and MCP servers.
 
-Plugin state lives under `~/.zcodium/cli/plugins`:
+Plugin state lives under `~/.zcode/cli/plugins`:
 
 - `cache/`: installed marketplace plugin code and static files.
 - `data/<plugin-id>/`: persistent plugin data. MCP servers should write runtime output here, not into the plugin source directory.
@@ -71,7 +71,7 @@ For local plugin development, put the plugin in any directory, then add it to th
 
 ### Plugin Manifest
 
-MCP config can live directly in `.zcodium-plugin/plugin.json` through `mcpServers`. A plugin may provide both `.mcp.json` and manifest `mcpServers`; when the same server name appears in both places, `mcpServers` from the selected manifest wins.
+MCP config can live directly in `.zcode-plugin/plugin.json` through `mcpServers`. A plugin may provide both `.mcp.json` and manifest `mcpServers`; when the same server name appears in both places, `mcpServers` from the selected manifest wins.
 
 Supported fields in the current zcode plugin surface:
 
@@ -81,7 +81,7 @@ Supported fields in the current zcode plugin surface:
 - `mcpServers`: inline MCP server config, or a relative path to one
 - `userConfig`: option defaults used by `${user_config.key}` expansion
 
-Example `.zcodium-plugin/plugin.json` with inline MCP config:
+Example `.zcode-plugin/plugin.json` with inline MCP config:
 
 ```json
 {
@@ -125,7 +125,7 @@ Only environment variables with the `ZCODE_` prefix are expanded. Missing variab
 
 ```txt
 my-plugin/
-  .zcodium-plugin/plugin.json
+  .zcode-plugin/plugin.json
   .mcp.json
   skills/
     my-skill/SKILL.md
@@ -138,7 +138,7 @@ For MCP servers, prefer Node's normal package build and `bin` output when target
 
 ## MCP Configuration
 
-zcode reads MCP servers from the main JSON config. The default user config path is `~/.zcodium/cli/config.json`; MCP entries live under `mcp.servers`. MCP is enabled by default, so `features.mcp` only needs to be set when you want an explicit on/off switch. The current CLI does not auto-discover standalone `mcp.json` or `.mcp.json` files outside enabled plugins.
+zcode reads MCP servers from the main JSON config. The default user config path is `~/.zcode/cli/config.json`; MCP entries live under `mcp.servers`. MCP is enabled by default, so `features.mcp` only needs to be set when you want an explicit on/off switch. The current CLI does not auto-discover standalone `mcp.json` or `.mcp.json` files outside enabled plugins.
 
 ```json
 {
@@ -181,7 +181,7 @@ MCP tools are registered before the first model request and exposed as `mcp__<se
 
 ## Hooks Configuration
 
-zcode reads hooks from the same main JSON config file as MCP, usually `~/.zcodium/cli/config.json`. Hooks are disabled by default; set `hooks.enabled` to `true` and add process hooks under `hooks.events`.
+zcode reads hooks from the same main JSON config file as MCP, usually `~/.zcode/cli/config.json`. Hooks are disabled by default; set `hooks.enabled` to `true` and add process hooks under `hooks.events`.
 
 Supported hook events:
 

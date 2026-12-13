@@ -1,6 +1,3 @@
-import { safeLogArgs } from "@zcode/shared";
-import { migrateLegacyUserDataRoot } from "@zcode/shared/node";
-import { homedir } from "node:os";
 import { interceptTuiStderr, isTuiInvocation } from "./tui-stderr.js";
 import { interceptKnownRuntimeWarnings } from "./runtime-warnings.js";
 import { installStderrConsoleBoundary } from "./protocol-console.js";
@@ -23,21 +20,6 @@ async function main(): Promise<void> {
   // 真实 zcode CLI 进程里仍可能有少量路径直接读取 process.env。
   // 入口先清洗用户 shell 注入的 NODE_ENV、代理和证书变量；网络变量只封存给后续 Bash/tool 子进程恢复。
   applyCliRuntimeEnvSanitization(process.env);
-  // 用户级数据根换名（.zcodium → .zcodium-exp）后，旧根里的凭据/配置/会话要跟着搬。
-  // 必须在任何读写 `~/.zcodium-exp/...` 的模块之前执行，且必须在 --prepare-storage
-  // 等存储模式之前，否则它们会先在新根建一棵空树，把迁移变成"两边都有"而跳过。
-  // baseDir 与 packages/services/src/paths.ts 的优先级一致：env 优先，否则 HOME。
-  // 失败只告警不抛：入口阶段抛异常会让整个 CLI 起不来。
-  try {
-    const migrated = migrateLegacyUserDataRoot({
-      baseDir: process.env.ZCODE_DATA_BASE_DIR?.trim() || homedir(),
-    });
-    if (migrated.status === "failed") {
-      console.error("[runtime] user data root migration failed", migrated.legacyRoot);
-    }
-  } catch {
-    // 迁移失败不影响本次启动，下次启动会重试。
-  }
   const isProtocol = isProtocolServerInvocation(argv);
   const isTui = isTuiInvocation(argv);
   if (isProtocol) installProtocolStderrBoundary(process.stderr);
@@ -49,18 +31,21 @@ async function main(): Promise<void> {
   // console.debug 等普通输出不能直接写入 stdout。必须在加载 run/bootstrap 之前将
   // 进程级 console 统一引导到 stderr，否则任意依赖的一行普通日志都会触发传输层 JSON 解析崩溃。
   // TUI 同样独占 stdout；AI SDK 的首条提示使用 console.info，不能绕过 stderr 捕获。
-  const restoreConsole = installStderrConsoleBoundary(process.stderr);
+  const restoreConsole =
+    isProtocol || isTui ? installStderrConsoleBoundary(process.stderr) : undefined;
   const runtimeWarnings = interceptKnownRuntimeWarnings(process.stderr);
   const tuiStderr = isTui ? interceptTuiStderr(process.stderr) : undefined;
   const stderr = tuiStderr?.passthrough ?? process.stderr;
-  const disposeProcessErrorBoundary = installCliProcessErrorBoundary({
-    stderr,
-    onFatal: (reason) => {
-      if (lifecycle)
-        lifecycle.requestShutdown(new Error("Uncaught process error", { cause: reason }));
-      else process.exit(1);
-    },
-  });
+  const disposeProcessErrorBoundary = isProtocol
+    ? installCliProcessErrorBoundary({
+        stderr,
+        onFatal: (reason) => {
+          if (lifecycle)
+            lifecycle.requestShutdown(new Error("Uncaught process error", { cause: reason }));
+          else process.exit(1);
+        },
+      })
+    : undefined;
 
   try {
     if (!argv.includes("--prepare-storage"))
@@ -98,7 +83,8 @@ async function main(): Promise<void> {
 
     process.exitCode = exitCode;
   } catch (error: unknown) {
-    stderr.write(`${JSON.stringify(safeLogArgs(["CLI startup failed", error]))}\n`);
+    const message = error instanceof Error ? error.message : String(error);
+    stderr.write(`${message}\n`);
     process.exitCode = 1;
   } finally {
     await waitForPendingWarnings();
@@ -110,14 +96,14 @@ async function main(): Promise<void> {
         tuiStderr.restore();
       }
       runtimeWarnings.restore();
+      disposeProcessErrorBoundary?.();
       // plugin-host 的 main() 在 MCP server.connect() 完成后会返回，但此时
       // stdio handle 正是服务的存活条件。一次性 CLI watchdog 不能把它误判为泄漏并强退。
       const exitCode = normalizeProcessExitCode(process.exitCode);
       if (!isPluginHostInvocation(argv) || exitCode !== 0) {
-        disposeProcessErrorBoundary();
-        restoreConsole();
         scheduleCliExitWatchdog({ exitCode });
       }
+      restoreConsole?.();
     }
   }
 }

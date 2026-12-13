@@ -1,12 +1,8 @@
-import {
-  BUILTIN_PLUGIN_SEED_PATHS,
-  CUA_RUNTIME_MODULES_PATH,
-  cuaRuntimeRequiredPaths,
-} from "@zcode/shared/builtin-plugin-assets";
 import { ZCODE_OFFICIAL_PLUGIN_MARKETPLACE } from "@zcode/contracts";
 
-// 内置插件的商店信息随包 seed，解析复用 adapter 的 parseEntryStoreListing。
-// 图标由客户端按稳定插件 ID 提供本地资源，不在目录里携带远程图片。
+// 内置插件的商店信息 seed（原样写入官方 marketplace.json 的条目 raw，键名与 CDN 目录
+// schema 一致：displayName_i18n / examplePrompts_i18n 等），解析复用 adapter 的
+// parseEntryStoreListing。icon 指向官方 assets CDN；请求失败时 UI 会安全降级为默认图标。
 export interface OfficialPluginListingSeed {
   displayName?: string;
   displayName_i18n?: Record<string, string>;
@@ -39,11 +35,6 @@ const OFFICIAL_CUA_PLUGIN_NAME = "computer-use";
 export const OFFICIAL_CUA_PLUGIN_ID = `${OFFICIAL_CUA_PLUGIN_NAME}@${ZCODE_OFFICIAL_PLUGIN_MARKETPLACE}`;
 
 export interface OfficialPluginDefinition {
-  /**
-   * 卸载（抑制）后的可恢复条目没有运行时信息，商店只能靠这里判断是否归入「UI 插件」。
-   * 插件包 manifest 声明 ui.surfaces 时必须同时声明 "ui"，由 CI 测试校验一致。
-   */
-  componentTypes?: readonly string[];
   // 内容型 plugin (无 MCP server / 无系统依赖) 可以设为 true,
   // 这样用户首次 `/skill <name>` 就能用,不必先 `zcode plugins enable`。
   // 默认 false 保持 ios-simulator / android-emulator 这类重负载 plugin 原来行为。
@@ -60,72 +51,42 @@ export interface OfficialPluginDefinition {
   rootCandidates: readonly string[];
   /** Extra top-level paths intentionally staged as plugin runtime assets. */
   runtimeTopLevelPaths?: readonly string[];
-  /** Generated dependency subtrees; never arbitrary workspace node_modules. */
-  runtimeSubtrees?: readonly string[];
   version: string;
 }
 
-const ZCODIUM_AUTHOR = { name: "ZCodium", url: "https://github.com/axiom-desu/ZCodium" } as const;
 const ZAI_AUTHOR = { name: "Z.ai", url: "https://z.ai" } as const;
-// superpowers 内容版权归上游作者，listing 的 author 必须写真名而不是 Z.ai。
-const SUPERPOWERS_AUTHOR = { name: "Jesse Vincent", url: "https://github.com/obra" } as const;
+const OFFICIAL_PLUGIN_ASSETS_BASE_URL = "https://cdn-zcode.z.ai/zcode/official-plugin/assets";
 
-export const OFFICIAL_BROWSER_USE_REQUIRED_SEED_PATHS =
-  BUILTIN_PLUGIN_SEED_PATHS["browser-use-plugin"];
-const OFFICIAL_NODE_REPL_HOST_REQUIRED_SEED_PATHS = [
-  ...BUILTIN_PLUGIN_SEED_PATHS["node-repl-host"],
-  ...cuaRuntimeRequiredPaths(process.platform, process.arch),
-];
-export const OFFICIAL_DOCUMENTS_REQUIRED_SEED_PATHS = BUILTIN_PLUGIN_SEED_PATHS["documents-plugin"];
-export const OFFICIAL_PDF_REQUIRED_SEED_PATHS = BUILTIN_PLUGIN_SEED_PATHS["pdf-plugin"];
-const OFFICIAL_ZCODE_GUIDE_REQUIRED_SEED_PATHS = BUILTIN_PLUGIN_SEED_PATHS["zcode-guide-plugin"];
-const OFFICIAL_CUA_REQUIRED_SEED_PATHS = BUILTIN_PLUGIN_SEED_PATHS["zcode-cua-plugin"];
+const OFFICIAL_NODE_REPL_HOST_REQUIRED_SEED_PATHS = ["dist/mcp/server.js"] as const;
+
+export const OFFICIAL_BROWSER_USE_REQUIRED_SEED_PATHS = [
+  "docs/api.json",
+  "docs/documents.json",
+  "docs/overview.md",
+  // documents.json 已注册 recording lookup；若不强制校验正文，会 seed 出无法读取录屏指南的残缺插件。
+  "docs/recording.md",
+  "docs/workflow.md",
+  "scripts/browser-client.mjs",
+  "skills/control-browser/SKILL.md",
+  "skills/web-gui-tester/SKILL.md",
+] as const;
+
+const OFFICIAL_CUA_REQUIRED_SEED_PATHS = [
+  "docs/computer-use.md",
+  "scripts/computer-use-client.mjs",
+  "skills/computer-use/SKILL.md",
+] as const;
+
+// zcode-guide 原本没有 requiredSeedPaths，seed 丢文件时会静默装出一个
+// 没有 /workflow 命令的插件——症状是命令不存在，没有任何诊断。commands/ 与技能正文都钉住。
+const OFFICIAL_ZCODE_GUIDE_REQUIRED_SEED_PATHS = [
+  "commands/workflow.md",
+  "skills/dynamic-workflows/SKILL.md",
+  "skills/dynamic-workflows/examples.md",
+  "skills/dynamic-workflows/patterns.md",
+] as const;
 
 export const OFFICIAL_PLUGIN_DEFINITIONS: readonly OfficialPluginDefinition[] = [
-  {
-    defaultEnabled: true,
-    listing: {
-      author: ZAI_AUTHOR,
-      category: "productivity",
-      displayName: "Visualize",
-      displayName_i18n: { "zh-CN": "交互视图" },
-      description_i18n: { "zh-CN": "在对话中创建交互图表、解释和设计预览。" },
-    },
-    name: "visualize",
-    requiredSeedPaths: [
-      "skills/visualize/SKILL.md",
-      "skills/visualize/references/api.md",
-      "skills/visualize/references/styles.md",
-      "skills/visualize/tweak.md",
-      "skills/visualize/LICENSE.md",
-      "skills/visualize/scripts/render.py",
-      "skills/visualize/assets/visualize.css",
-      "skills/visualize/assets/visualize.html",
-      "skills/visualize/assets/calendar.js",
-      "skills/visualize/assets/runtime-manifest.json",
-      "skills/visualize/scripts/vendor.py",
-      "skills/visualize/assets/vendor/manifest.json",
-      "skills/visualize/assets/vendor/floating-ui-core-1.7.3.min.js",
-      "skills/visualize/assets/vendor/floating-ui-core-1.7.3.min.js.LICENSE",
-      "skills/visualize/assets/vendor/floating-ui-dom-1.7.4.min.js",
-      "skills/visualize/assets/vendor/floating-ui-dom-1.7.4.min.js.LICENSE",
-      "skills/visualize/assets/vendor/lucide-1.17.0.min.js",
-      "skills/visualize/assets/vendor/lucide-1.17.0.min.js.LICENSE",
-      "skills/visualize/assets/vendor/d3-7.9.0.min.js",
-      "skills/visualize/assets/vendor/d3-7.9.0.min.js.LICENSE",
-      "skills/visualize/widgets/calendar.md",
-      "skills/visualize/examples/calendar.html",
-      "skills/visualize/assets/standalone-host-bridge.js",
-      "skills/visualize/assets/standalone-shell.js",
-    ],
-    rootCandidates: [
-      "packages/visualize-plugin",
-      "../visualize-plugin",
-      "../../visualize-plugin",
-      "../../../visualize-plugin",
-    ],
-    version: "0.1.0",
-  },
   {
     // 无 listing：宿主不进市场、不对用户露出。它必须始终可用，因为 node_repl 的注册门禁
     // 是「Browser Use 或 Computer Use 任一启用」，宿主自己不参与那个判断。
@@ -135,7 +96,6 @@ export const OFFICIAL_PLUGIN_DEFINITIONS: readonly OfficialPluginDefinition[] = 
     // 进模型工具池由两个能力插件的启停决定，Helper 由 SDK 首次调用时才拉起。
     defaultEnabled: true,
     name: OFFICIAL_NODE_REPL_HOST_PLUGIN_NAME,
-    runtimeSubtrees: [CUA_RUNTIME_MODULES_PATH],
     requiredSeedPaths: OFFICIAL_NODE_REPL_HOST_REQUIRED_SEED_PATHS,
     rootCandidates: [
       "packages/node-repl-host",
@@ -143,14 +103,15 @@ export const OFFICIAL_PLUGIN_DEFINITIONS: readonly OfficialPluginDefinition[] = 
       "../../node-repl-host",
       "../../../node-repl-host",
     ],
-    version: "0.6.1",
+    version: "0.6.0",
   },
   {
     listing: {
-      author: ZCODIUM_AUTHOR,
+      author: ZAI_AUTHOR,
       category: "developer-tools",
       displayName: "Android Emulator",
       displayName_i18n: { "zh-CN": "Android 模拟器" },
+      icon: `${OFFICIAL_PLUGIN_ASSETS_BASE_URL}/android-emulator/icon.png`,
       description_i18n: {
         "zh-CN": "提供 Android 开发工作流与模拟器自动化能力。",
       },
@@ -170,10 +131,11 @@ export const OFFICIAL_PLUGIN_DEFINITIONS: readonly OfficialPluginDefinition[] = 
     defaultEnabled: true,
     hostMcpServerNames: ["node_repl"],
     listing: {
-      author: ZCODIUM_AUTHOR,
+      author: ZAI_AUTHOR,
       category: "productivity",
       displayName: "Browser Use",
       displayName_i18n: { "zh-CN": "浏览器操作" },
+      icon: `${OFFICIAL_PLUGIN_ASSETS_BASE_URL}/browser-use/icon.png`,
       description_i18n: {
         "zh-CN": "操作 ZCode 内置浏览器，检查网页并验证交互。",
       },
@@ -192,64 +154,61 @@ export const OFFICIAL_PLUGIN_DEFINITIONS: readonly OfficialPluginDefinition[] = 
   },
   ...(
     [
-      // seed 注册与发行清单一致，资源完整性仍由 requiredSeedPaths 严格校验。
-      // version 与各自 package.json / plugin.json 逐字一致：三处不一致会让官方 seed
-      // 继续加载旧缓存目录（见上方 browser-use 的同类注释）。
-      ["presentations", "pptx", "Presentations", "演示文档", "0.2.0"],
-      ["documents", "docx", "Documents", "Word 文档", "0.2.0"],
-      ["pdf", "pdf", "PDF", "PDF 文档", "0.2.1"],
-      ["spreadsheets", "xlsx", "Spreadsheets", "电子表格", "0.2.0"],
+      ["documents", "docx", "Documents", "Word文档"],
+      ["pdf", "pdf", "PDF", "PDF"],
+      ["presentations", "pptx", "Presentations", "演示文档"],
+      ["spreadsheets", "xlsx", "Spreadsheets", "电子表格"],
     ] as const
   ).map(
-    ([name, skill, displayName, chineseName, version]): OfficialPluginDefinition => ({
-      // 四个文档插件带查看面板（office viewer）；面板资源随 office-runtime 接入，
-      // 但商店分类必须稳定：卸载后的可恢复条目没有 manifest，只能靠 definition 声明。
-      componentTypes: ["ui"],
+    ([name, skill, displayName, chineseName]): OfficialPluginDefinition => ({
       defaultEnabled: true,
       listing: {
-        author: ZCODIUM_AUTHOR,
+        author: ZAI_AUTHOR,
         category: "productivity",
         displayName,
         displayName_i18n: { "zh-CN": chineseName },
+        // 复用已发布的文档图标，拆分插件无需依赖新 CDN 资源。
+        icon: `${OFFICIAL_PLUGIN_ASSETS_BASE_URL}/document-skills/icon.png`,
         description_i18n: { "zh-CN": `创建、编辑与审阅${chineseName}（${skill.toUpperCase()}）。` },
       },
       name,
-      requiredSeedPaths: BUILTIN_PLUGIN_SEED_PATHS[`${name}-plugin`],
+      requiredSeedPaths: ["agents/visual-judge.md", `skills/${skill}/SKILL.md`],
       rootCandidates: [
         `packages/${name}-plugin`,
         `../${name}-plugin`,
         `../../${name}-plugin`,
         `../../../${name}-plugin`,
       ],
-      version,
+      version: "0.1.7",
     }),
   ),
   {
-    // 用户先配置自己的 MCP 服务再启用，空配置不能在每个新会话反复报错。
-    defaultEnabled: false,
+    // 沿用原聚合文档插件的官方搜图能力，仅拆出独立开关；认证仍由官方 MCP adapter 注入。
+    defaultEnabled: true,
     listing: {
-      author: ZCODIUM_AUTHOR,
+      author: ZAI_AUTHOR,
       category: "productivity",
       displayName: "Image Search",
       displayName_i18n: { "zh-CN": "搜图" },
-      description_i18n: { "zh-CN": "连接你配置的网络搜图 MCP 服务。" },
+      description_i18n: { "zh-CN": "查找插图与参考配图。" },
     },
     name: "image-search",
-    requiredSeedPaths: BUILTIN_PLUGIN_SEED_PATHS["image-search-plugin"],
+    requiredSeedPaths: [".mcp.json"],
     rootCandidates: [
       "packages/image-search-plugin",
       "../image-search-plugin",
       "../../image-search-plugin",
       "../../../image-search-plugin",
     ],
-    version: "0.2.1",
+    version: "0.1.1",
   },
   {
     listing: {
-      author: ZCODIUM_AUTHOR,
+      author: ZAI_AUTHOR,
       category: "developer-tools",
       displayName: "iOS Simulator",
       displayName_i18n: { "zh-CN": "iOS 模拟器" },
+      icon: `${OFFICIAL_PLUGIN_ASSETS_BASE_URL}/ios-simulator/icon.png`,
       description_i18n: {
         "zh-CN": "提供 iOS 开发工作流与模拟器自动化能力。",
       },
@@ -265,10 +224,11 @@ export const OFFICIAL_PLUGIN_DEFINITIONS: readonly OfficialPluginDefinition[] = 
   },
   {
     listing: {
-      author: ZCODIUM_AUTHOR,
+      author: ZAI_AUTHOR,
       category: "utilities",
       displayName: "Restore Legacy Sessions",
       displayName_i18n: { "zh-CN": "恢复旧版会话" },
+      icon: `${OFFICIAL_PLUGIN_ASSETS_BASE_URL}/restore-legacy-sessions/icon.png`,
       description_i18n: {
         "zh-CN": "将旧版会话恢复为 ZCode 任务与会话记录。",
       },
@@ -287,7 +247,7 @@ export const OFFICIAL_PLUGIN_DEFINITIONS: readonly OfficialPluginDefinition[] = 
     name: "plugin-creator",
     version: "0.1.1",
     listing: {
-      author: ZCODIUM_AUTHOR,
+      author: ZAI_AUTHOR,
       category: "utilities",
       displayName: "Plugin Creator",
       // 创建器使用客户端自带图标，不再借用 skill-creator 的远端图片。
@@ -302,15 +262,25 @@ export const OFFICIAL_PLUGIN_DEFINITIONS: readonly OfficialPluginDefinition[] = 
       "../../plugin-creator-plugin",
       "../../../plugin-creator-plugin",
     ],
-    requiredSeedPaths: BUILTIN_PLUGIN_SEED_PATHS["plugin-creator-plugin"],
+    requiredSeedPaths: [
+      "skills/plugin-creator/SKILL.md",
+      "skills/plugin-creator/scripts/create-basic-plugin.mjs",
+      "skills/plugin-creator/scripts/marketplace-files.mjs",
+      "skills/plugin-creator/scripts/upsert-dev-marketplace.mjs",
+      "skills/plugin-creator/scripts/scaffold-files.mjs",
+      "skills/plugin-creator/scripts/validate-plugin.mjs",
+      "skills/plugin-creator/references/plugin-json-spec.md",
+      "skills/plugin-creator/references/installing-and-updating.md",
+    ],
   },
   {
     defaultEnabled: true,
     listing: {
-      author: ZCODIUM_AUTHOR,
+      author: ZAI_AUTHOR,
       category: "utilities",
       displayName: "Skill Creator",
       displayName_i18n: { "zh-CN": "技能创建器" },
+      icon: `${OFFICIAL_PLUGIN_ASSETS_BASE_URL}/skill-creator/icon.png`,
       description_i18n: { "zh-CN": "创建、编辑和验证可复用的 ZCode 技能。" },
     },
     name: "skill-creator",
@@ -327,10 +297,11 @@ export const OFFICIAL_PLUGIN_DEFINITIONS: readonly OfficialPluginDefinition[] = 
     // 让用户/agent 开箱即用地拿到 ZCode 配置指南、自诊断技能与 dynamic workflow 编写指南。
     defaultEnabled: true,
     listing: {
-      author: ZCODIUM_AUTHOR,
+      author: ZAI_AUTHOR,
       category: "utilities",
       displayName: "ZCode Guide",
       displayName_i18n: { "zh-CN": "ZCode 使用指南" },
+      icon: `${OFFICIAL_PLUGIN_ASSETS_BASE_URL}/zcode-guide/icon.png`,
       description_i18n: {
         "zh-CN": "提供 ZCode 配置指南与插件、技能、MCP、命令和钩子诊断。",
       },
@@ -350,7 +321,7 @@ export const OFFICIAL_PLUGIN_DEFINITIONS: readonly OfficialPluginDefinition[] = 
       "../../zcode-guide-plugin",
       "../../../zcode-guide-plugin",
     ],
-    version: "0.3.0",
+    version: "0.2.0",
   },
   {
     // 产品决策：电脑控制回退为默认关闭，需用户在设置页显式开启。
@@ -367,13 +338,15 @@ export const OFFICIAL_PLUGIN_DEFINITIONS: readonly OfficialPluginDefinition[] = 
     // 以兼容原生 Helper identity；EN 描述基线走 manifest
     // description，这里只放 zh-CN 覆盖；resolveLocalizedText 在 en-US 时回退到 manifest。
     listing: {
-      author: ZCODIUM_AUTHOR,
+      author: ZAI_AUTHOR,
       category: "productivity",
       displayName: "Computer Use",
       displayName_i18n: { "zh-CN": "电脑控制" },
       description_i18n: {
         "zh-CN": "自动化桌面应用：智能体驱动鼠标、键盘与界面元素，代你完成实际任务。",
       },
+      // 插件更名为 computer-use 后，CDN 图标仍发布在 zcode-cua 目录；沿用资源路径避免 404。
+      icon: `${OFFICIAL_PLUGIN_ASSETS_BASE_URL}/zcode-cua/icon.png`,
     },
     rootCandidates: [
       "packages/zcode-cua-plugin",
@@ -386,29 +359,7 @@ export const OFFICIAL_PLUGIN_DEFINITIONS: readonly OfficialPluginDefinition[] = 
     runtimeTopLevelPaths: [],
     // 这里的 version 追踪上游 zcode-cua runtime 版本，使插件 UI 展示、缓存路径、
     // marketplace 条目都对齐；具体版本由原子 producer bump 工作流维护。
-    // 0.6.4 = upstream/main aac47556（v3.15.1）的 zcode-cua-plugin/plugin.json。
-    version: "0.6.4",
-  },
-  {
-    // Superpowers 方法论技能集（brainstorming / planning / TDD / debugging / review）。
-    // 上游 obra/superpowers 为 MIT，内容随插件 vendor 并在 NOTICE.md 署名；
-    // 不默认启用：这是一套完整方法论，由用户显式选择进入。
-    listing: {
-      author: SUPERPOWERS_AUTHOR,
-      category: "developer-tools",
-      displayName: "Superpowers",
-      description_i18n: {
-        "zh-CN": "Superpowers 方法论：头脑风暴、计划、测试驱动开发、系统化调试与代码评审。",
-      },
-    },
-    name: "superpowers",
-    rootCandidates: [
-      "packages/superpowers-plugin",
-      "../superpowers-plugin",
-      "../../superpowers-plugin",
-      "../../../superpowers-plugin",
-    ],
-    version: "0.1.0",
+    version: "0.6.3",
   },
 ];
 

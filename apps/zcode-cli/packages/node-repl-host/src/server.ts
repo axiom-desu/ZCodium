@@ -1,4 +1,4 @@
-import { safeLogArgs } from "@zcode/shared";
+/* eslint-disable max-lines -- shared node_repl host 的 worker、CUA bridge 和生命周期必须保持同一边界。 */
 import { resolve } from "node:path";
 import { isMainThread, parentPort, Worker, workerData } from "node:worker_threads";
 import { INVALID_PARAMS, Server, type Tool } from "@modelcontextprotocol/server";
@@ -14,8 +14,7 @@ import {
   type NodeReplRequestMeta,
   type NodeReplRunResult,
 } from "@zcode/core/repl";
-import { type ComputerUseRuntime } from "@zcode/zcode-cua";
-import { assembleComputerUseRuntimeAsync, probeGnomeEnvironment } from "@zcode/zcode-cua/platform";
+import { createComputerUseRuntime, type ComputerUseRuntime } from "@zcode/zcode-cua";
 import { z } from "zod";
 import { createBrowserBridgeGlobals, type ActiveNodeReplCall } from "./browser-bridge.js";
 import {
@@ -23,7 +22,7 @@ import {
   type ActiveCuaNodeReplCall,
   type NodeReplCuaBrokerConnection,
 } from "./cua-bridge.js";
-import { createNodeReplCuaBroker } from "./cua-broker.js";
+import { createNodeReplCuaBroker, type NodeReplCuaBroker } from "./cua-broker.js";
 import {
   isDirectMcpEntrypoint,
   installNodeReplProcessGuards,
@@ -45,7 +44,10 @@ const pluginRoot = process.env.ZCODE_PLUGIN_ROOT ?? process.cwd();
 // CUA 与 Browser Use 共用 node_repl host，但文档和 native 依赖必须按领域隔离；
 // 否则 CUA skill 会因为 host root 恰好来自 Browser Use 而再次产生隐式依赖。
 const browserDocumentationRoot = resolve(pluginRoot, "docs");
-const cuaDocumentationRoot = resolve(process.env.ZCODE_CUA_PLUGIN_ROOT ?? pluginRoot, "docs");
+const cuaDocumentationRoot = resolve(
+  process.env.ZCODE_CUA_PLUGIN_ROOT ?? pluginRoot,
+  "docs",
+);
 const jsInputSchema = z
   .object({
     code: z.string(),
@@ -118,21 +120,22 @@ export function createInProcessNodeReplExecutor(): NodeReplExecutor {
     let session: NodeReplSession;
     const generation = 1;
     session = new NodeReplSession({
-      injectedGlobals: () => ({
-        ...createBrowserBridgeGlobals({
-          documentationRoot: browserDocumentationRoot,
-          generation,
-          getActiveCall: () => activeCall,
-          session: () => session,
+      injectedGlobals: () =>
+        ({
+          ...createBrowserBridgeGlobals({
+            documentationRoot: browserDocumentationRoot,
+            generation,
+            getActiveCall: () => activeCall,
+            session: () => session,
+          }),
+          ...createComputerUseBridgeGlobals({
+            broker: input.cuaBroker,
+            generation,
+            getActiveCall: () => activeCuaCall,
+            session: () => session,
+            documentationRoot: cuaDocumentationRoot,
+          }),
         }),
-        ...createComputerUseBridgeGlobals({
-          broker: input.cuaBroker,
-          generation,
-          getActiveCall: () => activeCuaCall,
-          session: () => session,
-          documentationRoot: cuaDocumentationRoot,
-        }),
-      }),
       restrictProcess: true,
     });
     activeCall = {
@@ -163,7 +166,8 @@ export function createNodeReplMcpRuntime(
   input: { executeJs?: NodeReplExecutor; cuaRuntime?: ComputerUseRuntime } = {},
 ): NodeReplMcpRuntime {
   const executeJs = input.executeJs ?? executeJsInWorker;
-  const cuaRuntime = input.cuaRuntime;
+  const cuaRuntime =
+    input.cuaRuntime ?? captureComputerUseRuntimeFromEnvironment();
   const cuaBroker = cuaRuntime
     ? createNodeReplCuaBroker({ runtime: cuaRuntime, platform: process.platform })
     : undefined;
@@ -316,7 +320,7 @@ export async function main(): Promise<void> {
   // process.env，必然得到空值，导致 node_repl 永久把 Computer Use 判为 unavailable。
   // 这里在 main() 生命周期内先捕获 runtime；Worker 只收到二次 bridge token，
   // 不会接触 Helper 的原始 socket/token。
-  const computerUseRuntime = await captureComputerUseRuntimeFromEnvironment();
+  const computerUseRuntime = captureComputerUseRuntimeFromEnvironment();
   const handle = serveStdio(
     () => {
       const runtime = createNodeReplMcpRuntime({ cuaRuntime: computerUseRuntime });
@@ -365,26 +369,15 @@ if (!isMainThread && isWorkerCallData(workerData)) {
     });
 }
 
-/**
- * 按平台装配 Computer Use 运行时：
- * - Linux 老 GNOME 自动组装 compat（探测 shell/portal/WinRects 版本）；
- * - macOS / Linux 新合成器 / X11 走 cua-driver 原生。
- * 仅当 env 指定 driver socket / embedded 时才构造；driver 缺失保持 fail-closed。
- */
-export async function captureComputerUseRuntimeFromEnvironment(
+export function captureComputerUseRuntimeFromEnvironment(
   env: NodeJS.ProcessEnv = process.env,
-): Promise<ComputerUseRuntime | undefined> {
-  // 只认 cua-driver 的 socket；旧闭源 Helper 的 broker socket 不是 driver endpoint，
-  // 连同名 fallback 一并移除（见 computer-use-runtime.md P2）。
-  const socketPath = env.ZCODE_CUA_DRIVER_SOCKET?.trim();
-  const enabled = Boolean(socketPath) || env.ZCODE_CUA_DRIVER_EMBEDDED === "1";
-  if (!enabled) return undefined;
-  const { runtime } = await assembleComputerUseRuntimeAsync({
-    env,
-    socketPath,
-    probes: process.platform === "linux" ? probeGnomeEnvironment() : {},
+): ComputerUseRuntime | undefined {
+  const socketPath = env.ZCODE_CUA_PERMISSION_BROKER_SOCKET?.trim();
+  if (!socketPath) return undefined;
+  return createComputerUseRuntime({
+    brokerSocketPath: socketPath,
+    refreshMarkerPath: env.ZCODE_CUA_PERMISSION_BROKER_REFRESH_MARKER?.trim(),
   });
-  return runtime;
 }
 
 function isWorkerCallData(value: unknown): value is WorkerCallData {
@@ -394,7 +387,9 @@ function isWorkerCallData(value: unknown): value is WorkerCallData {
 
 if (isMainThread && (await isDirectMcpEntrypoint(import.meta.url, process.argv[1]))) {
   void main().catch((error) => {
-    process.stderr.write(`node_repl MCP server failed: ${JSON.stringify(safeLogArgs([error]))}\n`);
+    process.stderr.write(
+      `node_repl MCP server failed: ${error instanceof Error ? error.stack : String(error)}\n`,
+    );
     process.exitCode = 1;
   });
 }

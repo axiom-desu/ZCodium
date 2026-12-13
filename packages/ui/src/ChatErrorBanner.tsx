@@ -1,3 +1,4 @@
+import { CodingPlanEntryButton } from "@/settings/CodingPlanEntryButton.js";
 /**
  * ChatErrorBanner — 错误提示组件
  *
@@ -12,7 +13,7 @@ import {
   TID_CHAT_ERROR_BANNER,
   TID_CHAT_ERROR_HOOK_ICON,
 } from "@zcode/shared";
-import { AnchorIcon, CopyIcon, InfoIcon, SettingsIcon, X } from "lucide-react";
+import { AnchorIcon, CopyIcon, InfoIcon, RocketIcon, SettingsIcon, X } from "lucide-react";
 import { useZCodeIntl } from "./i18n/IntlProvider.js";
 import type { IntlInstance } from "./i18n/IntlProvider.js";
 import { Button } from "./components/ui/button.js";
@@ -25,7 +26,9 @@ import {
 } from "./components/ui/dialog.js";
 import { cn } from "./components/lib/utils.js";
 import { toast } from "./components/ui/toast.js";
-import { usePlatform } from "@/hooks/usePlatform.js";
+import { useFeedbackStore } from "@/feedback/feedbackStore.js";
+import { getProviderBusinessErrorMessageId } from "@/lib/providerBusinessError.js";
+import { buildErrorFeedbackDescription } from "@/lib/errorFeedbackDraft.js";
 import {
   isSuspiciousEmptyModelResultMessage,
   resolveOffPeakTicketExpiredBusinessCode,
@@ -73,10 +76,11 @@ export function resolveChatErrorBannerDisplayMessage(
     return intl.formatMessage({ id: "chat.error.noAvailableModel" });
   }
 
-  // 数字错误码由用户选择的模型供应商定义，不能全局套用官方账号/套餐含义。
-  // 闲时票据尚有独立运行时入口，暂保留其既有错误提示。
-  if (resolveOffPeakTicketExpiredBusinessCode(error.code, error.message)) {
-    return intl.formatMessage({ id: "zcode.error.providerBusiness.3102" });
+  const providerBusinessCode =
+    resolveOffPeakTicketExpiredBusinessCode(error.code, error.message) ?? error.code;
+  const providerBusinessMessageId = getProviderBusinessErrorMessageId(providerBusinessCode);
+  if (providerBusinessMessageId) {
+    return intl.formatMessage({ id: providerBusinessMessageId });
   }
 
   if (isSuspiciousEmptyModelResultMessage(error.message)) {
@@ -106,6 +110,7 @@ export function ChatErrorBanner({
   retryDisabled,
   onDismiss,
   onOpenModelSettings,
+  onOpenUpgrade,
 }: {
   error: ZCodeUiError;
   onRetry?: () => void;
@@ -113,9 +118,10 @@ export function ChatErrorBanner({
   retryDisabled?: boolean;
   onDismiss?: () => void;
   onOpenModelSettings?: () => void;
+  onOpenUpgrade?: () => void;
 }) {
   const { intl } = useZCodeIntl();
-  const platform = usePlatform();
+  const openFeedbackSubmit = useFeedbackStore((state) => state.openSubmit);
   const [detailsDialogOpen, setDetailsDialogOpen] = useState(false);
   const actionButtonClassName = "shrink-0";
   const iconButtonClassName = "shrink-0";
@@ -126,7 +132,24 @@ export function ChatErrorBanner({
     return null;
   }
 
-  const handleOpenFeedback = () => platform.openFeedback();
+  const handleOpenFeedback = async () => {
+    openFeedbackSubmit({
+      title: localizedErrorMessage.slice(0, 80),
+      type: "bug",
+      module: "模型调用报错",
+      severity: "P2-中",
+      includeLogs: false,
+      description: buildErrorFeedbackDescription({
+        message: localizedErrorMessage,
+        detail: error.detail,
+        traceId: error.traceId,
+        formatMessage: (id: string, values?: Record<string, string>) =>
+          intl.formatMessage({ id }, values),
+      }),
+      screenshots: [],
+    });
+    toast(intl.formatMessage({ id: "chat.error.feedbackOpened" }));
+  };
 
   const handleCopyError = async () => {
     if (typeof navigator === "undefined" || !navigator.clipboard?.writeText) {
@@ -170,8 +193,7 @@ export function ChatErrorBanner({
           "w-full flex flex-wrap items-center gap-2 rounded-xl bg-surface backdrop-blur-md border border-border px-3 py-2",
         )}
       >
-        {/* 零 basis 会让窄容器中的操作按钮挤掉错误正文；保留摘要宽度，让按钮自然换行。 */}
-        <div className="flex min-w-0 flex-1 basis-64 items-center gap-2 text-ui-base text-foreground">
+        <div className="flex min-w-0 flex-1 items-center gap-2 text-ui-base text-foreground">
           {hookBlocked ? (
             <AnchorIcon
               aria-hidden="true"
@@ -186,6 +208,22 @@ export function ChatErrorBanner({
 
         {modelConfigMissing ? (
           <>
+            <CodingPlanEntryButton
+              type="button"
+              variant="default"
+              size="sm"
+              onClick={onOpenUpgrade}
+              className={cn(
+                actionButtonClassName,
+                "button-gradient gap-1.5 text-white hover:bg-transparent hover:opacity-90 dark:bg-[#484A58] dark:hover:bg-[#484A58]",
+              )}
+              aria-label={intl.formatMessage({
+                id: "chat.quota.action.upgrade",
+              })}
+            >
+              <RocketIcon className="size-3.5" />
+              {intl.formatMessage({ id: "chat.quota.action.upgrade" })}
+            </CodingPlanEntryButton>
             <Button
               type="button"
               variant="outline"
@@ -304,13 +342,15 @@ function buildErrorCopyText({
   formatMessage: (id: string, values?: Record<string, string>) => string;
 }) {
   return [
-    formatMessage("chat.error.copy.heading"),
+    formatMessage("feedback.submit.template.section.copyErrorHeading"),
     "",
-    formatMessage("chat.error.copy.summary"),
+    formatMessage("feedback.submit.template.section.errorSummary"),
     message,
     "",
-    traceId ? formatMessage("chat.error.copy.traceId", { traceId }) : null,
-    detail ? ["", formatMessage("chat.error.copy.detail"), detail].join("\n") : null,
+    traceId ? formatMessage("feedback.submit.template.section.errorTraceId", { traceId }) : null,
+    detail
+      ? ["", formatMessage("feedback.submit.template.section.errorDetail"), detail].join("\n")
+      : null,
   ]
     .filter((line): line is string => line != null)
     .join("\n");

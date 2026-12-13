@@ -1,7 +1,6 @@
 import { readFile } from "node:fs/promises";
 import { homedir } from "node:os";
 import { isAbsolute, join, resolve } from "node:path";
-import { ZCODE_USER_DATA_DIR_NAME, ZCODE_WORKSPACE_CONFIG_DIR_NAME } from "@zcode/shared";
 
 const HOME_PREFIX = "~/";
 
@@ -22,7 +21,7 @@ export async function resolveUserSubagentRoot(options?: SubagentStorageOptions):
 }
 
 export function resolveWorkspaceSubagentRoot(workspacePath: string): string {
-  return join(workspacePath, ZCODE_WORKSPACE_CONFIG_DIR_NAME, "agents");
+  return join(workspacePath, ".zcode", "agents");
 }
 
 export async function resolveSubagentStateFile(options?: SubagentStorageOptions): Promise<string> {
@@ -35,7 +34,7 @@ export async function resolveZCodeStorageRoot(options?: SubagentStorageOptions):
   const storageDir =
     typeof storage.dir === "string" && storage.dir.trim().length > 0
       ? storage.dir.trim()
-      : "~/.zcodium";
+      : "~/.zcode";
   return resolveConfigPath(storageDir, options);
 }
 
@@ -51,7 +50,7 @@ async function readUserCliConfig(
 ): Promise<Record<string, unknown>> {
   try {
     const raw = await readFile(
-      join(resolveUserHomeDir(options), ZCODE_USER_DATA_DIR_NAME, "cli", "config.json"),
+      join(resolveUserHomeDir(options), ".zcode", "cli", "config.json"),
       "utf8",
     );
     const parsed = JSON.parse(raw) as unknown;

@@ -70,8 +70,6 @@ export async function runSqliteSessionMigrationsAsync(
     options.lockWaitTimeoutMs ?? DEFAULT_SQLITE_MIGRATION_WAIT_MS,
   );
   let failed = false;
-  let cleanupFailed = false;
-  let cleanupError: unknown;
   try {
     for (const step of steps) {
       if ("delayMs" in step)
@@ -89,17 +87,13 @@ export async function runSqliteSessionMigrationsAsync(
     throw error;
   } finally {
     // 通知传输失败也会关闭 generator 的事务，不能将半迁移连接交给业务。
-    // finally 内不再抛：先记录清理失败，等 finally 结束再按「原异常优先」决定是否传播。
     try {
       steps.return();
       db.exec(`pragma busy_timeout = ${DEFAULT_SQLITE_STARTUP_LOCK_TIMEOUT_MS}`);
     } catch (error) {
-      // 原迁移失败由 catch 重新抛出，清理异常只在原操作成功时才是首因。
-      cleanupFailed = !failed;
-      cleanupError = error;
+      if (!failed) throw error;
     }
   }
-  if (cleanupFailed) throw cleanupError;
 }
 
 function* migrationSteps(
@@ -192,9 +186,7 @@ function* migrationSteps(
           total: SQLITE_MIGRATIONS.length,
         };
         // 本 hotfix 只调整启动等待；执行与账本校验共用冻结原 SQL，避免维护两套转换语义。
-        // 提供 apply 的迁移自己负责幂等守卫（例如列已存在的历史库），SQL 仍用于账本 checksum。
-        if (migration.apply) migration.apply(db);
-        else db.exec(migration.sql);
+        db.exec(migration.sql);
         if (migrationFacts) migrationFacts.executedCount++;
         db.prepare(
           "insert into schema_migration (id, checksum, app_version, time_applied) values (?, ?, ?, ?)",

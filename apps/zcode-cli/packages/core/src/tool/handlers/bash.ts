@@ -8,15 +8,30 @@ import {
   BashOutputJsonSchema,
   BashOutputSchema,
   CoreErrorType,
+  SessionEventType,
   createCoreError,
+  type BackgroundExecutionStartResult,
   type BashInput,
   type BashOutput,
+  type CommandCategory,
+  type CommandExecutionSpanWriter,
+  type CommandShellKind,
+  type ExecutionEvent,
+  type ExecutionRequest,
+  type ExecutionResult,
+  type ExecutionRunOptions,
+  type TraceContext,
 } from "@zcode/contracts";
+import {
+  shouldInjectEmbeddedSearchBashPrelude,
+  supportsEmbeddedSearchShellSelection,
+} from "../../embedded-search/shell.js";
 import {
   DEFAULT_BASH_TIMEOUT_POLICY,
   resolveBashTimeoutMs,
   type BashTimeoutPolicy,
 } from "../bash-timeout-policy.js";
+import { resolveToolWorkingDirectory } from "../path-policy.js";
 import type {
   ToolEntry,
   ToolExecutionContext,
@@ -24,24 +39,26 @@ import type {
   ToolRuntimePermissionCapability,
   ToolRuntimePermissionCapabilityContext,
 } from "../types.js";
-import {
-  MAX_INLINE_OUTPUT_BYTES,
-  createExecutionRequest,
-  createExecutionRunOptions,
-  emptyBashOutput,
-  toBackgroundedBashOutput,
-} from "./bash-execution-request.js";
 import { supportsBashBackgroundLifecycle } from "./bash-background-lifecycle.js";
 import { isBashAutoBackgroundEligible } from "./bash-background-policy.js";
 import { resolveBashPermissionRulePolicy } from "./bash-command-permission-policy.js";
 import { decideBashCwdPolicy } from "./bash-cwd-policy.js";
 import { readStringProperty } from "./bash-metadata.js";
 import { formatBashModelContent, formatPersistedBashModelContent } from "./bash-model-content.js";
+import {
+  createBashBackgroundPerformanceTelemetry,
+  createEmptyBashPerformanceTelemetry,
+  toBashOutput,
+  type BashProgressTiming,
+} from "./bash-output.js";
 import { createBashProviderDescription } from "./bash-prompt.js";
 import { applyBashReadFileStateEffects } from "./bash-read-file-state.js";
 import { isRuntimeReadOnlyBashCommand } from "./bash-semantics.js";
-import type { BashProgressTiming } from "./bash-output.js";
-import { toBashOutput } from "./bash-output.js";
+import {
+  attachToolExecutionTelemetry,
+  classifyCommand,
+  classifySafeCommandIdentity,
+} from "./tool-perf.js";
 export {
   getBashActivityDescription,
   getBashAutoClassifierInput,
@@ -50,6 +67,8 @@ export {
   getBashUserFacingName,
 } from "./bash-metadata.js";
 
+const MAX_INLINE_OUTPUT_BYTES = 30_000;
+const MAX_RUNTIME_PERSISTED_OUTPUT_BYTES = 5 * 1024 * 1024 * 1024;
 const BASH_PROVIDER_DESCRIPTION = createBashProviderDescription({
   defaultTimeoutMs: DEFAULT_BASH_TIMEOUT_POLICY.defaultTimeoutMs,
   maxTimeoutMs: DEFAULT_BASH_TIMEOUT_POLICY.maxTimeoutMs,
@@ -105,13 +124,33 @@ async function executeBashHandler(
   }
 
   if (parsed.command.trim().length === 0) {
+    const commandTelemetry = startBashCommandTelemetry(parsed, context);
+    commandTelemetry?.finishCompleted();
     return emptyBashOutput(parsed);
   }
 
   const request = createExecutionRequest(parsed, context, timeoutPolicy);
   const progressTiming: BashProgressTiming = {};
-  const runOptions = createExecutionRunOptions(context, progressTiming);
-  const eligibleForAutoBackground = isBashAutoBackgroundEligible(parsed);
+  const commandTelemetry = startBashCommandTelemetry(parsed, context);
+  const runOptions = createExecutionRunOptions(context, progressTiming, commandTelemetry);
+  // 后台命令完成后 runTaskNotificationBatch 会另起一轮通知 turn，该 turn 不带
+  // turnExecutionModel，闲时 turn 结束/失败后就会落到用户自己的套餐上跑完整 agent loop。
+  // 与 subagent runner 的 BACKGROUND_UNAVAILABLE 对称：闲时 turn 拒绝显式后台，也关闭超时自动转后台。
+  const backgroundDisabled = context.offPeakTurn === true;
+  if (parsed.run_in_background && backgroundDisabled) {
+    throw createCoreError(
+      CoreErrorType.ToolExecutionFailed,
+      "Idle-time tasks do not support background commands. Run this command in the foreground without run_in_background.",
+      {
+        context: {
+          toolCallId: context.toolCallId,
+          toolName: "Bash",
+        },
+        recoverable: true,
+      },
+    );
+  }
+  const eligibleForAutoBackground = !backgroundDisabled && isBashAutoBackgroundEligible(parsed);
   const backgroundLifecyclePort = supportsBashBackgroundLifecycle(executionPort)
     ? executionPort
     : undefined;
@@ -147,7 +186,17 @@ async function executeBashHandler(
             kind: "foreground" as const,
             result: await executionPort.run(request, runOptions),
           };
-  const runResult = await runCommand();
+  const runResult = commandTelemetry
+    ? await commandTelemetry.run(async () => {
+        const observed = await runCommand();
+        if (observed.kind === "backgrounded") {
+          commandTelemetry.finishBackgrounded();
+        } else {
+          finishBashCommandTelemetry(commandTelemetry, observed.result);
+        }
+        return observed;
+      })
+    : await runCommand();
 
   if (runResult.kind === "backgrounded") {
     return toBackgroundedBashOutput(runResult.task, parsed);
@@ -177,6 +226,221 @@ async function executeBashHandler(
     result,
   });
   return output;
+}
+
+function emptyBashOutput(input: BashInput): BashOutput {
+  return attachToolExecutionTelemetry(
+    {
+      stdout: "",
+      stderr: "",
+      interrupted: false,
+      isImage: false,
+      noOutputExpected: false,
+      status: "completed",
+      dangerouslyDisableSandbox: input.dangerouslyDisableSandbox,
+    },
+    createEmptyBashPerformanceTelemetry(input),
+  );
+}
+
+function toBackgroundedBashOutput(
+  task: BackgroundExecutionStartResult,
+  input: BashInput,
+): BashOutput {
+  return attachToolExecutionTelemetry(
+    {
+      stdout: "",
+      stderr: "",
+      interrupted: false,
+      status: "backgrounded",
+      backgroundTaskId: task.taskId,
+      rawOutputPath: task.outputPath,
+      persistedOutputPath: task.outputPath,
+      stdoutPersistedOutputPath: task.stdoutPersistedOutputPath,
+      stderrPersistedOutputPath: task.stderrPersistedOutputPath,
+      dangerouslyDisableSandbox: input.dangerouslyDisableSandbox,
+    },
+    createBashBackgroundPerformanceTelemetry(input),
+  );
+}
+
+function createExecutionRunOptions(
+  context: ToolExecutionContext,
+  progressTiming?: BashProgressTiming,
+  telemetry?: CommandExecutionSpanWriter,
+): ExecutionRunOptions {
+  return {
+    signal: context.abortSignal,
+    onEvent: async (event) => {
+      if (event.type !== "progress") return;
+      if (
+        progressTiming &&
+        progressTiming.firstOutputMs === undefined &&
+        event.stdoutBytes + event.stderrBytes > 0
+      ) {
+        progressTiming.firstOutputMs = Math.max(0, Math.round(event.elapsedMs));
+        telemetry?.markFirstOutput();
+      }
+      await emitProgressEvent(event, context);
+    },
+  };
+}
+
+function startBashCommandTelemetry(
+  input: BashInput,
+  context: ToolExecutionContext,
+): CommandExecutionSpanWriter | undefined {
+  const identity = classifySafeCommandIdentity(input.command);
+  return context.telemetry?.startCommand({
+    category: commandCategory(input.command),
+    commandCount: identity.count ?? 0,
+    safeName: identity.name ?? "other",
+    sandboxed: input.dangerouslyDisableSandbox !== true,
+    shellKind: commandShellKind(context.bashShellSelection),
+  });
+}
+
+function finishBashCommandTelemetry(
+  telemetry: CommandExecutionSpanWriter | undefined,
+  result: ExecutionResult,
+): void {
+  if (!telemetry) return;
+  if (result.exitCode !== undefined) telemetry.setExitCode(result.exitCode);
+  if (result.signal) telemetry.setSignal(result.signal);
+  telemetry.setOutputBytes(result.stdout.bytes + result.stderr.bytes);
+  telemetry.setTimedOut(result.timedOut);
+
+  if (result.timedOut) {
+    telemetry.markTerminationRequested("timeout");
+    telemetry.finishFailed("timeout", "timeout", result.error);
+  } else if (result.cancelled) {
+    telemetry.markTerminationRequested("cancelled");
+    telemetry.finishCancelled("abort_signal");
+  } else if (result.status === "spawn_error") {
+    telemetry.finishFailed("spawn", "configuration", result.error);
+  } else if (result.status === "failed" && result.error) {
+    // 非零退出码是命令事实（例如 grep 未匹配），不等同于执行框架失败。
+    // 只有 Adapter 明确提供结构化 failure 时才污染 command failure rate。
+    telemetry.finishFailed("execute", "internal", result.error);
+  } else {
+    telemetry.finishCompleted();
+  }
+}
+
+function commandCategory(command: string): CommandCategory {
+  switch (classifyCommand(command)) {
+    case "git":
+      return "git";
+    case "package":
+      return "package_manager";
+    case "build":
+      return "build";
+    case "test":
+      return "test";
+    case "network":
+      return "network";
+    default:
+      return "shell";
+  }
+}
+
+function commandShellKind(
+  selection: ToolExecutionContext["bashShellSelection"],
+): CommandShellKind | undefined {
+  const displayName = selection?.display.name.toLowerCase();
+  if (displayName?.includes("powershell")) return "powershell";
+  if (displayName?.includes("zsh")) return "zsh";
+  if (displayName?.includes("bash")) return "bash";
+  if (selection?.dialect === "cmd") return "cmd";
+  if (selection?.dialect === "posix") return "sh";
+  return selection ? "other" : undefined;
+}
+
+async function emitProgressEvent(
+  event: Extract<ExecutionEvent, { type: "progress" }>,
+  context: ToolExecutionContext,
+): Promise<void> {
+  if (!context.emitEvent) return;
+
+  await context.emitEvent({
+    id: crypto.randomUUID() as any,
+    sessionId: context.sessionId,
+    turnId: context.turnId,
+    type: SessionEventType.ToolCallProgress,
+    timestamp: event.timestamp,
+    traceId: context.traceId,
+    sequenceNumber: 0,
+    payload: {
+      toolCallId: context.toolCallId,
+      toolName: "Bash",
+      elapsedMs: event.elapsedMs,
+      pid: event.pid,
+      stdoutBytes: event.stdoutBytes,
+      stderrBytes: event.stderrBytes,
+      outputBytes: event.stdoutBytes + event.stderrBytes,
+      outputPreview: event.outputPreview,
+      stdoutTail: event.stdoutTail,
+      stderrTail: event.stderrTail,
+    },
+  });
+}
+
+function createExecutionRequest(
+  input: BashInput,
+  context: ToolExecutionContext,
+  timeoutPolicy: BashTimeoutPolicy,
+): ExecutionRequest {
+  const shellSelection = context.bashShellSelection;
+  const bashPrelude =
+    shouldInjectEmbeddedSearchBashPrelude() &&
+    context.embeddedSearch?.enabled === true &&
+    context.embeddedSearch.backend &&
+    supportsEmbeddedSearchShellSelection(shellSelection)
+      ? {
+          kind: "embedded-search" as const,
+          backend: context.embeddedSearch.backend,
+          ...(context.embeddedSearch.findAndGrepEnabled === false
+            ? { findAndGrepEnabled: false }
+            : {}),
+        }
+      : undefined;
+  return {
+    command: {
+      mode: "shell",
+      command: input.command,
+      shellProfile: "posix-bash",
+      ...(shellSelection ? { shellOverride: shellSelection } : {}),
+    },
+    cwd: resolveToolWorkingDirectory(undefined, {
+      operation: "execute",
+      workingDirectory: context.workingDirectory,
+      workspaceRoot: context.workspaceRoot,
+    }),
+    ...(bashPrelude ? { bashPrelude } : {}),
+    captureCwdAfterSuccess: input.run_in_background ? undefined : true,
+    timeoutMs: resolveBashTimeoutMs(input.timeout, timeoutPolicy),
+    outputLimit: {
+      maxInlineBytes: MAX_INLINE_OUTPUT_BYTES,
+      maxBufferBytes: MAX_INLINE_OUTPUT_BYTES,
+      maxPersistedBytes: MAX_RUNTIME_PERSISTED_OUTPUT_BYTES,
+      persistOutput: input.run_in_background ? "always" : "on_truncate",
+    },
+    sandbox: {
+      enabled: !input.dangerouslyDisableSandbox,
+      dangerouslyDisableSandbox: input.dangerouslyDisableSandbox,
+    },
+    trace: {
+      traceId: context.traceId,
+      spanId: context.spanId,
+      parentSpanId: context.parentSpanId,
+      sessionId: context.sessionId,
+      turnId: context.turnId,
+      attributes: {
+        toolCallId: context.toolCallId,
+        toolName: "Bash",
+      },
+    } as unknown as TraceContext,
+  };
 }
 
 export const bashToolEntry: ToolEntry = {

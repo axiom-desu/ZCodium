@@ -3,6 +3,7 @@ import {
   CompactReason,
   CompactTrigger,
   CoreErrorType,
+  DEFAULT_COMPACT_CONTEXT_WINDOW,
   SessionEventType,
   createModelUsageSummaryFromEvents,
   runWithContextAsync,
@@ -11,7 +12,14 @@ import {
   hasEnoughMessagesToCompact,
   shouldAutoCompact,
 } from "../deps.js";
-import type { AutoCompactPolicyConfig, SessionEvent, TraceContext, TurnId } from "../deps.js";
+import type {
+  AutoCompactPolicyConfig,
+  AutoCompactTokenOverride,
+  SessionEvent,
+  TraceContext,
+  TurnId,
+} from "../deps.js";
+import type { RuntimeMessageEntry } from "../../agent/message-history.js";
 import {
   throwIfTurnAborted,
   createTurnFailureError,
@@ -19,8 +27,9 @@ import {
   appendTurnOutcomeEvent,
   buildRuntimeProviderRequestMessages,
 } from "../helpers/index.js";
-import type { TurnResult } from "../types.js";
+import type { TurnResult, RunModelTextRequestOptions } from "../types.js";
 import type { Model } from "../deps.js";
+import type { ProviderContextUsageSnapshot } from "../types.js";
 import type { AgentRuntimeInternal } from "../internal.js";
 import { autoCompactDecisionLogContext } from "./compact-log-context.js";
 import { resolveNormalRequestMaxOutputTokens } from "./model-token-limits.js";
@@ -31,13 +40,7 @@ import type {
   ReactiveCompactLoopContext,
 } from "./turn-loop-state.js";
 import { recordTurnUsageFact } from "./usage-observability.js";
-import {
-  buildProviderUsageTokenOverride,
-  estimateCurrentModelInputTokens,
-} from "./compact-input-token-estimate.js";
-
-// Compact 预算估算的实现已按职责提取；保留原 export 路径，供 turn-model-step 等既有调用方使用。
-export { estimateCurrentModelInputTokens } from "./compact-input-token-estimate.js";
+import { findLatestCommittedAssistantUsage } from "./turn-model-step-usage.js";
 
 export async function executeManualCompact(
   this: AgentRuntimeInternal,
@@ -258,12 +261,17 @@ export async function autoCompactIfNeeded(
       events,
       {
         abortSignal,
+        compactContextTelemetry: {
+          inputTokens: decision.tokenCount,
+          policyContextWindowTokens: decision.contextWindow,
+          thresholdTokens: decision.threshold,
+          tokenSource: decision.tokenSource,
+        },
         autoCompactThreshold: decision.threshold,
         compactReason: context.compactReason,
         phase: context.phase,
         trigger: CompactTrigger.Auto,
         activeEntries,
-        getContinuationTools: context.getContinuationTools,
         ...(context.model ? { model: context.model } : {}),
       },
     );
@@ -302,6 +310,45 @@ export async function autoCompactIfNeeded(
   }
 }
 
+function buildProviderUsageTokenOverride(
+  messages: RunModelTextRequestOptions["messages"],
+  sourceEntries: readonly (RuntimeMessageEntry | undefined)[],
+): AutoCompactTokenOverride | undefined {
+  const latestUsage = findLatestCommittedAssistantUsage(sourceEntries);
+  if (!latestUsage || latestUsage.messageIndex >= messages.length) {
+    return undefined;
+  }
+
+  const { baseline, messageIndex } = latestUsage;
+  const incrementalStartIndex =
+    baseline.contextUsageTokens === undefined ? messageIndex : messageIndex + 1;
+  const incrementalTokenCount = estimateMessageTokens(messages.slice(incrementalStartIndex));
+  // usage 归属于已提交 assistant，反向扫描可随 history replacement 自然移动，
+  // 不再依赖可能失效的绝对 message cursor。若 output 是否存在已被历史归一化抹平，
+  // 则 provider input 只覆盖 assistant 之前的请求，assistant 本身仍进入本地增量。
+  const providerBaseTokenCount = baseline.contextUsageTokens ?? baseline.inputTokens;
+  return {
+    baseTokenCount: providerBaseTokenCount,
+    cacheReadTokens: baseline.cacheReadTokens,
+    cacheWriteTokens: baseline.cacheWriteTokens,
+    contextUsageTokenCount: baseline.contextUsageTokens,
+    incrementalTokenCount,
+    outputTokens: baseline.outputTokens,
+    source: "provider_usage",
+    tokenCount: providerBaseTokenCount + incrementalTokenCount,
+  };
+}
+
+export function estimateCurrentModelInputTokens(
+  messages: RunModelTextRequestOptions["messages"],
+  sourceEntries: readonly (RuntimeMessageEntry | undefined)[] = [],
+): number {
+  return (
+    buildProviderUsageTokenOverride(messages, sourceEntries)?.tokenCount ??
+    estimateMessageTokens(messages)
+  );
+}
+
 export async function reactiveCompactAfterContextExceeded(
   this: AgentRuntimeInternal,
   originalError: unknown,
@@ -331,7 +378,7 @@ export async function reactiveCompactAfterContextExceeded(
     applyCacheControl: false,
     model: context.model,
   });
-  const { messages: activeMessages } = activeProjection;
+  const { messages: activeMessages, sourceEntries } = activeProjection;
   if (!hasEnoughMessagesToCompact(activeMessages)) {
     this.logger?.warn("Reactive compact skipped because there is not enough history", {
       ...traceContextToLogContext(turnTraceContext),
@@ -345,6 +392,9 @@ export async function reactiveCompactAfterContextExceeded(
     });
     return "skipped";
   }
+
+  const tokenOverride = buildProviderUsageTokenOverride(activeMessages, sourceEntries);
+  const contextWindow = context.model.properties.contextWindow;
 
   this.logger?.warn("Reactive compact started after model context overflow", {
     ...traceContextToLogContext(turnTraceContext),
@@ -364,12 +414,19 @@ export async function reactiveCompactAfterContextExceeded(
       events,
       {
         abortSignal,
+        compactContextTelemetry: {
+          inputTokens: tokenOverride?.tokenCount ?? estimateMessageTokens(activeMessages),
+          policyContextWindowTokens:
+            contextWindow !== undefined && Number.isFinite(contextWindow) && contextWindow > 0
+              ? Math.floor(contextWindow)
+              : DEFAULT_COMPACT_CONTEXT_WINDOW,
+          tokenSource: tokenOverride?.source ?? "estimate",
+        },
         compactReason: CompactReason.ProviderOverflow,
         initialPromptTooLongCause: originalError,
         phase: CompactPhase.Reactive,
         trigger: CompactTrigger.Reactive,
         activeEntries,
-        getContinuationTools: context.getContinuationTools,
         model: context.model,
       },
     );

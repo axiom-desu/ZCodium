@@ -4,8 +4,33 @@
  * 并且每个都需要中文注释
  */
 
-/** 侧栏底部的本地偏好菜单入口 */
-export const TID_SIDEBAR_PREFERENCES_TRIGGER = "sidebar-preferences-trigger";
+// Login entry
+/** 右上角登录触发按钮 */
+export const TID_LOGIN_TRIGGER = "login-trigger";
+/** 用户菜单中的登录操作 */
+export const TID_LOGIN_MENU_ITEM = "login-menu-item";
+/** 登录页切换到 API Key 登录方式按钮 */
+export const TID_LOGIN_USE_API_KEY_BUTTON = "login-use-api-key-button";
+/** API Key 登录 provider 选择触发器 */
+export const TID_LOGIN_API_KEY_PROVIDER_TRIGGER = "login-api-key-provider-trigger";
+/** API Key 登录 provider 选择项（动态后缀为 provider choice） */
+export const TID_LOGIN_API_KEY_PROVIDER_ITEM = "login-api-key-provider-item";
+/** API Key 登录密钥输入框 */
+export const TID_LOGIN_API_KEY_INPUT = "login-api-key-input";
+/** API Key 登录继续按钮 */
+export const TID_LOGIN_API_KEY_CONTINUE_BUTTON = "login-api-key-continue-button";
+/** API Key 登录取消按钮 */
+export const TID_LOGIN_API_KEY_CANCEL_BUTTON = "login-api-key-cancel-button";
+/** API Key 登录暂时跳过按钮 */
+export const TID_LOGIN_API_KEY_SKIP_BUTTON = "login-api-key-skip-button";
+/** API Key 登录错误提示 */
+export const TID_LOGIN_API_KEY_ERROR = "login-api-key-error";
+/** OAuth 弹窗内的登录按钮 */
+export const TID_OAUTH_LOGIN_BUTTON = "oauth-login-button";
+/** OAuth 弹窗取消按钮 */
+export const TID_OAUTH_CANCEL = "oauth-cancel";
+/** OAuth 错误提示文本 */
+export const TID_OAUTH_ERROR = "oauth-error";
 
 // App
 /** 顶部导航栏 */
@@ -14,26 +39,11 @@ export const TID_APP_HEADER = "app-header";
 export const TID_LOCALE_TOGGLE = "locale-toggle";
 /** 主题切换按钮 */
 export const TID_THEME_TOGGLE = "theme-toggle";
+/** 退出登录按钮 */
+export const TID_LOGOUT_BUTTON = "logout-button";
 /** 终端显隐切换按钮 */
 export const TID_TERMINAL_TOGGLE = "terminal-toggle";
 export const TID_SIDE_PANE_TOGGLE = "side-pane-toggle";
-/** Side Pane 完整视图：进入/退出按钮、对话 tab、对话宿主与浮窗各部件 */
-export const TID_SIDE_PANE_FULL_VIEW_TOGGLE = "side-pane-full-view-toggle";
-export const TID_SIDE_PANE_FULL_VIEW_CONVERSATION_TAB = "side-pane-full-view-conversation-tab";
-export const TID_SIDE_PANE_FULL_VIEW_HOST = "side-pane-full-view-host";
-export const TID_SIDE_PANE_FULL_VIEW_HEADER = "side-pane-full-view-floating-header";
-export const TID_SIDE_PANE_FULL_VIEW_DRAWER = "side-pane-full-view-floating-drawer";
-export const TID_SIDE_PANE_FULL_VIEW_EXPAND = "side-pane-full-view-floating-expand";
-export const TID_SIDE_PANE_FULL_VIEW_RUNNING = "side-pane-full-view-floating-running";
-export const TID_SIDE_PANE_FULL_VIEW_MINIMIZE = "side-pane-full-view-floating-minimize";
-export const TID_SIDE_PANE_FULL_VIEW_HANDLE = "side-pane-full-view-floating-handle";
-export const TID_SIDE_PANE_FULL_VIEW_BUBBLE = "side-pane-full-view-floating-bubble";
-export const TID_SIDE_PANE_FULL_VIEW_ANSWER_BUBBLE = "side-pane-full-view-answer-bubble";
-export const TID_SIDE_PANE_FULL_VIEW_ANSWER_BUBBLE_CLOSE =
-  "side-pane-full-view-answer-bubble-close";
-export const TID_SIDE_PANE_FULL_VIEW_MENU_OPEN_CONVERSATION =
-  "side-pane-full-view-menu-open-conversation";
-export const TID_SIDE_PANE_FULL_VIEW_MENU_MINIMIZE = "side-pane-full-view-menu-minimize";
 /** 终端面板关闭按钮 */
 export const TID_TERMINAL_CLOSE_BUTTON = "terminal-close-button";
 /** 浏览器显隐切换按钮 */
@@ -171,28 +181,6 @@ export const TID_WSL_USER_INPUT = "wsl-user-input";
 export const TID_DOCKER_CONTAINER_SELECT = "docker-container-select";
 /** Docker 容器名称/ID 输入框 */
 export const TID_DOCKER_CONTAINER_INPUT = "docker-container-input";
-/** 远程连接方式选择 Server 直连 */
-export const TID_REMOTE_KIND_SERVER = "remote-kind-server";
-/** Server 直连 URL 输入框 */
-export const TID_SERVER_URL_INPUT = "server-url-input";
-/** Server 直连展示名输入框 */
-export const TID_SERVER_NAME_INPUT = "server-name-input";
-/** Server 直连 token 输入框（内容只进 credential port） */
-export const TID_SERVER_TOKEN_INPUT = "server-token-input";
-/** Server 直连默认目录输入框 */
-export const TID_SERVER_WORKSPACE_PATH_INPUT = "server-workspace-path-input";
-/** 向导里的 Source profile 列表容器 */
-export const TID_SOURCE_PROFILE_LIST = "source-profile-list";
-/** 向导里选择已保存 Source profile 的条目前缀 */
-export const TID_SOURCE_PROFILE_ITEM_PREFIX = "source-profile-item-";
-/** 安装/升级确认按钮 */
-export const TID_SOURCE_INSTALL_CONFIRM = "source-install-confirm";
-/** 安装/升级取消按钮 */
-export const TID_SOURCE_INSTALL_CANCEL = "source-install-cancel";
-/** running-task busy 时 force 更新确认按钮 */
-export const TID_SOURCE_FORCE_CONFIRM = "source-force-confirm";
-/** 后台连接成功后的显式继续按钮 */
-export const TID_SOURCE_CONTINUE = "source-continue";
 /** SSH 连接确认按钮 */
 export const TID_SSH_CONNECT_BUTTON = "ssh-connect-button";
 /** SSH 弹窗取消按钮 */
@@ -335,14 +323,6 @@ export const TID_SETTINGS_BACK_BUTTON = "settings-back-button";
 export const TID_SETTINGS_SECTION_NAV = "settings-section-nav";
 /** 常规设置中的增强 Find/Grep 开关 */
 export const TID_SETTINGS_NATIVE_SEARCH_SWITCH = "settings-native-search-switch";
-/** 常规设置中的工具搜索模式下拉触发器（off/auto/local；native 仅 CLI 内部使用） */
-export const TID_SETTINGS_TOOL_SEARCH_SELECT = "settings-tool-search-select";
-/** 常规设置中的工具搜索模式下拉项（动态后缀为模式名） */
-export const TID_SETTINGS_TOOL_SEARCH_OPTION = "settings-tool-search-option";
-/** 常规设置中的动态工作流模式下拉触发器 */
-export const TID_SETTINGS_DYNAMIC_WORKFLOW_MODE_TRIGGER = "settings-dynamic-workflow-mode-trigger";
-/** 常规设置中的动态工作流模式下拉项（动态后缀为模式名或跟随默认哨兵） */
-export const TID_SETTINGS_DYNAMIC_WORKFLOW_MODE_ITEM = "settings-dynamic-workflow-mode-item";
 /** 常规设置中的数据存储路径只读输入框 */
 export const TID_SETTINGS_DATA_BASE_DIR_INPUT = "settings-data-base-dir-input";
 /** 常规设置中的数据存储路径目录选择按钮 */
@@ -438,10 +418,11 @@ export const TID_SUBAGENT_ROW = "subagent-row";
 /** 内置子智能体模型选择控件（动态后缀为子智能体名称） */
 export const TID_SUBAGENT_BUILT_IN_MODEL_TRIGGER = "subagent-built-in-model-trigger";
 /** 设置页使用统计顶层 tab（动态后缀为 usage tab id） */
+export const TID_SETTINGS_USAGE_TAB = "settings-usage-tab";
 /** 侧边栏头像菜单剩余额度子菜单入口 */
 export const TID_SIDEBAR_USAGE_REMAINING_TRIGGER = "sidebar-usage-remaining-trigger";
-/** 侧边栏偏好菜单的本地使用统计入口 */
-export const TID_SIDEBAR_USAGE_BUTTON = "sidebar-usage-button";
+/** 侧边栏头像菜单使用统计入口 */
+export const TID_SIDEBAR_CODING_PLAN_USAGE_BUTTON = "sidebar-coding-plan-usage-button";
 
 // Model Provider Settings
 /** 模型供应商顶部添加按钮 */
@@ -481,8 +462,6 @@ export const TID_MODEL_PROVIDER_MODEL_INPUT = "model-provider-model-input";
 export const TID_MODEL_PROVIDER_MODEL_DELETE_BUTTON = "model-provider-model-delete-button";
 /** 模型供应商添加模型按钮 */
 export const TID_MODEL_PROVIDER_ADD_MODEL_BUTTON = "model-provider-add-model-button";
-/** 模型供应商获取模型目录按钮 */
-export const TID_MODEL_PROVIDER_FETCH_MODELS_BUTTON = "model-provider-fetch-models-button";
 
 // Chat Toolbar
 /** 聊天工具栏模型选择按钮 */
@@ -527,8 +506,6 @@ export const TID_WORKSPACE_FILE_TREE_PANEL = "workspace-file-tree-panel";
 export const TID_WORKSPACE_FILE_TREE_REFRESH_BUTTON = "workspace-file-tree-refresh-button";
 /** 工作区文件树条目（动态后缀为文件绝对路径） */
 export const TID_WORKSPACE_FILE_TREE_ROW = "workspace-file-tree-row";
-/** 文件管理器面板的目录导航开关 */
-export const TID_FILE_MANAGER_NAVIGATION_TOGGLE = "file-manager-navigation-toggle";
 // SSH 错误提示
 /** SSH 连接错误信息 */
 export const TID_SSH_ERROR = "ssh-error";
@@ -694,11 +671,25 @@ export const TID_PLUGIN_STORE_BROWSE = "plugin-store-browse";
 // Automations / 定时任务
 export const TID_AUTOMATIONS_OPEN = "automations-open";
 export const TID_AUTOMATIONS_LIST = "automations-list";
-/** 定时任务列表的状态筛选胶囊行（全部 / 进行中 / 已完成 / 失败） */
+/** 定时 / 闲时列表共用的状态筛选胶囊行（全部 / 进行中 / 已完成 / 失败） */
 export const TID_AUTOMATIONS_STATUS_FILTER = "automations-status-filter";
 export const TID_AUTOMATION_CREATE_MENU = "automation-create-menu";
 export const TID_AUTOMATION_CREATE_MANUALLY = "automation-create-manually";
 export const TID_AUTOMATION_CARD = "automation-card";
+// 闲时任务（off-peak，独立面）
+export const TID_OFFPEAK_CREATE_BUTTON = "offpeak-create-button";
+export const TID_OFFPEAK_CARD = "offpeak-card";
+/** 闲时卡片脚注：绑定会话标题（会话内创建）。 */
+export const TID_OFFPEAK_CARD_SESSION = "offpeak-card-session";
+export const TID_OFFPEAK_CARD_MENU = "offpeak-card-menu";
+export const TID_OFFPEAK_EDIT_VIEW = "offpeak-edit-view";
+export const TID_OFFPEAK_EDIT_SUBMIT = "offpeak-edit-submit";
+export const TID_OFFPEAK_FORM_TITLE = "offpeak-form-title";
+export const TID_OFFPEAK_FORM_INSTRUCTIONS = "offpeak-form-instructions";
+export const TID_OFFPEAK_ACTION_PAUSE = "offpeak-action-pause";
+export const TID_OFFPEAK_ACTION_CONTINUE = "offpeak-action-continue";
+export const TID_OFFPEAK_ACTION_DELETE = "offpeak-action-delete";
+export const TID_OFFPEAK_TAB = "offpeak-tab";
 export const TID_AUTOMATION_CARD_MENU = "automation-card-menu";
 export const TID_AUTOMATION_ACTION_TOGGLE = "automation-action-toggle";
 export const TID_AUTOMATION_ACTION_DELETE = "automation-action-delete";
@@ -727,6 +718,7 @@ export const TID_AUTOMATION_SCHEDULE_DELETE = "automation-schedule-delete";
 export const TID_CRON_CREATE_CARD = "cron-create-card";
 export const TID_CRON_CREATE_OPEN = "cron-create-open";
 export const TID_OFFPEAK_CREATE_CARD = "offpeak-create-card";
+export const TID_OFFPEAK_CREATE_OPEN = "offpeak-create-open";
 export const TID_CONFIRM_DIALOG_CONFIRM = "confirm-dialog-confirm";
 
 /** 为动态元素生成带后缀的 testid，如 file-tree-item-/home/user */
@@ -734,10 +726,6 @@ export function testId(base: string, suffix: string): string {
   return `${base}-${suffix}`;
 }
 
-/** 插件 UI 沙箱卡片容器与其中的 webview。 */
-export const TID_PLUGIN_UI_CARD = "plugin-ui-card";
-export const TID_PLUGIN_UI_OPEN_SIDE_PANE = "plugin-ui-open-side-pane";
-export const TID_PLUGIN_UI_WEBVIEW = "plugin-ui-webview";
 export const TID_START_PLAN_RECOMMENDATION_DIALOG = "start-plan-recommendation-dialog";
 
 /** 用户反馈的诊断日志授权开关 */

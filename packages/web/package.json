@@ -9,9 +9,7 @@
     "lint:fix": "oxlint --fix"
   },
   "dependencies": {
-    "@noble/hashes": "^1.8.0",
     "@zcode/client": "workspace:*",
-    "@zcode/rpc": "workspace:*",
     "@zcode/shared": "workspace:*",
     "@zcode/ui": "workspace:*",
     "react": "^19.2.4",

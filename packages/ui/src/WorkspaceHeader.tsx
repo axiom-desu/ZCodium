@@ -5,6 +5,7 @@ import type {
   EditorInfo,
   GitRepositorySummary,
   RemoteTarget,
+  UserInfo,
 } from "@zcode/shared";
 import { useState } from "react";
 import { TID_WORKSPACE_HEADER } from "@zcode/shared";
@@ -32,6 +33,7 @@ export function WorkspaceHeader({
   activeTaskChangeSummary,
   hasUpdateReady,
   activeTaskId,
+  user,
   activeTraceId,
   activeSessionId,
   activeTaskProvider,
@@ -74,6 +76,7 @@ export function WorkspaceHeader({
   activeTaskChangeSummary?: ZCodeTaskChangeSummary | null;
   hasUpdateReady: boolean;
   activeTaskId: string | null;
+  user?: UserInfo | null;
   activeTraceId: string | null;
   activeSessionId: string | null;
   activeTaskProvider: ZCodeProvider | null;
@@ -197,6 +200,7 @@ export function WorkspaceHeader({
         <WorkspaceHeaderActionSection
           variant={variant}
           activeTaskId={activeTaskId}
+          user={user}
           readOnlyReason={readOnlyReason}
           workspaceAbsPath={workspaceAbsPath}
           workspaceIdentity={workspaceIdentity}

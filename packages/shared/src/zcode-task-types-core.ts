@@ -148,8 +148,17 @@ export interface ZCodeTaskGoalChangedPatch {
 
 export type ZCodeTaskMode = "yolo" | "plan" | "edit" | "auto" | "autoEdit" | "build";
 
-/** 本轮定时任务归因，不改变历史会话所属关系。 */
-export type ZCodeBackgroundTurnAttribution = { automationId?: string };
+export type ZCodeOffPeakRunType = "init" | "resume";
+
+/** 单个自动输入轮的来源归因；两种后台业务身份禁止同时存在。 */
+export type ZCodeBackgroundTurnAttribution =
+  | { automationId: string; offPeakTaskId?: never; offPeakRunType?: never }
+  | {
+      offPeakTaskId: string;
+      offPeakRunType?: ZCodeOffPeakRunType;
+      automationId?: never;
+    }
+  | { automationId?: undefined; offPeakTaskId?: undefined; offPeakRunType?: never };
 /** 当前 workspace 下任务的运行时状态 */
 export type ZCodeTaskRuntimeStatus =
   | "idle"
@@ -553,6 +562,12 @@ export interface ZCodeToolCall {
   title: string;
   /** agent ToolCall 原始 payload，调试协议字段时以此为准 */
   raw: unknown;
+  /** Skill resolved metadata；只用于 telemetry attribution。 */
+  skillMetadata?: {
+    qualifiedName?: string;
+    pluginId?: string;
+    source?: "agents" | "zcode" | "bundled" | "plugin" | "remote";
+  };
 }
 export interface ZCodeToolCallUpdate {
   type: "tool_call_update";
@@ -576,6 +591,12 @@ export interface ZCodeToolCallUpdate {
   error?: string;
   /** agent ToolCallUpdate 原始 payload，调试协议字段时以此为准 */
   raw: unknown;
+  /** Skill resolved metadata；只用于 telemetry attribution。 */
+  skillMetadata?: {
+    qualifiedName?: string;
+    pluginId?: string;
+    source?: "agents" | "zcode" | "bundled" | "plugin" | "remote";
+  };
 }
 export interface ZCodePlan {
   type: "plan";

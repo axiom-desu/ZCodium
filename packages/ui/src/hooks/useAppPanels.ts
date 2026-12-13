@@ -43,7 +43,6 @@ import {
   BROWSER_USE_OPERATION_INDICATOR_DURATION_MS,
   openCodeViewerSidePane,
   openCodeViewerSidePanes,
-  navigateCodeViewerSidePane,
   activateGitSidePane,
   getActiveSidePaneTab,
   getVisibleSidePaneTabs,
@@ -75,8 +74,6 @@ import {
   type WorkspaceSidePaneTab,
 } from "@/lib/workspaceSidePane.js";
 import { isSidePaneTabVisibleForParent } from "@/lib/workspaceSidePane.js";
-import { openPluginUiSidePane } from "@/plugin-ui/index.js";
-import type { OpenPluginUiSideTabRequest } from "@/plugin-ui/contract.js";
 import { logger } from "@/logger.js";
 import { getPathLeaf, joinFilePath, toFileUrl } from "@/lib/path.js";
 import { shouldOpenWorkflowArtifactInBrowser } from "@/lib/workflowArtifactOpen.js";
@@ -941,23 +938,6 @@ export function useAppPanels(options: {
     [commitOpenedSidePaneState, revealSidePaneForCurrentOwner],
   );
 
-  const handleOpenPluginUi = useCallback(
-    (request: OpenPluginUiSideTabRequest) => {
-      const workspaceKey = request.workspaceIdentity?.trim() || request.workspacePath;
-      revealSidePaneForCurrentOwner();
-      commitOpenedSidePaneState((current) =>
-        openPluginUiSidePane(current, { ...request, workspaceKey }),
-      );
-      logger.debug("[App] 打开插件 UI 右侧 tab", {
-        parentSessionId: request.parentSessionId,
-        toolCallId: request.toolCallId,
-        pluginId: request.pluginId,
-        workspaceKey,
-      });
-    },
-    [commitOpenedSidePaneState, revealSidePaneForCurrentOwner],
-  );
-
   const handleOpenWorkflowRun = useCallback(
     (request: OpenScopedWorkflowRunSideTabRequest) => {
       const workspaceKey = request.workspaceIdentity?.trim() || request.workspacePath;
@@ -1291,14 +1271,6 @@ export function useAppPanels(options: {
     });
   }, [commitSidePaneState, syncSidePaneCollapsedWithTabs, workspaceAbsPath]);
 
-  // 文件管理器目录行只改当前预览 Tab 的 source，不新建 Tab、不重排。
-  const handleNavigateCodeViewer = useCallback(
-    (tabId: string, source: CodeViewerSource) => {
-      commitSidePaneState((current) => navigateCodeViewerSidePane(current, tabId, source));
-    },
-    [commitSidePaneState],
-  );
-
   const handleCloseGit = useCallback(() => {
     logger.info(`[App] 关闭右侧面板 mode=git workspace=${workspaceAbsPath}`);
     commitSidePaneState((current) => {
@@ -1623,7 +1595,6 @@ export function useAppPanels(options: {
     handleSyncSubagentSessionTabs,
     handleOpenSelectionSideChat,
     handleOpenPlanDetail,
-    handleOpenPluginUi,
     handleOpenWorkflowRun,
     handleOpenWorkflowRunDirectory,
     handleOpenWorkflowActorSession,
@@ -1633,7 +1604,6 @@ export function useAppPanels(options: {
     handleToggleSidebar,
     handleToggleSidePaneCollapse,
     handleCloseCodeViewer,
-    handleNavigateCodeViewer,
     handleCloseGit,
     handleActivateSidePaneTab,
     handleReorderSidePaneTab,

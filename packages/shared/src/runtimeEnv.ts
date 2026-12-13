@@ -8,7 +8,7 @@ export const ZCODE_REMOTE_HTTP_PROXY_ENV_KEY = "ZCODE_REMOTE_HTTP_PROXY";
 export const ZCODE_REMOTE_NO_PROXY_ENV_KEY = "ZCODE_REMOTE_NO_PROXY";
 export const ZCODE_AGENT_CA_CERT_ENV_KEY = "ZCODE_AGENT_CA_CERT";
 export const ZCODE_TOOL_ENV_PASSTHROUGH_ENV_KEY = "ZCODE_TOOL_ENV_PASSTHROUGH_JSON";
-/** 本地桌面呈现提示开关；0 关闭，未设置时由 Host 类型决定。 */
+/** Desktop Main 将服务端裁决的单功能灰度结果传给 Local/Remote Host。 */
 export const ZCODE_DESKTOP_CONTEXT_PROMPT_ENABLED_ENV = "ZCODE_DESKTOP_CONTEXT_PROMPT_ENABLED";
 export const ZCODE_CUA_PRODUCT_HELPER_ENV_KEY = "ZCODE_CUA_PRODUCT_HELPER";
 export const ZCODE_CUA_BROKER_SOCKET_ENV_KEY = "ZCODE_CUA_PERMISSION_BROKER_SOCKET";
@@ -70,6 +70,27 @@ const SANITIZED_RUNTIME_ENV_KEYS = [
   "ZCODE_CUA_PERMISSION_BROKER_TOKEN",
   "ZCODE_CUA_PERMISSION_BROKER_REFRESH_MARKER",
   "ZCODE_CUA_PLUGIN_AUTHORITY",
+  // Agent OTLP Endpoint/Auth/Identity 只属于 CLI telemetry bootstrap，不能继续泄漏给
+  // Bash、MCP 或模型工具子进程。sanitize 前会捕获到本进程私有 Map，供 Agent 启动边界读取。
+  "OTEL_EXPORTER_OTLP_ENDPOINT",
+  "OTEL_EXPORTER_OTLP_TRACES_ENDPOINT",
+  "OTEL_EXPORTER_OTLP_HEADERS",
+  "OTEL_EXPORTER_OTLP_TRACES_HEADERS",
+  "OTEL_EXPORTER_OTLP_METRICS_ENDPOINT",
+  "OTEL_EXPORTER_OTLP_METRICS_HEADERS",
+  "OTEL_SERVICE_NAME",
+  "OTEL_RESOURCE_ATTRIBUTES",
+  "OTEL_EXPORTER_OTLP_COMPRESSION",
+  "ZCODE_MODEL_TELEMETRY_ENABLED",
+  "ZCODE_TELEMETRY_DEVICE_MID",
+  // 历史身份变量不再受支持，但仍须从所有子进程环境剔除，避免旧配置把原始账号
+  // 或可伪造 hash 泄漏给 Host、Bash 与 MCP。
+  "ZCODE_TELEMETRY_USER_ID",
+  "ZCODE_TELEMETRY_USER_ID_HASH",
+  "ZCODE_TELEMETRY_USER_SUBJECT_ID",
+  "ZCODE_TELEMETRY_IDENTITY_STATE",
+  "ZCODE_TELEMETRY_RUNTIME_SURFACE",
+  "ZCODE_TELEMETRY_RUNTIME_DISTRIBUTION",
 ] as const;
 
 const NON_TOOL_PASSTHROUGH_RUNTIME_ENV_KEYS = [
@@ -114,10 +135,11 @@ interface CapturedCuaBrokerCredentials {
 }
 
 let capturedCuaBrokerCredentials: Readonly<CapturedCuaBrokerCredentials> | undefined;
+const capturedZCodeAgentTelemetryEnv: Record<string, string> = {};
 
 // CUA broker socket 会被上面的 sanitize 从子进程 env 中剔除（confused-deputy 防护 —— 不能让
 // 其它 MCP server / Bash / tool 子进程直接驱动已授权 Helper）。但 CLI 入口在 bootstrap
-// 解析全局 ~/.zcodium/cli/config.json 里的 `zcode-cua` server 之前就会先 sanitize process.env，导致
+// 解析全局 ~/.zcode/cli/config.json 里的 `zcode-cua` server 之前就会先 sanitize process.env，导致
 // 定向注入时已经读不到凭据 → 全局 zcode-cua 回退 `--backend auto`，让 Python/uvx 成为 TCC 主体
 // （fail-open，违反 "Python/uvx must never become the implicit permission owner"）。因此在剔除前把
 // 凭据捕获进本进程私有存储，只经 getCapturedZCodeCuaBrokerCredentials() 暴露给 bootstrap 的定向
@@ -142,6 +164,30 @@ function captureZCodeCuaBrokerCredentials(env: Record<string, string | undefined
   }
 }
 
+function captureZCodeAgentTelemetryEnv(env: Record<string, string | undefined>): void {
+  Object.assign(capturedZCodeAgentTelemetryEnv, readZCodeAgentTelemetryEnv(env));
+}
+
+/**
+ * 只提取供 Agent telemetry bootstrap 使用的配置。宿主可在经过通用 env 清洗后，
+ * 将这组值定向传给 host/Agent；不得把它并入 Bash/MCP 的 tool env。
+ */
+export function readZCodeAgentTelemetryEnv(
+  env: Record<string, string | undefined>,
+): Record<string, string> {
+  const telemetryEnv: Record<string, string> = {};
+  for (const key of SANITIZED_RUNTIME_ENV_KEYS) {
+    if (!isZCodeAgentTelemetryEnvKey(key)) continue;
+    const value = env[key]?.trim();
+    if (value) telemetryEnv[key] = value;
+  }
+  return telemetryEnv;
+}
+
+export function getCapturedZCodeAgentTelemetryEnv(): Record<string, string> {
+  return { ...capturedZCodeAgentTelemetryEnv };
+}
+
 export function getCapturedZCodeCuaBrokerCredentials(): {
   socket: string | undefined;
   pluginAuthority: string | undefined;
@@ -157,10 +203,17 @@ export function resetCapturedZCodeCuaBrokerCredentialsForTest(): void {
   capturedCuaBrokerCredentials = undefined;
 }
 
+export function resetCapturedZCodeAgentTelemetryEnvForTest(): void {
+  for (const key of Object.keys(capturedZCodeAgentTelemetryEnv)) {
+    delete capturedZCodeAgentTelemetryEnv[key];
+  }
+}
+
 export function sanitizeZCodeRuntimeEnv<T extends Record<string, string | undefined>>(
   env: T,
 ): Record<string, string> {
   captureZCodeCuaBrokerCredentials(env);
+  captureZCodeAgentTelemetryEnv(env);
   const sanitized: Record<string, string> = {};
   for (const [key, value] of Object.entries(env)) {
     if (value === undefined || shouldSanitizeZCodeRuntimeEnvKey(key)) {
@@ -214,6 +267,7 @@ export function readZCodeToolEnvPassthroughEnv(env: EnvRecord): Record<string, s
 
 export function sanitizeZCodeRuntimeEnvInPlace(env: Record<string, string | undefined>): void {
   captureZCodeCuaBrokerCredentials(env);
+  captureZCodeAgentTelemetryEnv(env);
   for (const key of Object.keys(env)) {
     if (shouldSanitizeZCodeRuntimeEnvKey(key)) {
       delete env[key];
@@ -221,12 +275,10 @@ export function sanitizeZCodeRuntimeEnvInPlace(env: Record<string, string | unde
   }
 }
 
-function isRemovedInstrumentationEnvKey(key: string): boolean {
+function isZCodeAgentTelemetryEnvKey(key: string): boolean {
   return (
     key.startsWith("OTEL_") ||
-    key.startsWith("ZCODE_DIAGNOSTICS_") ||
     key.startsWith("ZCODE_TELEMETRY_") ||
-    key.startsWith("ZCODE_ARMS_") ||
     key === "ZCODE_MODEL_TELEMETRY_ENABLED"
   );
 }
@@ -234,7 +286,6 @@ function isRemovedInstrumentationEnvKey(key: string): boolean {
 export function shouldSanitizeZCodeRuntimeEnvKey(key: string): boolean {
   const upperKey = key.toUpperCase();
   return (
-    isRemovedInstrumentationEnvKey(upperKey) ||
     SANITIZED_RUNTIME_ENV_KEYS.some((candidate) => candidate === upperKey) ||
     SANITIZED_PACKAGE_MANAGER_ENV_PATTERN.test(key)
   );
@@ -242,7 +293,7 @@ export function shouldSanitizeZCodeRuntimeEnvKey(key: string): boolean {
 
 export function shouldCaptureZCodeToolEnvPassthroughKey(key: string): boolean {
   const upperKey = key.toUpperCase();
-  if (isRemovedInstrumentationEnvKey(upperKey)) {
+  if (isZCodeAgentTelemetryEnvKey(upperKey)) {
     return false;
   }
   if (NON_TOOL_PASSTHROUGH_RUNTIME_ENV_KEYS.some((candidate) => candidate === upperKey)) {

@@ -1,10 +1,3 @@
-import { safeLogArgs } from "@zcode/shared";
-import { guardReplayableTaskCreation } from "./mobileProjectDirectoryAttachment.js";
-import {
-  createMobileProjectDirectoryAttachmentAssertion,
-  createMobileProjectDirectoryOwners,
-  resolveMobileProjectDirectoryAvailability,
-} from "./mobileProjectDirectoryOwners.js";
 /* eslint-disable max-lines -- Host 入口集中编排 local/remote service wiring，本次退出保护需要在同一处桥接 host 上报。 */
 /* eslint-disable max-lines -- host process 入口集中维护 local/remote 初始化和资源回收，realtime bridge 接入后先保持同文件收口。 */
 /**
@@ -21,12 +14,10 @@ import {
  * 3. 后续远端 connect / scoped attachment 都由同一 Host 处理
  */
 import { createHostDatabaseStartup } from "./hostDatabaseStartup.js";
-import { createHash, randomUUID } from "node:crypto";
-import { createPluginSandboxRegistrationBridge } from "./pluginSandbox/index.js";
+import { randomUUID } from "node:crypto";
 import {
   MessagePortProtocol,
   ChannelServer,
-  ProxyChannel,
   type IDisposable,
   type IChannelServer,
   LoggingChannelServer,
@@ -35,14 +26,15 @@ import {
 import { registerHostNetworkTelemetry, stopHostNetworkTelemetry } from "./hostNetworkTelemetry.js";
 import { registerHostServiceResourceTelemetry } from "./hostServiceResourceTelemetry.js";
 import { resolveResourceTelemetryEnvironmentKey } from "./hostResourceTelemetryEnvironment.js";
+import { reportHostSessionCreate } from "./hostSessionCreateTelemetry.js";
 import { createBrowserControlMainBridge } from "./browserControlMainBridge.js";
 import { materializeBrowserRecordingArtifact } from "./browserRecordingArtifactMaterializer.js";
 import {
   ServiceCollection,
-  IBotsService,
   IFileService,
   IClientConfigService,
   IMediaPreviewService,
+  IOffPeakTaskService,
   IModelSelectionService,
   ISettingService,
   IWindowControllerService,
@@ -50,48 +42,44 @@ import {
   IZCodeAgentService,
   IZCodeTaskService,
   IZCodeSessionService,
-  ICredentialService,
-  IProjectService,
-  IMobileProjectDirectoryService,
-  ISourceServerManagementService,
-  ISystemService,
+  ICuaPipSessionService,
   createZCodeAgentConnectionScope,
   type ZCodeAgentV4ClientMode,
   collectServiceMemoryDiagnostics,
 } from "@zcode/services";
 import {
   createLocalServices,
-  createMobileProjectDirectoryService,
+  getOffPeakRequestAuthBuilder,
   disposeServiceResources,
   disposeServiceResourcesAndWait,
   AutomationRepo,
+  OffPeakTaskRepo,
+  OffPeakTaskService,
   createServiceLogger,
+  buildTaskChangeSummary,
   createHostApiNetworkTransport,
-  createSettingService,
-  getAstrBotBridgeProvider,
-  getAppConfigDir,
+  createSettingServiceWithMigrations,
+  OffPeakModelUnavailableError,
+  OffPeakPermanentDispatchError,
+  type HostApiNetworkTransport,
+  type OffPeakRequestAuthBuilder,
 } from "@zcode/services/node";
-import { access, mkdir, readFile, rename, writeFile } from "node:fs/promises";
-import { join } from "node:path";
 import { createHostResourceUsageResponder } from "./hostResourceUsage.js";
-import { startBotsBridgeServer, type BotsBridgeServerHandle } from "./botsBridgeServer.js";
+import {
+  assertBoundSessionDispatchable,
+  resolveOffPeakDispatchKind,
+} from "./offPeakDispatchPlan.js";
 import {
   HostMessageTypes,
   HostResponseTypes,
-  DEFAULT_BOT_COMMANDS,
-  DEFAULT_BOT_REPLY_GRANULARITY,
   ZCODE_VERSION,
   formatLogPrefix,
   formatZCodeHostProcessName,
   formatZodError,
-  ZCODE_COMPATIBILITY_MANIFEST,
-  evaluateSourceServerCompatibility,
-  type SourceServerArtifactPolicy,
-  buildRemoteHostWorkspaceIdentity,
+  buildRemoteWorkspaceIdentity,
   buildRemoteEnvironmentKey,
+  isOffPeakTicketExpiredError,
   isRemoteWorkspaceIdentity,
-  parseRemoteWorkspaceIdentity,
-  type CompatibilityManifest,
   resolveWorkspaceKey,
   formatModelPickerValue,
   type ZCodePromptAttachment,
@@ -105,8 +93,6 @@ import {
   type ZCodeAutomationRun,
   type ZCodeAutomationRunOutcome,
   type ModelSelection,
-  normalizeDynamicWorkflowMode,
-  type DynamicWorkflowMode,
 } from "@zcode/shared";
 import {
   parseHostIncomingMessageEvent,
@@ -120,6 +106,7 @@ import type {
   DeployLockMode,
   IRemoteBackend,
   RemoteRuntimeNetworkOptions,
+  RemoteAssetNetworkPort,
   RemoteConnection,
 } from "@zcode/server/remote";
 import type { RemoteTarget } from "@zcode/shared";
@@ -131,18 +118,8 @@ import {
   createRemoteMediaPreviewProxy,
   type RemoteMediaPreviewProxy,
 } from "./remoteMediaPreviewProxy.js";
-import { watchCronRunBotDelivery } from "./cronBotDelivery.js";
 import { createHostRemoteWorkspaceProxyState } from "./hostRemoteWorkspaceProxyState.js";
-import {
-  createRemoteWorkspaceServiceCollection,
-  resolveServerProjectService,
-} from "./remoteWorkspaceServiceCollection.js";
-import {
-  connectServerRemote,
-  connectServerRemoteOverDuplex,
-  type ServerRemoteConnection,
-} from "./serverRemoteConnection.js";
-import { pushDynamicWorkflowUserModeToRemoteHosts } from "./remoteDynamicWorkflowUserMode.js";
+import { createRemoteWorkspaceServiceCollection } from "./remoteWorkspaceServiceCollection.js";
 import { getRemoteProviderProvisioningExecutor } from "./remoteProviderProvisioningService.js";
 import { createRemotePromptAttachmentTransferService } from "./promptAttachmentTransferService.js";
 import { shouldReportHostConsoleError, stringifyHostLogArg } from "./hostLog.js";
@@ -172,26 +149,11 @@ import { createWindowHostControllerRuntime } from "./windowHostControllerService
 import { resolveAutomationSubmissionModelSelection } from "./automationModelSelection.js";
 import { createRemoteConnectionProgressContext } from "@zcode/server/remote/remoteConnectionProgressContext.js";
 import { startHostSelfResourceTelemetry } from "./hostSelfResourceTelemetry.js";
-import { SourceServerDirectory } from "./sourceServerDirectory.js";
-import { createSourceServerManagementService } from "./sourceServerManagementService.js";
-import {
-  resolveSourceServerReleaseAsset,
-  type SourceServerReleaseResolverOptions,
-} from "./sourceServerReleaseResolver.js";
 type RemoteBackendHostConnection = RemoteConnection & {
   backend: IRemoteBackend;
 };
-/**
- * 直连 Source 没有本机 backend：服务全部来自远端 daemon，关闭只释放 WS/HTTP。
- * 不伪造 `backend`，需要文件上传的路径必须显式判断能力缺失。
- */
-type SourceServerHostConnection = ServerRemoteConnection & {
-  /** 仅用于 window registry owner claim 的临时摘要；不持久化、不写日志。 */
-  sourceServerAuthProofDigest?: string;
-};
-type HostRemoteConnection = RemoteBackendHostConnection | SourceServerHostConnection;
+type HostRemoteConnection = RemoteBackendHostConnection;
 interface HostRemoteConnectionCapabilities {
-  existingRuntimeAdmission?: boolean;
   browserRecordingUploader?: Pick<IRemoteBackend, "upload">;
   remoteMediaPreviewFactory?: (
     scope: Extract<WindowHostAttachmentScope, { kind: "remote" }>,
@@ -213,12 +175,10 @@ const hostRemoteMediaRequestLimiter = {
 const remoteMediaRangePreviewEnabled =
   process.env["ZCODE_REMOTE_MEDIA_RANGE_PREVIEW_ENABLED"] !== "0";
 
-type RemoteAssetDirs = Pick<ConnectOptions, "bundledRemoteAssetsDir"> & {
-  /** UI/Host 显式声明的制品策略；缺失时按 fork CDN/本地 staging 推断。 */
-  sourceServerArtifactPolicy?: SourceServerArtifactPolicy;
-};
-
-declare const __ZCODE_CDN_BASE_URL__: string | undefined;
+type RemoteAssetDirs = Pick<
+  ConnectOptions,
+  "mockCdnDir" | "remoteCdnBaseUrl" | "remoteCdnBaseUrls" | "remoteCacheDir"
+>;
 
 const { parentPort } = process;
 
@@ -228,11 +188,19 @@ process.title = formatZCodeHostProcessName(process.env["ZCODE_PROCESS_LABEL"]);
 
 type HostLogLevel = "info" | "warn" | "error";
 
+interface PendingFeedbackLogArchiveRequest {
+  resolve: (archive: { path: string; size: number }) => void;
+  reject: (error: Error) => void;
+  onProgress?: (event: { processedBytes: number; totalBytes: number }) => void;
+}
+
 interface PendingLocalMediaPreviewPathAuthorization {
   resolve: (path: string) => void;
   reject: (error: Error) => void;
 }
 
+const pendingFeedbackLogArchiveRequests = new Map<string, PendingFeedbackLogArchiveRequest>();
+let nextFeedbackLogArchiveRequestSeq = 0;
 const pendingLocalMediaPreviewPathAuthorizations = new Map<
   string,
   PendingLocalMediaPreviewPathAuthorization
@@ -257,13 +225,6 @@ function authorizeLocalMediaPreviewPath(path: string): Promise<string> {
     }
   });
 }
-
-const pluginSandboxRegistrationBridge = createPluginSandboxRegistrationBridge({
-  send: (message) => {
-    if (!parentPort) throw new Error("parentPort unavailable");
-    parentPort.postMessage(message);
-  },
-});
 
 // browser-use host↔main 桥：把 agent 的 browser 命令经 parentPort 转给 main（WebContentsView+CDP）。
 // parentPort 为空（不应发生于 host 进程）时 postToMain 抛错，bridge 自身返回 backend_unavailable。
@@ -298,7 +259,6 @@ const browserControlMainBridge = createBrowserControlMainBridge({
 });
 
 function reportHostLog(level: HostLogLevel, args: unknown[]): void {
-  args = safeLogArgs(args);
   if (!parentPort) {
     return;
   }
@@ -308,7 +268,7 @@ function reportHostLog(level: HostLogLevel, args: unknown[]): void {
       type: HostResponseTypes.Log,
       level,
       source: "host",
-      args: safeLogArgs(args),
+      message: args.map((arg) => stringifyHostLogArg(arg)).join(" "),
     });
   } catch {
     // 日志上报失败不应影响 host 主流程。
@@ -331,9 +291,7 @@ const remoteConnectionProgressContext = createRemoteConnectionProgressContext({
         type: HostResponseTypes.RemoteWorkspaceConnectionLog,
         requestId,
         level,
-        message: safeLogArgs(args)
-          .map((arg) => stringifyHostLogArg(arg))
-          .join(" "),
+        message: args.map((arg) => stringifyHostLogArg(arg)).join(" "),
       });
     } catch {
       // 连接进度上报失败不应中断 SSH/WSL/Docker 的真实连接流程。
@@ -342,12 +300,42 @@ const remoteConnectionProgressContext = createRemoteConnectionProgressContext({
 });
 
 function writeHostLog(level: HostLogLevel, ...args: unknown[]): void {
-  args = safeLogArgs(args);
   const prefix = formatLogPrefix("zcode-host", process.pid);
   const consoleFn =
     level === "error" ? rawConsole.error : level === "warn" ? rawConsole.warn : rawConsole.log;
   consoleFn(prefix, ...args);
   reportHostLog(level, [prefix, ...args]);
+}
+
+function createFullFeedbackLogArchiveViaMain(
+  sourceDir: string,
+  options?: {
+    onProgress?: (event: { processedBytes: number; totalBytes: number }) => void;
+  },
+): Promise<{ path: string; size: number }> {
+  const requestId = `feedback-log-archive-${Date.now()}-${nextFeedbackLogArchiveRequestSeq++}`;
+  options?.onProgress?.({ processedBytes: 0, totalBytes: 0 });
+
+  return new Promise((resolve, reject) => {
+    pendingFeedbackLogArchiveRequests.set(requestId, {
+      resolve,
+      reject,
+      onProgress: options?.onProgress,
+    });
+    // 问题反馈以前在 host service 内走 compactLogArchive 的 full fallback，
+    // 收集范围和“导出日志”不一致，缺少 zcode-cli 日志、rollout/debug 以及导出链路脱敏。
+    // 这里把完整日志打包委托给 main process 的导出日志同源逻辑，host 只拿 zip 路径继续上传。
+    try {
+      parentPort.postMessage({
+        type: HostResponseTypes.FeedbackLogArchiveRequest,
+        requestId,
+        sourceDir,
+      });
+    } catch (error) {
+      pendingFeedbackLogArchiveRequests.delete(requestId);
+      reject(error instanceof Error ? error : new Error(String(error)));
+    }
+  });
 }
 
 const logger = {
@@ -358,6 +346,340 @@ const logger = {
 
 const cronAutomationRepo = new AutomationRepo();
 const cronRunSubscriptions = new Map<string, { dispose(): void }>();
+
+// ---- 闲时任务（off-peak）派发：与 cron 并行的独立链路（表/消息/常量互不复用）----
+const offPeakTaskRepo = new OffPeakTaskRepo();
+const offPeakRunSubscriptions = new Map<string, { dispose(): void }>();
+/**
+ * 续跑提示词（"实现时定"的落地）：3h 时间盒到期 / app 重启恢复后 resume 同一
+ * session 续发。不重发原始 prompt（会让模型从头再做一遍），而是指示接续未完成的工作。
+ */
+const OFF_PEAK_RESUME_PROMPT =
+  "Continue the previous task from where it left off. The run was interrupted " +
+  "(app restart or execution window expired). Do not start over; review what has " +
+  "already been done and complete the remaining work.";
+
+// ---- off-peak 运行时装配（server client + 进程内 mock 网关 + 编排服务，host 域属主）----
+// ⚠ 多窗口=多 host 会各自跑一份 sync 轮询（批量接口幂等、写入同库同数据，重复仅多耗请求）；
+// mock 网关用固定端口单实例共享票据状态。若多窗口轮询放大成本，再加跨 host 选主。
+interface OffPeakRuntime {
+  service: OffPeakTaskService;
+  /** 派发时按本段票据构造逐请求鉴权；静态模型事实由 CLI Built-in Config 提供。 */
+  buildRequestAuth: OffPeakRequestAuthBuilder;
+  validateSelection: (selection: {
+    providerId: string;
+    modelId: string;
+    options?: { reasoningLevel?: string };
+  }) => Promise<boolean>;
+}
+let offPeakRuntime: OffPeakRuntime | null = null;
+
+async function ensureOffPeakRuntime(): Promise<OffPeakRuntime | null> {
+  if (offPeakRuntime) return offPeakRuntime;
+  const services = activeServices;
+  if (!services) return null;
+  const service = services.getOptional(IOffPeakTaskService);
+  const buildRequestAuth = getOffPeakRequestAuthBuilder(services);
+  if (!service || !buildRequestAuth) {
+    logger.warn("off-peak runtime unavailable: missing host services");
+    return null;
+  }
+  offPeakRuntime = {
+    service: service as OffPeakTaskService,
+    buildRequestAuth,
+    validateSelection: (selection) =>
+      (service as OffPeakTaskService).validateDispatchModelSelection(selection),
+  };
+  logger.info("off-peak runtime ready (service from local collection)");
+  return offPeakRuntime;
+}
+
+function disposeOffPeakRuntime(): void {
+  if (!offPeakRuntime) return;
+  offPeakRuntime = null;
+}
+
+interface OffPeakRunDispatchRequest {
+  offPeakTaskId: string;
+  prompt: string;
+  permissionMode: string;
+  modelSelection: ModelSelection;
+  conversationId?: string;
+  sessionId?: string;
+  serverTicketId?: string;
+  workspacePath: string;
+  workspaceIdentity?: string;
+}
+
+function offPeakRunSubscriptionKey(taskId: string, traceId: TraceId): string {
+  return `${taskId}\u0000${traceId}`;
+}
+
+function disposeOffPeakRunSubscription(key: string): void {
+  const disposable = offPeakRunSubscriptions.get(key);
+  if (!disposable) return;
+  offPeakRunSubscriptions.delete(key);
+  disposable.dispose();
+}
+
+/** 终态回填 files_changed：复用现有 task diff 汇总（工具写盘型统计，Bash 改动不计入，接受）。 */
+async function resolveOffPeakFilesChanged(params: {
+  zcodeTaskService: IZCodeTaskService;
+  taskId: string;
+  workspacePath: string;
+  workspaceIdentity?: string;
+}): Promise<number | undefined> {
+  try {
+    const snapshot = await params.zcodeTaskService.getTaskSnapshot({
+      taskId: params.taskId,
+      workspacePath: params.workspacePath,
+      ...(params.workspaceIdentity ? { workspaceIdentity: params.workspaceIdentity } : {}),
+    });
+    const fileChanges = snapshot?.fileChanges;
+    if (!fileChanges) return undefined;
+    // 汇总为空（无文件改动）按 0 计——"改了 0 个文件"对完成通知是真实信息。
+    return buildTaskChangeSummary(fileChanges)?.fileCount ?? 0;
+  } catch (error) {
+    logger.warn("off-peak files_changed 汇总失败（不阻塞终态落库）:", error);
+    return undefined;
+  }
+}
+
+/** loop 终态 → off_peak_tasks 终态：succeeded→completed、stopped→cancelled（用户手动停止）、其余→failed。 */
+async function finalizeOffPeakRun(params: {
+  zcodeTaskService: IZCodeTaskService;
+  offPeakTaskId: string;
+  taskId: string;
+  workspacePath: string;
+  workspaceIdentity?: string;
+  outcome: ZCodeAutomationRunOutcome;
+  error?: string;
+}): Promise<void> {
+  // 自动续跑：票据过期（active 3h 到期 / ready 废票）不是失败——
+  // 同 task_id 重取号回 queued，等下一个 ready 再 resume 同 session 续跑。
+  if (params.outcome === "failed" && isOffPeakTicketExpiredError(params.error)) {
+    const runtime = await ensureOffPeakRuntime();
+    if (runtime) {
+      await runtime.service.handleTicketExpiredDuringRun(params.offPeakTaskId);
+      logger.info(
+        `off-peak segment expired, requeued for continuation task=${params.offPeakTaskId}`,
+      );
+      return;
+    }
+    // 运行时不可用（服务缺失）时按普通失败落库，避免任务卡在 running。
+  }
+  const status =
+    params.outcome === "succeeded"
+      ? ("completed" as const)
+      : params.outcome === "stopped"
+        ? ("cancelled" as const)
+        : ("failed" as const);
+  const filesChanged = await resolveOffPeakFilesChanged(params);
+  const updated = await offPeakTaskRepo.markTerminal(params.offPeakTaskId, {
+    status,
+    endedAt: Date.now(),
+    ...(params.error ? { failureReason: params.error } : {}),
+    ...(filesChanged !== undefined ? { filesChanged } : {}),
+  });
+  if (!updated) {
+    // 终态不可逆出：任务已被用户先一步取消/删除等，丢弃迟到回写（幂等兜底）。
+    logger.info(
+      `off-peak terminal writeback dropped (already terminal) task=${params.offPeakTaskId}`,
+    );
+    return;
+  }
+  logger.info(
+    `off-peak run finished task=${params.offPeakTaskId} status=${status} filesChanged=${filesChanged ?? "n/a"}`,
+  );
+  // 后台完成统一置未读，打开 task 时由导航链路清除（与 cron 同款）。
+  void params.zcodeTaskService.setTaskUnread({
+    taskId: params.taskId,
+    workspacePath: params.workspacePath,
+    ...(params.workspaceIdentity ? { workspaceIdentity: params.workspaceIdentity } : {}),
+    unread: true,
+  });
+}
+
+function trackOffPeakRunOutcome(params: {
+  zcodeTaskService: IZCodeTaskService;
+  offPeakTaskId: string;
+  taskId: string;
+  traceId: TraceId;
+  workspacePath: string;
+  workspaceIdentity?: string;
+}): void {
+  const key = offPeakRunSubscriptionKey(params.taskId, params.traceId);
+  disposeOffPeakRunSubscription(key);
+  const disposable = params.zcodeTaskService.onDynamicTaskTerminalOutcome(params.taskId)(
+    (result) => {
+      if (result.inputId !== params.traceId) return;
+      disposeOffPeakRunSubscription(key);
+      void finalizeOffPeakRun({
+        zcodeTaskService: params.zcodeTaskService,
+        offPeakTaskId: params.offPeakTaskId,
+        taskId: params.taskId,
+        workspacePath: params.workspacePath,
+        ...(params.workspaceIdentity ? { workspaceIdentity: params.workspaceIdentity } : {}),
+        outcome: result.outcome,
+        ...(result.error ? { error: result.error } : {}),
+      }).catch((error) => logger.warn("off-peak 终态回写失败:", error));
+    },
+  );
+  offPeakRunSubscriptions.set(key, disposable);
+}
+
+/**
+ * 把一次闲时任务派发提交给当前 host 的 V4 task service。
+ * 首跑（无 conversationId）createTask 新建专属 session；续跑/中断恢复 resume
+ * 同一会话并以续跑提示词继续。闲时完整 Selection/鉴权仅注入本次执行。
+ */
+async function dispatchOffPeakRun(request: OffPeakRunDispatchRequest): Promise<{
+  conversationId: string;
+  sessionId: string;
+}> {
+  const zcodeTaskService = activeServices?.getOptional(IZCodeTaskService);
+  if (!zcodeTaskService) {
+    throw new Error("ZCode task service is not initialized.");
+  }
+  const runtime = await ensureOffPeakRuntime();
+  if (!runtime) {
+    throw new Error("off-peak runtime is not available");
+  }
+  if (!request.serverTicketId) {
+    // schedulable 必然已取号；无票派发说明快照失序，按 transient 回执等下轮（轮询会补票）。
+    throw new Error("off-peak dispatch without server ticket");
+  }
+  // idle plan 使用普通 Selection；单次执行约束保证它不写入 Session Selection。
+  const idleSelection = request.modelSelection;
+  if (!(await runtime.validateSelection(idleSelection))) {
+    throw new OffPeakModelUnavailableError("idlePlan");
+  }
+  const requestAuth = await runtime.buildRequestAuth(request.serverTicketId);
+  // 首次派发与复用会话的恢复派发需要在轮次事实中可区分；该字段只描述
+  // 当前自动 turn 的调度阶段，不改变稳定 task ID、独立 message ID 或手动消息语义。
+  const dispatchKind = resolveOffPeakDispatchKind(request);
+  const offPeakRunType = dispatchKind === "resume" ? "resume" : "init";
+  let trackedKey: string | null = null;
+  try {
+    let taskId: string;
+    let traceId: TraceId;
+    let promptContent = request.prompt;
+    if (dispatchKind === "bound-first-run") {
+      // 绑定首跑：会话内创建的任务在创建它的会话里执行（对齐 dispatchCronRun 的 targetTaskId 路径）。
+      // 先探测再写配置：绑定的是用户的工作会话，忙碌时直接 transient 交给调度器退避，
+      // 不能先 setMode 再被 session/send 以 -32010 拒绝（那会悄悄改掉用户会话的权限模式）。
+      taskId = request.sessionId!;
+      traceId = `${request.offPeakTaskId}:bound:${randomUUID()}` as TraceId;
+      const workspaceScope = {
+        workspacePath: request.workspacePath,
+        workspaceIdentity: request.workspaceIdentity,
+      };
+      const [deletedIds, tasks] = await Promise.all([
+        zcodeTaskService.listDeletedTaskIds(workspaceScope),
+        zcodeTaskService.listTasks(workspaceScope),
+      ]);
+      assertBoundSessionDispatchable({
+        sessionId: taskId,
+        deleted: deletedIds.includes(taskId),
+        running: tasks.find((task) => task.taskId === taskId)?.status === "running",
+      });
+      await zcodeTaskService.resumeTask({
+        ...workspaceScope,
+        taskId,
+        // 绑定会话首次盖章归属标记，侧栏归入闲时分组（机制同 cron targetTaskId）。
+        offPeakTaskId: request.offPeakTaskId,
+      });
+      await zcodeTaskService.setConfigOption({
+        taskId,
+        traceId,
+        configId: "mode",
+        value: request.permissionMode,
+      });
+    } else if (dispatchKind === "resume") {
+      // 续跑段：resume 同一 session（冷恢复水合历史；send 前必须先 resume）。
+      taskId = request.conversationId!;
+      // 原因：offPeakTaskId 只用于跨 talk 关联；每次自动轮必须生成独立消息身份，
+      // 不能复用 task ID，也不能依赖同毫秒时间戳避免碰撞。
+      traceId = `${request.offPeakTaskId}:resume:${randomUUID()}` as TraceId;
+      promptContent = OFF_PEAK_RESUME_PROMPT;
+      await zcodeTaskService.resumeTask({
+        taskId,
+        workspacePath: request.workspacePath,
+        workspaceIdentity: request.workspaceIdentity,
+        // pre-打点会话续跑时补写归属标记（bootstrap 回填之外的双保险）。
+        offPeakTaskId: request.offPeakTaskId,
+      });
+      // 权限模式随派发下发（resume 后显式设置，幂等）。
+      await zcodeTaskService.setConfigOption({
+        taskId,
+        traceId,
+        configId: "mode",
+        value: request.permissionMode,
+      });
+      // 档位是 idle Selection 的一部分，只在 sendPrompt 注入；单独写档位会污染用户会话。
+    } else {
+      const task = await zcodeTaskService.createTask({
+        workspacePath: request.workspacePath,
+        workspaceIdentity: request.workspaceIdentity,
+        // 空 Session 沿用普通初始化；idle Selection 只在下方执行中注入。
+        // 在此写入会让闲时轮结束后的普通消息继续使用无票的隐藏 Provider。
+        mode: request.permissionMode as ZCodeTaskMode,
+        // 闲时任务是无界面的 createTask + sendPrompt 连续派发；空 session 必须在首条
+        // V4 admission 内先持久化，否则 session_input 外键会先于 session 主记录写入。
+        deferPersistenceUntilFirstPrompt: true,
+        // 创建时即盖章持久归属标记（月亮图标/后续系统分组只看该标记，不再反查 store）。
+        offPeakTaskId: request.offPeakTaskId,
+      });
+      taskId = task.taskId;
+      traceId = task.traceId;
+    }
+    trackedKey = offPeakRunSubscriptionKey(taskId, traceId);
+    trackOffPeakRunOutcome({
+      zcodeTaskService,
+      offPeakTaskId: request.offPeakTaskId,
+      taskId,
+      traceId,
+      workspacePath: request.workspacePath,
+      ...(request.workspaceIdentity ? { workspaceIdentity: request.workspaceIdentity } : {}),
+    });
+    await zcodeTaskService.sendPrompt({
+      taskId,
+      traceId,
+      content: promptContent,
+      clientMode: "desktop-continuous",
+      // Bug 原因：闲时自动 turn 以前只注入 idle plan，没有限制工具面，模型可在后台创建
+      // 持久化定时任务。首跑与续跑在此收敛，显式隐藏 CronCreate 且不伪造 cron automation 归属。
+      // 闲时轮同时隐藏 OffPeakCreate，OffPeakList 只读保留。
+      toolDenylist: ["CronCreate", "OffPeakCreate"],
+      modelSelection: idleSelection,
+      modelExecution: {
+        // 闲时执行凭据只服务主 Turn；完成后不再派生自动 Memory 请求。
+        memoryExtraction: "skip",
+        selectionScope: "execution",
+        requestAuth,
+        subagents: {
+          foregroundModel: "submission",
+          background: "deny",
+        },
+      },
+      offPeakTaskId: request.offPeakTaskId,
+      offPeakRunType,
+    });
+    // 只有 init 实际新建；绑定首跑和跨票续跑只是原 Session 的后续输入。
+    if (dispatchKind === "init") {
+      reportHostSessionCreate(parentPort, {
+        sessionId: taskId,
+        messageId: traceId,
+        source: "automation_idle",
+        workspaceIdentity: request.workspaceIdentity,
+      });
+    }
+    return { conversationId: taskId, sessionId: taskId };
+  } catch (error) {
+    if (trackedKey) disposeOffPeakRunSubscription(trackedKey);
+    throw error;
+  }
+}
 
 interface CronRunDispatchRequest {
   automationId: string;
@@ -594,26 +916,6 @@ async function dispatchCronRun(request: CronRunDispatchRequest): Promise<{
         mode: request.mode,
       });
     }
-    const botsService = targetServices.getOptional(IBotsService);
-    if (botsService) {
-      try {
-        await watchCronRunBotDelivery({
-          automationId: request.automationId,
-          workspaceKey,
-          workspacePath: request.workspacePath,
-          ...(request.workspaceIdentity ? { workspaceIdentity: request.workspaceIdentity } : {}),
-          taskId: task.taskId,
-          repo: cronAutomationRepo,
-          botsService,
-        });
-      } catch (error) {
-        // Bot 回推是 best-effort 辅助通道；配置/凭据/订阅失败不能阻断 automation 派发与结算。
-        logger.warn(
-          `automation Bot delivery subscription failed automation=${request.automationId} provider=unknown`,
-          error,
-        );
-      }
-    }
     trackedKey = cronRunSubscriptionKey(task.taskId, promptTraceId);
     trackCronRunOutcome({
       zcodeTaskService,
@@ -634,6 +936,15 @@ async function dispatchCronRun(request: CronRunDispatchRequest): Promise<{
       clientMode: "desktop-continuous",
       automationId: request.automationId,
     });
+    // prompt 创建的定时任务带 targetTaskId，追加原会话不能计成 session_create。
+    if (!request.targetTaskId) {
+      reportHostSessionCreate(parentPort, {
+        sessionId: task.taskId,
+        messageId: promptTraceId,
+        source: "automation_scheduled",
+        workspaceIdentity: request.workspaceIdentity,
+      });
+    }
     return { taskId: task.taskId, sessionId: task.taskId };
   } catch (error) {
     if (trackedKey) disposeCronRunSubscription(trackedKey);
@@ -958,7 +1269,7 @@ function createReportingRemoteZCodeTaskService<T extends object>(
     const leaseResult = await taskRealtimePort
       .acquireTaskRunLease(mirrorTarget)
       .catch((error: unknown) => {
-        logger.warn("Bot remote runtime realtime lease failed:", error);
+        logger.warn("Remote runtime realtime lease failed:", error);
         return null;
       });
     if (!leaseResult?.acquired) {
@@ -1223,36 +1534,22 @@ function formatRemoteTargetForLog(target: RemoteTarget): string {
     }
     case "docker":
       return `docker:${target.container}`;
-    case "server":
-      // 日志身份只用 serverId/去噪 host，绝不打印 token。
-      return `server:${target.serverId?.trim() || formatServerRemoteLogHost(target.url)}`;
-  }
-}
-
-function formatServerRemoteLogHost(url: string): string {
-  try {
-    return new URL(url.trim()).host;
-  } catch {
-    return url.trim();
   }
 }
 
 console.log = (...args: unknown[]) => {
-  args = safeLogArgs(args);
   rawConsole.log(...args);
   reportHostLog("info", args);
   remoteConnectionProgressContext.report("info", args);
 };
 
 console.warn = (...args: unknown[]) => {
-  args = safeLogArgs(args);
   rawConsole.warn(...args);
   reportHostLog("warn", args);
   remoteConnectionProgressContext.report("warn", args);
 };
 
 console.error = (...args: unknown[]) => {
-  args = safeLogArgs(args);
   rawConsole.error(...args);
   // Electron 会把 Node warning 先走 console.error，而 process warning listener 随后还会
   // 结构化记录 warn；若这里继续上报，就会为同一个 warning 留下一条 error 和一条 warn。
@@ -1267,6 +1564,7 @@ console.error = (...args: unknown[]) => {
 let databaseStartup: ReturnType<typeof createHostDatabaseStartup> | undefined;
 const pendingStartupAttachments = new Map<string, () => void>();
 let activeServices: ServiceCollection | null = null;
+let activeHostApiNetworkTransport: HostApiNetworkTransport | null = null;
 /** 本地 host services 的资源遥测订阅；远端连接的订阅由各自的 connection handle 持有。 */
 let activeLocalResourceTelemetry: IDisposable | null = null;
 // 资源管理器采样只在 main 请求时执行一次，Host 不维护任何周期定时器。
@@ -1277,6 +1575,14 @@ const hostResourceUsageResponder = createHostResourceUsageResponder({
 let activeSessionRealtimePort: ReturnType<typeof createTaskRealtimeBridgeForHostInit> = null;
 let hasDisposedHostResources = false;
 let disposeHostResourcesInFlight: Promise<HostShutdownResult> | null = null;
+
+function requireActiveHostApiNetworkTransport(): HostApiNetworkTransport {
+  if (!activeHostApiNetworkTransport) {
+    // Bug 原因：remote asset 若在 Host 网络策略就绪前回退 global fetch，会绕过设置页显式代理。
+    throw new Error("Window Host network transport is not initialized");
+  }
+  return activeHostApiNetworkTransport;
+}
 
 async function resolveDesktopRemoteRuntimeNetwork(
   target: RemoteTarget,
@@ -1302,55 +1608,13 @@ async function resolveDesktopRemoteRuntimeNetwork(
 }
 
 async function disposeHostRemoteConnection(connection: HostRemoteConnection): Promise<void> {
-  if ("disposeAndWait" in connection) {
-    await connection.disposeAndWait({ timeoutMs: 5_000 });
-    return;
-  }
-  connection.dispose();
-}
-
-/**
- * 动态工作流的用户选择以桌面设置为唯一权威（docs/dynamic-workflow/launch.md「The user's choice」）。
- * 读失败按「跟随服务端默认」处理：不能因为读设置失败就阻断远程连接，也不能把失败当成关闭写下去。
- */
-async function readLocalDynamicWorkflowUserMode(): Promise<DynamicWorkflowMode | undefined> {
-  try {
-    const settings = await activeServices?.getOptional(ISettingService)?.get();
-    return normalizeDynamicWorkflowMode(settings?.dynamicWorkflowMode);
-  } catch (error) {
-    logger.warn("read dynamic workflow user mode failed", error);
-    return undefined;
-  }
-}
-
-/**
- * 本机 Host 收到选择变化后推给本窗口所有在线远端 Host。
- * 远端 Host 读不到桌面设置，不推就会让「已开启」只做在本机。
- */
-function forwardDynamicWorkflowUserModeToOnlineRemotes(
-  mode: DynamicWorkflowMode | undefined,
-): void {
-  const targets = windowRemoteConnectionRegistry
-    .listOnlineSources()
-    .map(({ sourceServerId, services }) => ({
-      sourceServerId,
-      zcodeAgentService: services.getOptional(IZCodeAgentService),
-    }))
-    .filter(
-      (target): target is { sourceServerId: string; zcodeAgentService: IZCodeAgentService } =>
-        target.zcodeAgentService !== undefined,
-    );
-  void pushDynamicWorkflowUserModeToRemoteHosts(targets, mode, (error) =>
-    logger.warn("remote dynamic workflow user mode push failed", error),
-  );
+  await connection.disposeAndWait({ timeoutMs: 5_000 });
 }
 
 async function createWindowRemoteConnectionHandle(params: {
   target: RemoteTarget;
   remoteAssets: RemoteAssetDirs;
   signal: AbortSignal;
-  confirmSourceServerInstall?: boolean;
-  existingSourceServerId?: string;
 }): Promise<WindowRemoteConnectionHandle<ServiceCollection, HostRemoteConnectionCapabilities>> {
   if (!activeServices) throw new Error("Local Host services are not initialized.");
   const clientConfigService = activeServices.get(IClientConfigService);
@@ -1366,17 +1630,11 @@ async function createWindowRemoteConnectionHandle(params: {
   const connection = await setupRemoteConnection(
     params.target,
     params.remoteAssets,
+    { fetch: requireActiveHostApiNetworkTransport().fetch },
     await resolveDesktopRemoteRuntimeNetwork(params.target),
     (exitCode) => notifyClose({ exitCode, signal: null }),
     params.target.kind === "ssh" ? "caller-serialized" : "remote",
     params.target.kind === "ssh" ? params.signal : undefined,
-    {
-      ...(params.confirmSourceServerInstall ? { confirmSourceServerInstall: true } : {}),
-      ...(params.existingSourceServerId
-        ? { existingSourceServerId: params.existingSourceServerId }
-        : {}),
-      signal: params.signal,
-    },
   );
 
   if (params.signal.aborted) {
@@ -1385,39 +1643,29 @@ async function createWindowRemoteConnectionHandle(params: {
   }
 
   const backendConnection = connection;
-  // 直连 Source 的附件物化与上传由远端 Host 自己的 prompt-attachment 通道完成；
-  // 本机没有 backend 时不得伪造一个，也不包一层依赖本机 cwd 的物化。
-  const backend = "backend" in backendConnection ? backendConnection.backend : undefined;
   const materializePromptAttachments = async (request: {
     taskId: string;
     traceId: TraceId | string;
     content: string;
     attachments?: ZCodePromptAttachment[];
   }) => {
-    if (!backend) {
-      return { content: request.content, attachments: request.attachments };
-    }
-    const result = await materializeRemotePromptAttachments(request, { backend });
+    const result = await materializeRemotePromptAttachments(request, {
+      backend: backendConnection.backend,
+    });
     return { content: result.content, attachments: result.attachments };
   };
-  const promptAttachmentTransferService = backend
-    ? createRemotePromptAttachmentTransferService(backend, {
-        onJanitorError: (error: unknown) =>
-          logger.warn("remote prompt attachment janitor failed", error),
-      })
-    : backendConnection.services.promptAttachmentTransferService;
-  const sourceServerId =
-    "serverInfo" in backendConnection ? backendConnection.serverInfo.serverId : undefined;
+  const promptAttachmentTransferService = createRemotePromptAttachmentTransferService(
+    backendConnection.backend,
+    {
+      onJanitorError: (error: unknown) =>
+        logger.warn("remote prompt attachment janitor failed", error),
+    },
+  );
   const services = createRemoteWorkspaceServiceCollection({
     clientConfigService,
     connectionServices: backendConnection.services,
     sourceServices: activeServices ?? undefined,
     parentPort,
-    ...(sourceServerId ? { sourceServerId } : {}),
-    ...(sourceServerId && "serverInfo" in backendConnection
-      ? { virtualProjects: backendConnection.serverInfo.capabilities.virtualProjects === true }
-      : {}),
-    promptAttachmentTransferService,
     createRemotePromptAttachmentSessionService: (service) =>
       createRemotePromptAttachmentSessionService(service, {
         materializePromptAttachments,
@@ -1430,6 +1678,7 @@ async function createWindowRemoteConnectionHandle(params: {
       createReportingRemoteZCodeTaskService(service, {
         taskRealtimePort: activeSessionRealtimePort ?? undefined,
       }),
+    promptAttachmentTransferService,
     runtimePreferencesBridge: {
       onError: (error: unknown) => logger.warn("remote runtime preferences bridge failed", error),
     },
@@ -1443,14 +1692,6 @@ async function createWindowRemoteConnectionHandle(params: {
     services,
     postMessage: (message) => parentPort?.postMessage(message),
     runtimeSurface: "remote",
-    // 只有握手声明 processResourceTelemetry 的 Source 才订阅新增事件；旧远端缺能力时
-    // 对端未知事件会在其异步读循环里异常，本地 try/catch 无法保护。
-    ...("serverInfo" in backendConnection
-      ? {
-          telemetrySupported:
-            backendConnection.serverInfo.capabilities.processResourceTelemetry === true,
-        }
-      : {}),
     environmentKey: resolveResourceTelemetryEnvironmentKey(params.target),
     onError: (error) => logger.warn("remote resource telemetry subscription failed", error),
   });
@@ -1468,38 +1709,15 @@ async function createWindowRemoteConnectionHandle(params: {
           scope,
           requestLimiter: hostRemoteMediaRequestLimiter,
         });
-  const sourceServerVersion =
-    "serverInfo" in backendConnection ? backendConnection.serverInfo.version : undefined;
-  const sourceServerAuthProofDigest =
-    "sourceServerAuthProofDigest" in backendConnection
-      ? backendConnection.sourceServerAuthProofDigest
-      : undefined;
-  // 动态工作流用户选择（launch.md「The user's choice」）：远端 Host 读不到桌面设置，
-  // 必须在每一代物理连接发布前推一次；旧 Source 不认识该方法时保持可连接。
-  await pushDynamicWorkflowUserModeToRemoteHosts(
-    [{ zcodeAgentService: services.get(IZCodeAgentService) }],
-    await readLocalDynamicWorkflowUserMode(),
-    (error) => logger.warn("remote dynamic workflow user mode push failed", error),
-  );
   return {
     services,
-    ...(sourceServerId ? { sourceServerId } : {}),
-    ...(sourceServerVersion ? { serverVersion: sourceServerVersion } : {}),
-    ...(sourceServerAuthProofDigest ? { sourceServerAuthProofDigest } : {}),
-    ...(sourceServerId
-      ? {
-          virtualProjects:
-            "serverInfo" in backendConnection &&
-            backendConnection.serverInfo.capabilities.virtualProjects === true,
-        }
-      : {}),
-    capabilities: {
-      existingRuntimeAdmission:
-        "serverInfo" in backendConnection &&
-        backendConnection.serverInfo.capabilities.existingRuntimeAdmission === true,
-      ...(backend ? { browserRecordingUploader: backend } : {}),
-      ...(remoteMediaPreviewFactory ? { remoteMediaPreviewFactory } : {}),
-    },
+    capabilities:
+      "backend" in connection
+        ? {
+            browserRecordingUploader: connection.backend,
+            ...(remoteMediaPreviewFactory ? { remoteMediaPreviewFactory } : {}),
+          }
+        : {},
     onDidClose(listener) {
       closeListeners.add(listener);
       return { dispose: () => closeListeners.delete(listener) };
@@ -1613,86 +1831,6 @@ const windowHostControllerRuntime = createWindowHostControllerRuntime({
   },
 });
 
-function registerSourceServerManagementService(services: ServiceCollection): void {
-  const settingService = services.get(ISettingService);
-  const credentialService = services.get(ICredentialService);
-  const directory = new SourceServerDirectory({ settingService, credentialService });
-  const runtime: Parameters<typeof createSourceServerManagementService>[0]["runtime"] = {
-    async connect(input) {
-      const descriptor = await windowRemoteConnectionRegistry.connect({
-        requestId: randomUUID(),
-        target: input.target,
-        remoteAssets: {},
-        ...(input.profile.sourceServerId && !input.confirmIdentityChange
-          ? { existingSourceServerId: input.profile.sourceServerId }
-          : {}),
-        ...(input.confirmSourceServerInstall ? { confirmSourceServerInstall: true } : {}),
-      });
-      const sourceServerId = descriptor.sourceServerId;
-      const version = sourceServerId
-        ? windowRemoteConnectionRegistry.getOnlineSource(sourceServerId)?.serverVersion
-        : undefined;
-      return {
-        ...(sourceServerId ? { sourceServerId } : {}),
-        ...(version ? { version } : {}),
-      };
-    },
-    async update(input) {
-      const { createSourceServerTransportAdapter } =
-        await import("@zcode/server/source-server/transportAdapter.js");
-      const adapter = createSourceServerTransportAdapter(input.target.kind);
-      try {
-        const probe = await adapter.probe(input.target, input.context);
-        const release = await resolveSourceServerReleaseAsset(
-          probe,
-          input.target,
-          await resolveSourceServerReleaseRuntimeOptions(),
-        );
-        await adapter.installOrUpdate(
-          input.target,
-          release,
-          input.context,
-          input.force ? { force: true } : {},
-        );
-      } finally {
-        adapter.dispose?.();
-      }
-      const descriptor = await windowRemoteConnectionRegistry.connect({
-        requestId: randomUUID(),
-        target: input.target,
-        remoteAssets: {},
-        confirmSourceServerInstall: true,
-      });
-      const sourceServerId = descriptor.sourceServerId;
-      const version = sourceServerId
-        ? windowRemoteConnectionRegistry.getOnlineSource(sourceServerId)?.serverVersion
-        : undefined;
-      return {
-        ...(sourceServerId ? { sourceServerId } : {}),
-        ...(version ? { version } : {}),
-      };
-    },
-    async disconnect(sourceServerId) {
-      await windowRemoteConnectionRegistry.disposeSource(sourceServerId);
-    },
-    isOnline(sourceServerId) {
-      return windowRemoteConnectionRegistry.getOnlineSource(sourceServerId) !== null;
-    },
-    currentVersion(sourceServerId) {
-      return windowRemoteConnectionRegistry.getOnlineSource(sourceServerId)?.serverVersion;
-    },
-  };
-  const management = createSourceServerManagementService({
-    directory,
-    runtime,
-    onBeforeSourceRemoved: async (sourceServerId) => {
-      // Source 删除只释放该 Source 的 Host attachment；不创建/启动 Agent 或第二个 Host。
-      windowHostAttachmentRegistry.detachSourceAttachments(sourceServerId);
-    },
-  });
-  services.register(ISourceServerManagementService, management);
-}
-
 function wireLocalResourceTelemetry(services: ServiceCollection): void {
   activeLocalResourceTelemetry?.dispose();
   activeLocalResourceTelemetry = registerHostServiceResourceTelemetry({
@@ -1711,140 +1849,6 @@ function disposeLocalResourceTelemetry(): void {
   } finally {
     activeLocalResourceTelemetry = null;
   }
-}
-
-const BOTS_BRIDGE_TOKEN_KEY = "bot:bridge:token";
-const BOTS_BRIDGE_RUNTIME_FILE = "bots-bridge.runtime.v2.json";
-const BOTS_BRIDGE_LEGACY_CONFIG_FILE = "bots-bridge.v2.json";
-const BOTS_BRIDGE_LEGACY_BINDINGS_FILE = "bots-bindings.v2.json";
-
-/**
- * v2.0 → v2.1 迁移：读一次旧桥接配置（enabled/allowedWorkspaces），
- * 随后把旧配置/绑定文件备份为 .bak。会话/绑定不迁移（见 spec 迁移边界）。
- */
-async function readLegacyBotsBridgeConfig(): Promise<{
-  enabled: boolean;
-  allowedWorkspaces: string[];
-} | null> {
-  const dir = getAppConfigDir();
-  let legacy: { enabled?: unknown; allowedWorkspaces?: unknown } | null = null;
-  try {
-    legacy = JSON.parse(await readFile(join(dir, BOTS_BRIDGE_LEGACY_CONFIG_FILE), "utf-8"));
-  } catch {
-    legacy = null;
-  }
-  for (const name of [BOTS_BRIDGE_LEGACY_CONFIG_FILE, BOTS_BRIDGE_LEGACY_BINDINGS_FILE]) {
-    await rename(join(dir, name), join(dir, `${name}.bak`)).catch(() => undefined);
-  }
-  if (!legacy) {
-    return null;
-  }
-  const allowedWorkspaces = Array.isArray(legacy.allowedWorkspaces)
-    ? legacy.allowedWorkspaces.filter(
-        (value): value is string => typeof value === "string" && value.trim().length > 0,
-      )
-    : [];
-  return {
-    enabled: legacy.enabled !== false,
-    allowedWorkspaces: allowedWorkspaces.length > 0 ? allowedWorkspaces : ["*"],
-  };
-}
-
-let activeBotsBridge: {
-  attachment: { dispose(): void };
-  handle: BotsBridgeServerHandle;
-} | null = null;
-
-/**
- * 启动 AstrBot 桥接：官方 BotsService 持业务状态，astrbotProvider 持传输。
- * inbound 帧走 handleProviderCallback("astrbot", ...)，outbound 由 provider 经 handle.transport 广播。
- * token 存 credential store；url/port/token/bindCode 另写 0600 运行时文件，方便插件配置。
- */
-async function startBotsBridge(services: ServiceCollection): Promise<void> {
-  const botsService = services.getOptional(IBotsService);
-  // 传输控制面走专用 getter，不经 ServiceCollection（否则会暴露到通用 RPC）。
-  const astrBotProvider = getAstrBotBridgeProvider(services);
-  if (!botsService || !astrBotProvider) {
-    return;
-  }
-  // 确保存在一个 astrbot BotConfig（首次启动时创建默认项）。
-  const legacy = await readLegacyBotsBridgeConfig();
-  let bot = (await botsService.getConfig()).bots.find((item) => item.provider === "astrbot");
-  if (!bot) {
-    bot = await botsService.saveBot({
-      bot: {
-        id: `astrbot-${randomUUID()}`,
-        name: "AstrBot",
-        provider: "astrbot",
-        enabled: legacy?.enabled ?? true,
-        allowedWorkspaces: legacy?.allowedWorkspaces ?? ["*"],
-        allowedCommands: { ...DEFAULT_BOT_COMMANDS },
-        currentOptions: {},
-        replyMode: DEFAULT_BOT_REPLY_GRANULARITY,
-      },
-    });
-  }
-  const botId = bot.id;
-  const credentials = services.getOptional(ICredentialService);
-  let token = credentials ? await credentials.load(BOTS_BRIDGE_TOKEN_KEY) : null;
-  if (!token) {
-    token = `${randomUUID()}${randomUUID()}`.replace(/-/gu, "");
-    if (credentials) {
-      await credentials.save(BOTS_BRIDGE_TOKEN_KEY, token);
-    }
-  }
-  const handle = await startBotsBridgeServer({
-    token,
-    service: {
-      isEnabled: async () =>
-        (await botsService.getConfig()).bots.some((item) => item.id === botId && item.enabled),
-      getWorkspaceCount: async () => (await botsService.listWorkspaceRefs()).length,
-      handleCommand: async (frame) => {
-        const bindingId = astrBotProvider.beginTurn(frame, botId);
-        try {
-          await botsService.handleProviderCallback("astrbot", { ...frame, zcodeBotId: botId });
-        } finally {
-          astrBotProvider.settleTurn(bindingId);
-        }
-      },
-      ackDeliveryByFrameId: (deliveryId) => astrBotProvider.ackDeliveryByFrameId(deliveryId),
-      resolveResume: (cursors) => astrBotProvider.resolveResume(cursors),
-      buildSnapshot: (bindingId) => astrBotProvider.buildSnapshot(bindingId),
-    },
-  });
-  const attachment = astrBotProvider.attachTransport(handle.transport);
-  activeBotsBridge = { attachment, handle };
-  // 还没有任何 bot 上下文时生成一次性绑定码，写进运行时文件供用户在聊天里 /bind。
-  const bindCode =
-    (await botsService.getBotStates()).length === 0
-      ? await botsService.createBindCode({ botId })
-      : null;
-  const dir = getAppConfigDir();
-  await mkdir(dir, { recursive: true });
-  await writeFile(
-    join(dir, BOTS_BRIDGE_RUNTIME_FILE),
-    `${JSON.stringify(
-      {
-        url: handle.url,
-        port: handle.port,
-        token,
-        ...(bindCode ? { bindCode: bindCode.code, bindCodeExpiresAt: bindCode.expiresAt } : {}),
-      },
-      null,
-      2,
-    )}\n`,
-    { encoding: "utf-8", mode: 0o600 },
-  );
-}
-
-async function disposeBotsBridge(): Promise<void> {
-  const current = activeBotsBridge;
-  activeBotsBridge = null;
-  if (!current) {
-    return;
-  }
-  current.attachment.dispose();
-  await current.handle.close().catch(() => undefined);
 }
 
 type ExposedServicePortHandle = {
@@ -1964,7 +1968,6 @@ function exposeServicesOnMessagePort(
   clientMode: ZCodeAgentV4ClientMode = "desktop-continuous",
   attachmentScope: WindowHostAttachmentScope = { kind: "local" },
   capabilities?: HostRemoteConnectionCapabilities,
-  attachmentGeneration = 1,
 ): ExposedServicePortHandle {
   const wrappedPort = wrapElectronPort(port);
   const protocol = new MessagePortProtocol(wrappedPort);
@@ -1972,29 +1975,7 @@ function exposeServicesOnMessagePort(
   // renderer 会立即发请求但 channel 还没注册，导致 "Unknown channel" 超时错误。
   // attach 模式复用已就绪服务，必须立即初始化新的 RPC MessagePort。
   logger.info(`creating ChannelServer (deferInit=${deferInit})`);
-  let disposed = false;
-  const assertAttachment = createMobileProjectDirectoryAttachmentAssertion({
-    registry: windowRemoteConnectionRegistry,
-    getActiveServices: () => activeServices,
-    services,
-    attachmentScope,
-    attachmentGeneration,
-    isDisposed: () => disposed,
-  });
-  // 只以本次 attachment 的 scoped services + 握手 capabilities 判断；不读取本地 activeServices。
-  const directoryAvailable = resolveMobileProjectDirectoryAvailability({
-    clientMode,
-    attachmentScope,
-    services,
-    capabilities,
-  });
-  const rawServer = new ChannelServer(
-    protocol,
-    "host",
-    1000,
-    deferInit,
-    directoryAvailable ? { mobileProjectDirectory: true } : {},
-  );
+  const rawServer = new ChannelServer(protocol, "host", 1000, deferInit);
   const loggedServer = new LoggingChannelServer(rawServer, logRpc);
   const server = new NetworkTelemetryChannelServer(loggedServer);
   const agentService = services.getOptional(IZCodeAgentService);
@@ -2021,50 +2002,11 @@ function exposeServicesOnMessagePort(
   if (taskService) {
     overrides.set(
       IZCodeTaskService.channelName,
-      clientMode === "web-remote-replayable" && agentService
-        ? guardReplayableTaskCreation({
-            tasks: createControllerRoutedTaskService(taskService, attachmentScope),
-            agent: agentService,
-            supported:
-              attachmentScope.kind === "local" || capabilities?.existingRuntimeAdmission === true,
-            localAdmission: attachmentScope.kind === "local",
-            inProcess: attachmentScope.kind === "local",
-            assertTarget: (target) => {
-              assertAttachment();
-              if (
-                attachmentScope.kind === "remote" &&
-                (target.workspaceIdentity !== attachmentScope.workspaceIdentity ||
-                  target.workspacePath !== attachmentScope.workspacePath ||
-                  target.remoteSessionId !== attachmentScope.remoteSessionId)
-              )
-                throw new Error("project.stale-attachment");
-              if (
-                attachmentScope.kind === "local" &&
-                (target.remoteSessionId ||
-                  (target.workspaceIdentity && isRemoteWorkspaceIdentity(target.workspaceIdentity)))
-              )
-                throw new Error("project.invalid-attachment");
-            },
-          })
-        : createControllerRoutedTaskService(taskService, attachmentScope),
+      createControllerRoutedTaskService(taskService, attachmentScope),
     );
   }
   if (connectionScope) {
-    overrides.set(
-      IZCodeAgentService.channelName,
-      clientMode === "web-remote-replayable"
-        ? new Proxy(connectionScope.service, {
-            get(target, property, receiver) {
-              if (property === "acquireExistingRuntime" || property === "createSession")
-                return () => {
-                  throw new Error("project.host-only-admission");
-                };
-              const value = Reflect.get(target, property, receiver) as unknown;
-              return typeof value === "function" ? value.bind(target) : value;
-            },
-          })
-        : connectionScope.service,
-    );
+    overrides.set(IZCodeAgentService.channelName, connectionScope.service);
   }
   const conversationShareService = services.getOptional(IConversationShareService);
   if (conversationShareService) {
@@ -2080,26 +2022,7 @@ function exposeServicesOnMessagePort(
     );
   }
   services.exposeOnChannelServer(server, overrides);
-  if (directoryAvailable) {
-    server.registerChannel(
-      IMobileProjectDirectoryService.channelName,
-      ProxyChannel.fromService(
-        createMobileProjectDirectoryService({
-          assertCurrent: assertAttachment,
-          owners: () =>
-            createMobileProjectDirectoryOwners({
-              assertAttachment,
-              attachmentScope,
-              attachmentGeneration,
-              attachmentServices: services,
-              attachmentCapabilities: capabilities,
-              localServices: activeServices,
-              registry: windowRemoteConnectionRegistry,
-            }),
-        }),
-      ),
-    );
-  }
+  let disposed = false;
   let flowUpdateChain = Promise.resolve();
   const forwardFlowState = (state: "saturated" | "drained" | "closed") => {
     if (!connectionScope) return Promise.resolve();
@@ -2154,13 +2077,6 @@ const windowHostAttachmentRegistry = createWindowHostAttachmentRegistry<
       }
       return { services: activeServices, generation: 1 };
     }
-    if (scope.kind === "source-settings") {
-      // Source 级设置只需已在线 Source 的既有连接；没有 workspace session 时不创建 Host。
-      return {
-        services: windowRemoteConnectionRegistry.resolveSourceScopedServices(scope.sourceServerId),
-        generation: 1,
-      };
-    }
     const session = windowRemoteConnectionRegistry.getSession(scope.remoteSessionId);
     if (!session) {
       throw new Error(`未找到远程 logical session，remoteSessionId=${scope.remoteSessionId}`);
@@ -2171,8 +2087,8 @@ const windowHostAttachmentRegistry = createWindowHostAttachmentRegistry<
       capabilities: windowRemoteConnectionRegistry.resolveScopedCapabilities(scope),
     };
   },
-  expose: ({ port, services, clientMode, scope, capabilities, generation }) =>
-    exposeServicesOnMessagePort(port, services, false, clientMode, scope, capabilities, generation),
+  expose: ({ port, services, clientMode, scope, capabilities }) =>
+    exposeServicesOnMessagePort(port, services, false, clientMode, scope, capabilities),
 });
 
 function logWindowHostTopology(reason: string): void {
@@ -2203,7 +2119,6 @@ async function disposeHostResources(reason: string): Promise<HostShutdownResult>
   disposeHostResourcesInFlight = (async () => {
     logger.info(`disposing host resources, reason=${reason}`);
 
-    pluginSandboxRegistrationBridge.dispose();
     stopHostNetworkTelemetry();
     hostSelfResourceTelemetry.stop();
     disposeLocalResourceTelemetry();
@@ -2213,8 +2128,11 @@ async function disposeHostResources(reason: string): Promise<HostShutdownResult>
       disposeCronRunSubscription(key);
     }
     cronAutomationRepo.close();
-
-    await disposeBotsBridge();
+    for (const key of Array.from(offPeakRunSubscriptions.keys())) {
+      disposeOffPeakRunSubscription(key);
+    }
+    disposeOffPeakRuntime();
+    offPeakTaskRepo.close();
 
     if (activeSessionRealtimePort) {
       activeSessionRealtimePort.dispose();
@@ -2253,6 +2171,7 @@ async function disposeHostResources(reason: string): Promise<HostShutdownResult>
         timedOutPhases: shutdownResult.timedOutPhases,
       });
     }
+    activeHostApiNetworkTransport = null;
     return shutdownResult;
   })();
 
@@ -2270,7 +2189,6 @@ function disposeHostResourcesBestEffort(reason: string): void {
   hasDisposedHostResources = true;
 
   logger.info(`disposing host resources, reason=${reason}`);
-  pluginSandboxRegistrationBridge.dispose();
   stopHostNetworkTelemetry();
   disposeLocalResourceTelemetry();
   disposeAttachedServicePorts();
@@ -2279,6 +2197,11 @@ function disposeHostResourcesBestEffort(reason: string): void {
     disposeCronRunSubscription(key);
   }
   cronAutomationRepo.close();
+  for (const key of Array.from(offPeakRunSubscriptions.keys())) {
+    disposeOffPeakRunSubscription(key);
+  }
+  disposeOffPeakRuntime();
+  offPeakTaskRepo.close();
   void windowRemoteConnectionRegistry.dispose();
 
   if (activeServices) {
@@ -2288,6 +2211,7 @@ function disposeHostResourcesBestEffort(reason: string): void {
       logger.error("failed to dispose local services:", error);
     } finally {
       activeServices = null;
+      activeHostApiNetworkTransport = null;
     }
   }
 
@@ -2362,12 +2286,40 @@ parentPort.on("message", async (e: Electron.MessageEvent) => {
     return;
   }
 
+  if (msg.type === HostMessageTypes.CuaPipFocusChanged) {
+    const service = activeServices?.getOptional(ICuaPipSessionService);
+    if (service) {
+      void service.publishFocus(msg.event);
+    } else {
+      // 取不到服务时过去静默丢弃，focus-changed 于是从链路上凭空消失
+      // （dev 实测 0 条，正式包同期 92 条）。补这条才能把「main 没发」与
+      // 「host 收到了但服务没注册」分开。
+      logger.warn("[cua-pip-session] focus event dropped: service unavailable");
+    }
+    return;
+  }
+
   if (msg.type === HostMessageTypes.ResourceUsageSnapshotRequest) {
     void hostResourceUsageResponder.handleRequest(msg);
     return;
   }
   if (msg.type === HostMessageTypes.ResourceUsageSnapshotCancel) {
     hostResourceUsageResponder.cancelRequest(msg.requestId);
+    return;
+  }
+
+  if (msg.type === HostMessageTypes.FeedbackLogArchiveResult) {
+    const pending = pendingFeedbackLogArchiveRequests.get(msg.requestId);
+    if (!pending) {
+      return;
+    }
+    pendingFeedbackLogArchiveRequests.delete(msg.requestId);
+    if (msg.ok && msg.path && typeof msg.size === "number") {
+      pending.onProgress?.({ processedBytes: msg.size, totalBytes: msg.size });
+      pending.resolve({ path: msg.path, size: msg.size });
+      return;
+    }
+    pending.reject(new Error(msg.error ?? "反馈日志归档创建失败"));
     return;
   }
 
@@ -2381,11 +2333,6 @@ parentPort.on("message", async (e: Electron.MessageEvent) => {
     } else {
       pending.reject(new Error(msg.error ?? "本地视频预览路径授权失败"));
     }
-    return;
-  }
-
-  if (msg.type === HostMessageTypes.PluginSandboxRegisterResult) {
-    pluginSandboxRegistrationBridge.accept(msg);
     return;
   }
 
@@ -2419,6 +2366,41 @@ parentPort.on("message", async (e: Electron.MessageEvent) => {
           ok: false,
           error: error instanceof Error ? error.message : String(error),
           failureKind: "transient",
+        });
+      }
+    })();
+    return;
+  }
+
+  if (msg.type === HostMessageTypes.OffPeakRun) {
+    if (databaseStartup?.coordinator.snapshot.phase !== "ready") {
+      parentPort.postMessage({
+        type: HostResponseTypes.OffPeakRunResult,
+        offPeakTaskId: msg.offPeakTaskId,
+        ok: false,
+        error: "Local database startup is not ready",
+        failureKind: "transient",
+      });
+      return;
+    }
+    void (async () => {
+      try {
+        const dispatchResult = await dispatchOffPeakRun(msg);
+        parentPort.postMessage({
+          type: HostResponseTypes.OffPeakRunResult,
+          offPeakTaskId: msg.offPeakTaskId,
+          ok: true,
+          ...dispatchResult,
+        });
+      } catch (error) {
+        parentPort.postMessage({
+          type: HostResponseTypes.OffPeakRunResult,
+          offPeakTaskId: msg.offPeakTaskId,
+          ok: false,
+          error: error instanceof Error ? error.message : String(error),
+          // 确定性模型/凭证配置错误重试不会自愈；交给 scheduler 转 failed，
+          // 未知及生命周期错误仍按 transient 保持原退避语义。
+          failureKind: error instanceof OffPeakPermanentDispatchError ? "permanent" : "transient",
         });
       }
     })();
@@ -2554,9 +2536,8 @@ parentPort.on("message", async (e: Electron.MessageEvent) => {
 
   if (msg.type === HostMessageTypes.ConnectRemoteWorkspace) {
     const workspacePath = msg.workspacePath ?? "/";
-    // Bug 原因：入口预造 transport identity 会把全新 Source context 误当成旧绑定。
-    // 只转发显式旧 hint；registry 在真实握手后决定 legacy 主 key 或新 canonical，旧 Server 仍按 transport 派生。
-    const workspaceIdentity = msg.workspaceIdentity;
+    const workspaceIdentity =
+      msg.workspaceIdentity ?? buildRemoteWorkspaceIdentity(workspacePath, msg.target);
     logger.info(
       `connecting window-scoped remote source, requestId=${msg.requestId}, target=${formatRemoteTargetForLog(msg.target)}`,
     );
@@ -2568,7 +2549,6 @@ parentPort.on("message", async (e: Electron.MessageEvent) => {
           remoteAssets: msg.remoteAssets,
           workspacePath,
           workspaceIdentity,
-          ...(msg.confirmSourceServerInstall ? { confirmSourceServerInstall: true } : {}),
         }),
       )
       .then(async (descriptor) => {
@@ -2648,8 +2628,6 @@ parentPort.on("message", async (e: Electron.MessageEvent) => {
         remoteSessionId: msg.remoteSessionId,
         workspacePath: msg.workspacePath,
         workspaceIdentity: msg.workspaceIdentity,
-        ...(msg.workspacePurpose ? { workspacePurpose: msg.workspacePurpose } : {}),
-        ...(msg.legacyRouteHint ? { legacyRouteHint: msg.legacyRouteHint } : {}),
       });
     } catch (error) {
       logger.warn(
@@ -2713,16 +2691,6 @@ parentPort.on("message", async (e: Electron.MessageEvent) => {
           error,
         );
       });
-    return;
-  }
-
-  if (
-    msg.type === HostMessageTypes.BotRemoteWorkspaceReconnectResult ||
-    msg.type === HostMessageTypes.BotRemoteWorkspaceConnectionStatusResult ||
-    msg.type === HostMessageTypes.BotRemoteWorkspaceRuntimePort
-  ) {
-    // Bugfix: Bot bridge 也监听 parentPort，main 回传的 runtime MessagePort 是给 Bot 作为
-    // 远端 RPC client 使用的。host 入口必须跳过这些控制消息，避免误把同一个端口注册成 ChannelServer。
     return;
   }
 
@@ -2793,8 +2761,6 @@ parentPort.on("message", async (e: Electron.MessageEvent) => {
     });
     databaseStartup = createHostDatabaseStartup({
       startupId: msg.databaseStartupId,
-      // 本地桌面持库 Host 的稳定身份；远程 Host 由它自己的 composition 注入。
-      hostId: "local",
       cwd: msg.agentSpawnFallbackCwd ?? process.cwd(),
       workingDirectories:
         msg.agentWarmupTargets?.map((target) => target.workspacePath) ??
@@ -2818,11 +2784,13 @@ parentPort.on("message", async (e: Electron.MessageEvent) => {
           `local database startup failed attempt=${databaseStartup?.coordinator.snapshot.attemptId}`,
           error,
         ),
-      onStorageWarning: (warning) => logger.warn("database migration backup skipped", warning),
       initializeServices: async () => {
         logger.info("initializing local services");
         activeSessionRealtimePort = createTaskRealtimeBridgeForHostInit(msg, parentPort);
-        const settingService = createSettingService();
+        // 旧 Team 补组织必须与网络代理读取共用同一个 Setting 实例及写队列。
+        // 只注入 service 会跳过默认装配分支，导致缺组织的升级用户永远无法恢复连接。
+        const { service: settingService, prepareLegacyAccountConnections } =
+          createSettingServiceWithMigrations();
         const hostApiNetworkTransport = createHostApiNetworkTransport(async () => {
           const settings = await settingService.get();
           return {
@@ -2838,11 +2806,12 @@ parentPort.on("message", async (e: Electron.MessageEvent) => {
             const initializedServices = createLocalServices({
               parentPort,
               settingService,
+              prepareLegacyAccountConnections,
               hostApiNetworkTransport,
               authorizeLocalMediaPreviewPath,
-              registerPluginSandbox: pluginSandboxRegistrationBridge.register,
               runtimeProcessEnvPatch: msg.runtimeProcessEnvPatch,
               agentRuntimeContext: {
+                getDeviceMid: () => msg.deviceMid,
                 runtimeSurface: "desktop_local_host",
               },
               serviceAuthorityMode: "desktop-local",
@@ -2850,6 +2819,11 @@ parentPort.on("message", async (e: Electron.MessageEvent) => {
               zcodeBuiltinProviderConfigFilePath: msg.zcodeBuiltinProviderConfigFilePath,
               processLifecycleReporter: runtimeProcessLifecycleReporter,
               taskRuntimeReporter: runtimeTaskReporter,
+              feedback: {
+                getDeviceMid: () => msg.deviceMid,
+                apiBaseUrl: msg.feedbackApiBase,
+                createFullLogArchive: createFullFeedbackLogArchiveViaMain,
+              },
               forwardSessionMessageSendRequested: (request) => {
                 parentPort?.postMessage({
                   type: HostResponseTypes.SessionMessageSendRequested,
@@ -2857,8 +2831,9 @@ parentPort.on("message", async (e: Electron.MessageEvent) => {
                 });
               },
               onAutomationManualRunRequested: dispatchManualAutomationRun,
-              // 动态工作流用户选择：本机设置是唯一权威，变化后推给本窗口在线远端 Host。
-              forwardDynamicWorkflowUserMode: forwardDynamicWorkflowUserModeToOnlineRemotes,
+              onOffPeakSchedulerWakeRequested: () => {
+                parentPort?.postMessage({ type: HostResponseTypes.OffPeakSchedulerWakeRequest });
+              },
               onProviderProvisioningSourceChanged: (trigger) => {
                 parentPort?.postMessage({
                   type: HostResponseTypes.ProviderProvisioningSourceChanged,
@@ -2871,37 +2846,9 @@ parentPort.on("message", async (e: Electron.MessageEvent) => {
               // CUA 顶部提示属于物理 Windows 桌面投影；非 Windows 和远端 authority 都不得上报。
               cuaOperationStateReporter:
                 process.platform === "win32" ? cuaOperationStateReporter : undefined,
-              // 本机 Host 只转接到已在线 Source 的既有 attachment：远端 Host 拥有项目 DB，
-              // 这里不创建第二个 Remote Host，也不为读树启动 Agent。
-              resolveProjectHostService: async (hostId) => {
-                const serverId = parseRemoteWorkspaceIdentity(
-                  buildRemoteHostWorkspaceIdentity(hostId, "/"),
-                )?.sourceServerId;
-                const registered = serverId
-                  ? windowRemoteConnectionRegistry.getOnlineSource(serverId)
-                  : null;
-                if (!serverId || !registered) {
-                  // 缺失即拒绝：路由到未连接/已断开的 Source 不能伪造离线项目树。
-                  throw new Error("project.host-offline");
-                }
-                const remoteServices = registered.services;
-                return resolveServerProjectService({
-                  serverId,
-                  virtualProjects: registered.virtualProjects,
-                  services: {
-                    ...(remoteServices.getOptional(IProjectService)
-                      ? { project: remoteServices.get(IProjectService) }
-                      : {}),
-                    system: remoteServices.get(ISystemService),
-                    file: remoteServices.get(IFileService),
-                    settings: remoteServices.get(ISettingService),
-                    tasks: remoteServices.get(IZCodeTaskService),
-                  },
-                });
-              },
             });
             activeServices = initializedServices;
-            registerSourceServerManagementService(initializedServices);
+            activeHostApiNetworkTransport = hostApiNetworkTransport;
             return initializedServices;
           },
         });
@@ -2916,9 +2863,6 @@ parentPort.on("message", async (e: Electron.MessageEvent) => {
           services.register(IZCodeTaskService, reportingZCodeTaskService);
         }
         wireLocalResourceTelemetry(services);
-        await startBotsBridge(services).catch((error) => {
-          logger.warn("start bots bridge failed", error);
-        });
         hasDisposedHostResources = false;
         disposeHostResourcesInFlight = null;
         const agentWarmupTargets =
@@ -2958,235 +2902,36 @@ parentPort.on("message", async (e: Electron.MessageEvent) => {
   }
 });
 
-interface SetupRemoteConnectionSourceOptions {
-  confirmSourceServerInstall?: boolean;
-  existingSourceServerId?: string;
-  /** 仅用户显式确认更新时传给 adapter；默认 false。 */
-  forceUpdate?: boolean;
-  signal?: AbortSignal;
-  compatibilityManifest?: CompatibilityManifest;
-  /** 连接/安装进度；管理服务与 UI 日志共用，不进入 RPC 数据流。 */
-  onLog?: (event: {
-    phase: string;
-    message: string;
-    progress?: number;
-    level?: "info" | "warn" | "error";
-  }) => void;
-  /** 测试/管理入口显式注入；生产默认按构建版本与 fork CDN 配置解析。 */
-  releaseOptions?: SourceServerReleaseResolverOptions;
-}
-
-/**
- * 发布来源必须是本仓 fork 的制品：版本取自构建信息，base URL 只来自显式 env/define。
- * 不把上游固定地址当权威；两者都缺失时 resolver 会显式失败，绝不静默回退。
- */
-async function resolveSourceServerReleaseRuntimeOptions(
-  requestedArtifactPolicy?: SourceServerArtifactPolicy,
-): Promise<SourceServerReleaseResolverOptions> {
-  const expectedVersion = ZCODE_VERSION;
-  const localCandidates = [
-    process.env["ZCODE_SOURCE_SERVER_RELEASE_DIR"]?.trim(),
-    join(process.cwd(), "packages", "desktop", "mock-cdn", "releases", expectedVersion),
-    join(process.cwd(), "mock-cdn", "releases", expectedVersion),
-    join(
-      process.cwd(),
-      "packages",
-      "desktop",
-      "bundled-remote-assets",
-      "releases",
-      expectedVersion,
-    ),
-  ].filter((candidate): candidate is string => Boolean(candidate));
-  let localReleaseDir: string | undefined;
-  for (const candidate of localCandidates) {
-    if (
-      await access(join(candidate, "source-server-release.json")).then(
-        () => true,
-        () => false,
-      )
-    ) {
-      localReleaseDir = candidate;
-      break;
-    }
-  }
-  const envBases = (process.env["ZCODE_SOURCE_SERVER_RELEASE_BASE_URL"] ?? "")
-    .split(",")
-    .map((value) => value.trim())
-    .filter(Boolean);
-  const cdnBase =
-    typeof __ZCODE_CDN_BASE_URL__ !== "undefined" ? __ZCODE_CDN_BASE_URL__.trim() : "";
-  const releaseBaseUrls =
-    envBases.length > 0
-      ? envBases
-      : cdnBase
-        ? [`${cdnBase.replace(/\/+$/u, "")}/releases/${expectedVersion}`]
-        : [];
-  const requestedPolicy =
-    requestedArtifactPolicy ?? process.env["ZCODE_SOURCE_SERVER_ARTIFACT_POLICY"];
-  const artifactPolicy =
-    requestedPolicy === "development-content-addressed" || requestedPolicy === "release-versioned"
-      ? requestedPolicy
-      : releaseBaseUrls.length > 0
-        ? "release-versioned"
-        : localReleaseDir
-          ? "development-content-addressed"
-          : "release-versioned";
-  return {
-    expectedVersion,
-    artifactPolicy,
-    ...(localReleaseDir ? { localReleaseDir } : {}),
-    ...(releaseBaseUrls.length > 0 ? { releaseBaseUrls } : {}),
-    cacheRoot: join(getAppConfigDir(), "cache", "source-server"),
-  };
-}
-
-function sourceServerAuthProofDigest(secret: string): string | undefined {
-  const trimmed = secret.trim();
-  if (!trimmed) return undefined;
-  // 只在内存中比较已鉴权证明；摘要不进 identity/snapshot/日志/持久化。
-  return createHash("sha256").update(trimmed).digest("hex");
-}
-
-/**
- * 直连 Source Server：HTTP Bearer info/capability + WS RPC。
- *
- * 只连接已运行的 server；未确认安装/升级时由 transport 层返回 typed 错误，
- * 不会上传 archive 或执行安装命令（本片不新增 Desktop Remote Host）。
- */
-async function setupServerRemoteConnection(
-  target: Extract<RemoteTarget, { kind: "server" }>,
-  options: SetupRemoteConnectionSourceOptions,
-): Promise<HostRemoteConnection> {
-  const { assertSourceServerHandshakeCompatible } =
-    await import("@zcode/server/source-server/connectSourceServer.js");
-  const connectionOptions = options.signal ? { signal: options.signal } : {};
-  const connection = await connectServerRemote(target, connectionOptions);
-  try {
-    // 兼容判定必须在发布连接前完成：不兼容即关闭，不把旧 Source 挂进 registry。
-    assertSourceServerHandshakeCompatible(
-      options.compatibilityManifest ?? ZCODE_COMPATIBILITY_MANIFEST,
-      connection.serverInfo,
-    );
-    const authProof = target.token ? sourceServerAuthProofDigest(target.token) : undefined;
-    return {
-      ...connection,
-      ...(authProof ? { sourceServerAuthProofDigest: authProof } : {}),
-    };
-  } catch (error) {
-    connection.dispose();
-    throw error;
-  }
-}
-
-/**
- * SSH/WSL/Docker 的生产路径：probe → 显式安装门 → 单 Duplex 握手。
- *
- * 未在向导确认安装/升级时，transport 只返回 typed required（零上传/零安装命令）；
- * 确认后才解析本仓 fork 的 release 并交给 adapter 安装。
- */
-async function setupTransportSourceConnection(
-  target: Exclude<RemoteTarget, { kind: "server" }>,
-  onDidRemoteClose: (exitCode: number) => void,
-  sourceOptions: SetupRemoteConnectionSourceOptions,
-): Promise<HostRemoteConnection> {
-  const [{ createSourceServerTransportAdapter }, connectModule] = await Promise.all([
-    import("@zcode/server/source-server/transportAdapter.js"),
-    import("@zcode/server/source-server/connectSourceServer.js"),
-  ]);
-  const { connectSourceServerTransport, assertSourceServerHandshakeCompatible } = connectModule;
-  const manifest = sourceOptions.compatibilityManifest ?? ZCODE_COMPATIBILITY_MANIFEST;
-  const adapter = createSourceServerTransportAdapter(target.kind);
-  const context = {
-    ...(sourceOptions.signal ? { signal: sourceOptions.signal } : {}),
-    ...(sourceOptions.onLog ? { onLog: sourceOptions.onLog } : {}),
-  };
-  let duplex: import("node:stream").Duplex | undefined;
-  try {
-    const probe = await adapter.probe(target, context);
-    let release;
-    const needsInstall = !probe.installed;
-    const needsUpgrade =
-      probe.installed && probe.installedVersion
-        ? (() => {
-            const result = evaluateSourceServerCompatibility(manifest, {
-              schemaVersion: 1,
-              productVersion: probe.installedVersion!,
-              minCompatibleVersion: probe.installedVersion!,
-            });
-            return !result.compatible && result.newerEndpoint === "controller";
-          })()
-        : false;
-    if ((needsInstall || needsUpgrade) && sourceOptions.confirmSourceServerInstall === true) {
-      release = await resolveSourceServerReleaseAsset(
-        probe,
-        target,
-        sourceOptions.releaseOptions ?? (await resolveSourceServerReleaseRuntimeOptions()),
-      );
-    }
-    const prepared = await connectSourceServerTransport({
-      adapter,
-      target,
-      context,
-      compatibilityManifest: manifest,
-      ...(sourceOptions.confirmSourceServerInstall ? { confirmSourceServerInstall: true } : {}),
-      ...(sourceOptions.forceUpdate ? { forceUpdate: true } : {}),
-      ...(release ? { release } : {}),
-    });
-    duplex = await prepared.openDuplex();
-    const authProof = sourceServerAuthProofDigest(prepared.ingress.ingressToken);
-    const connection = await connectServerRemoteOverDuplex({
-      ingressToken: prepared.ingress.ingressToken,
-      createConnection: () => duplex!,
-      onClose: () => onDidRemoteClose(0),
-    });
-    try {
-      assertSourceServerHandshakeCompatible(manifest, connection.serverInfo);
-    } catch (error) {
-      connection.dispose();
-      throw error;
-    }
-    // adapter 的 backend 仍持有 SSH/WSL/Docker tunnel，必须跟随连接生命周期释放；
-    // 提前 dispose 会拆掉 proxy-stdio 通道，导致已发布的 RPC 立即失效。
-    const disposeConnection = connection.dispose.bind(connection);
-    return Object.assign(connection, {
-      ...(authProof ? { sourceServerAuthProofDigest: authProof } : {}),
-      dispose() {
-        disposeConnection();
-        adapter.dispose?.();
-      },
-    });
-  } catch (error) {
-    duplex?.destroy();
-    adapter.dispose?.();
-    throw error;
-  }
-}
-
 async function setupRemoteConnection(
   target: RemoteTarget,
   remoteAssets: RemoteAssetDirs,
+  remoteAssetNetwork: RemoteAssetNetworkPort,
   remoteRuntimeNetwork: RemoteRuntimeNetworkOptions | undefined,
   onDidRemoteClose: (exitCode: number) => void,
   deployLockMode: DeployLockMode = "remote",
   signal?: AbortSignal,
-  sourceOptions: SetupRemoteConnectionSourceOptions = {},
 ): Promise<HostRemoteConnection> {
-  if (target.kind === "server") {
-    return await setupServerRemoteConnection(target, {
-      ...sourceOptions,
-      ...(signal ? { signal } : {}),
-    });
-  }
-  // SSH/WSL/Docker 走 R3 transport adapter：安装/升级必须先经显式确认，
-  // 不能再沿用旧的静默 deploy/connectRemote 路径。
-  void remoteRuntimeNetwork;
-  void deployLockMode;
-  const releaseOptions =
-    sourceOptions.releaseOptions ??
-    (await resolveSourceServerReleaseRuntimeOptions(remoteAssets.sourceServerArtifactPolicy));
-  return await setupTransportSourceConnection(target, onDidRemoteClose, {
-    ...sourceOptions,
-    releaseOptions,
-    ...(signal ? { signal } : {}),
+  // 延迟加载 remote backend，避免 local 模式下因 ssh2 依赖链进入 asar 后崩溃
+  const { createRemoteBackend, connectRemote, pickRemoteRuntimeEnv } =
+    await import("@zcode/server/remote");
+  const backend = await createRemoteBackend(target);
+  const connection = await connectRemote(backend, {
+    ...remoteAssets,
+    remoteAssetNetwork,
+    remoteRuntimeNetwork,
+    signal,
+    // SSH/Docker 远端 server 由 host process 单独启动，不能依赖桌面 main 的环境继承。
+    // 这里显式透传编译期版本，避免漏导入后生成裸 ZCODE_VERSION 引用导致 SSH 初始化直接 ReferenceError。
+    appVersion: ZCODE_VERSION,
+    // 远端 zcode-server/agent 是独立进程，不能继承 host 里的测试/生产 endpoint 选择。
+    // 这里只透传 server 侧白名单允许的公开环境变量，避免把 credential/token 带到远端机器。
+    remoteRuntimeEnv: pickRemoteRuntimeEnv(process.env),
+    assetInstallMode: target.kind === "ssh" ? target.assetInstallMode : undefined,
+    // SSH 由窗口级 registry 串行复用，其余 transport 仍保留远端 connector 自身锁。
+    deployLockMode,
+    onDidRemoteClose: ({ code }) => {
+      onDidRemoteClose(code);
+    },
   });
+  return { ...connection, backend };
 }

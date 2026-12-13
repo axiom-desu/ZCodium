@@ -1,6 +1,4 @@
-export interface ForceUpdateConfig {
-  minimalVersion: string;
-}
+import type { ForceUpdateConfig } from "./coding-plan-subscription.js";
 
 export interface ForceUpdateRequirement {
   currentVersion: string;

@@ -1,17 +1,30 @@
-import { DiagnosticRecordSchema } from "./diagnostics.js";
-import { z } from "zod";
 import { databaseStartupControlSchema, databaseStartupStateSchema } from "./database-startup.js";
-import { mcpAppInstanceSchema } from "./mcp-apps/instance.js";
+import {
+  sessionCreateTelemetrySchema,
+  automationSessionCreateTelemetrySchema,
+} from "./sessionCreateTelemetry.js";
 /* eslint-disable max-lines -- 运行时 schema 当前集中在共享包入口，外部 relay payload 校验加入后先保持单一导出面。 */
+import { z } from "zod";
+import { zcodeProcessDiagnosticSchema } from "./process-diagnostic.js";
 import { browserCommandSchema } from "./browser-use/commands.js";
 import { browserCommandResultSchema } from "./browser-use/result.js";
+import { REMOTE_ASSET_INSTALL_MODES } from "./remoteAssetInstallMode.js";
 import { PROCESS_RESOURCE_CLI_LANES } from "./processResourceTelemetry.js";
 import { isKnownRemoteResourcePackageId } from "./remoteResourcePackages.js";
 import { zcodeProviderSchema } from "./providers.js";
 import { zcodeAgentProviderSchema } from "./zcode-agent-policy.js";
 import { modelSelectionSchema } from "./model-selection.js";
-import { zcodeProcessDiagnosticSchema } from "./process-diagnostic.js";
 import { providerProvisioningTriggerSchema } from "./provider-provisioning.js";
+import {
+  zcodeMcpTelemetryEventSchema,
+  zcodeMcpResourceSamplesSchema,
+  zcodeToolExecResourceSchema,
+  zcodeProcessResourceSampleSchema,
+} from "./zcode-protocol/index.js";
+import { zcodeTaskModeSchema } from "./zcode-task-mode-schema.js";
+import { PROTOCOL_V4_LIMITS } from "./zcode-protocol-v4/core.js";
+import { errorAttributionSchema } from "./zcode-protocol-v4/snapshot.js";
+import { sessionWorkflowActivitySchema } from "./zcode-protocol-v4/sessions-index-workflow-activity.js";
 import {
   taskOwnerCommandDeliverySchema,
   taskOwnerCommandRequestSchema,
@@ -25,17 +38,10 @@ import {
   taskStreamMirrorPublishOpSchema,
   taskStreamMirrorTargetSchema,
 } from "./task-realtime-core.js";
-import { wslUserSchema } from "./wslUserValidation.js";
-import { sourceServerArtifactPolicySchema } from "./source-server/release.js";
-import { errorAttributionSchema } from "./zcode-protocol-v4/snapshot.js";
-import {
-  zcodeMcpResourceSamplesSchema,
-  zcodeMcpTelemetryEventSchema,
-  zcodeProcessResourceSampleSchema,
-  zcodeToolExecResourceSchema,
-} from "./zcode-protocol/index.js";
-import { zcodeTaskModeSchema } from "./zcode-task-mode-schema.js";
 
+export { WSL_USER_MAX_LENGTH, isValidWslUser, wslUserSchema } from "./wslUserValidation.js";
+export { zcodeTaskModeSchema } from "./zcode-task-mode-schema.js";
+import { wslUserSchema } from "./wslUserValidation.js";
 export {
   appSettingsOccupationEnum,
   appSettingsPatchSchema,
@@ -43,8 +49,6 @@ export {
   localeSchema,
   postUpdateReleaseNotesPayloadSchema,
 } from "./validationAppSettings.js";
-export { isValidWslUser, WSL_USER_MAX_LENGTH, wslUserSchema } from "./wslUserValidation.js";
-export { zcodeTaskModeSchema } from "./zcode-task-mode-schema.js";
 
 export function formatZodError(error: z.ZodError): string {
   return error.issues
@@ -70,6 +74,7 @@ export const sshConnectOptionsSchema = z.object({
   password: z.string().optional(),
   privateKeyPath: z.string().optional(),
   privateKeyPassphrase: z.string().optional(),
+  assetInstallMode: z.enum(REMOTE_ASSET_INSTALL_MODES).optional(),
   resourcePackages: z
     .object({
       selectedPackageIds: z.array(z.string().refine(isKnownRemoteResourcePackageId)).optional(),
@@ -88,21 +93,10 @@ export const dockerConnectOptionsSchema = z.object({
   container: nonEmptyStringSchema,
 });
 
-export const serverConnectOptionsSchema = z.object({
-  kind: z.literal("server"),
-  url: z.string().url(),
-  name: nonEmptyStringSchema.optional(),
-  // token 只允许存在于当前连接流程；持久化必须转换为 credential key。
-  token: z.string().optional(),
-  workspacePath: z.string().optional(),
-  serverId: nonEmptyStringSchema.optional(),
-});
-
 export const remoteTargetSchema = z.discriminatedUnion("kind", [
   sshConnectOptionsSchema,
   wslConnectOptionsSchema,
   dockerConnectOptionsSchema,
-  serverConnectOptionsSchema,
 ]);
 
 export const helloMessageSchema = z.object({
@@ -111,8 +105,6 @@ export const helloMessageSchema = z.object({
   platform: z.string(),
   arch: z.string(),
   pid: z.number().int(),
-  // 旧 server 不带此字段；只有声明能力才允许客户端创建 Project channel 代理。
-  capabilities: z.object({ virtualProjects: z.literal(true).optional() }).optional(),
 });
 
 export const helloAckMessageSchema = z.object({
@@ -128,10 +120,43 @@ export const rendererLogPayloadSchema = z.object({
 
 export const taskNotificationPayloadSchema = z.object({
   taskId: nonEmptyStringSchema,
-  status: z.enum(["completed", "failed", "permission_request", "elicitation_request"]),
+  status: z.enum([
+    "completed",
+    "failed",
+    "permission_request",
+    "elicitation_request",
+    "feedback_update",
+  ]),
   requestId: nonEmptyStringSchema.optional(),
   title: z.string(),
   body: z.string(),
+});
+
+export const telemetryRendererContextSchema = z.object({
+  clientTimezone: nonEmptyStringSchema,
+  clientLanguage: nonEmptyStringSchema,
+  screenResolution: nonEmptyStringSchema,
+});
+
+export const rendererTelemetryEventPayloadSchema = z.object({
+  context: telemetryRendererContextSchema,
+  elementName: nonEmptyStringSchema,
+  eventRegion: nonEmptyStringSchema,
+  eventType: nonEmptyStringSchema,
+  eventText: z.string().optional(),
+  eventExtraDetail: z.record(z.string(), z.string()),
+  userId: z.string().optional(),
+  talkId: z.string().optional(),
+  messageId: z.string().optional(),
+});
+
+export const armsCustomEventPayloadSchema = z.object({
+  name: nonEmptyStringSchema,
+  group: nonEmptyStringSchema,
+  value: z.number().finite().optional(),
+  properties: z
+    .record(z.string(), z.union([z.string(), z.number().finite(), z.boolean(), z.undefined()]))
+    .optional(),
 });
 
 export const broadcastMessageSchema = z.object({
@@ -141,9 +166,10 @@ export const broadcastMessageSchema = z.object({
 });
 
 export const remoteAssetDirsSchema = z.object({
-  bundledRemoteAssetsDir: z.string().optional(),
-  // Source Server 制品策略只影响安装制品定位，不改变 transport 行为。
-  sourceServerArtifactPolicy: sourceServerArtifactPolicySchema.optional(),
+  mockCdnDir: z.string().optional(),
+  remoteCdnBaseUrl: z.string().optional(),
+  remoteCdnBaseUrls: z.array(z.string()).optional(),
+  remoteCacheDir: z.string().optional(),
 });
 
 const hostAgentWarmupTargetSchema = z.object({
@@ -156,6 +182,8 @@ export const hostInitLocalMessageSchema = z.object({
   databaseStartupId: z.string().min(1).max(128).optional(),
   hostId: nonEmptyStringSchema.optional(),
   deliveryKind: taskRealtimeHostDeliveryKindSchema.optional(),
+  deviceMid: z.string().optional(),
+  feedbackApiBase: z.string().url().optional(),
   workspacePath: nonEmptyStringSchema.optional(),
   workspaceIdentity: nonEmptyStringSchema.optional(),
   agentWarmupTargets: z.array(hostAgentWarmupTargetSchema).max(3).optional(),
@@ -168,14 +196,10 @@ export const hostInitLocalMessageSchema = z.object({
 
 export const windowHostRemoteWorkspaceDescriptorSchema = z
   .object({
-    /** 本次请求直接复用的在线连接；只包含脱敏目标，不是 session 持久状态。 */
-    reusedConnectionTarget: remoteTargetSchema.optional(),
-    sourceServerId: nonEmptyStringSchema.optional(),
     remoteSessionId: nonEmptyStringSchema,
     target: remoteTargetSchema,
     workspacePath: nonEmptyStringSchema.optional(),
     workspaceIdentity: nonEmptyStringSchema.optional(),
-    workspacePurpose: z.enum(["project", "conversation"]).optional(),
     generation: z.number().int().positive(),
   })
   .strict();
@@ -185,17 +209,9 @@ export type WindowHostRemoteWorkspaceDescriptor = z.infer<
 
 export const windowHostAttachmentScopeSchema = z.discriminatedUnion("kind", [
   z.object({ kind: z.literal("local") }).strict(),
-  // Source 级设置/管理投影不需要 workspace session；仍然只解析已在线 Source。
-  z
-    .object({
-      kind: z.literal("source-settings"),
-      sourceServerId: nonEmptyStringSchema,
-    })
-    .strict(),
   z
     .object({
       kind: z.literal("remote"),
-      sourceServerId: nonEmptyStringSchema.optional(),
       remoteSessionId: nonEmptyStringSchema,
       workspacePath: nonEmptyStringSchema,
       workspaceIdentity: nonEmptyStringSchema,
@@ -212,8 +228,6 @@ export const hostConnectRemoteWorkspaceMessageSchema = z
     remoteAssets: remoteAssetDirsSchema,
     workspacePath: nonEmptyStringSchema.optional(),
     workspaceIdentity: nonEmptyStringSchema.optional(),
-    // 未确认时 Host 不得上传 archive 或执行安装命令，只返回 typed install/upgrade-required。
-    confirmSourceServerInstall: z.boolean().optional(),
   })
   .strict();
 
@@ -231,9 +245,6 @@ export const hostBindRemoteWorkspaceContextMessageSchema = z
     remoteSessionId: nonEmptyStringSchema,
     workspacePath: nonEmptyStringSchema,
     workspaceIdentity: nonEmptyStringSchema,
-    workspacePurpose: z.enum(["project", "conversation"]).optional(),
-    // Renderer 传入的 route identity 只能作兼容提示，权威 identity 由 Host 返回。
-    legacyRouteHint: nonEmptyStringSchema.optional(),
   })
   .strict();
 
@@ -311,29 +322,6 @@ export const hostTaskOwnerCommandResultMessageSchema = z.object({
   result: taskOwnerCommandResultSchema,
 });
 
-export const hostBotRemoteWorkspaceReconnectResultMessageSchema = z.object({
-  type: z.literal("bot-remote-workspace-reconnect-result"),
-  requestId: nonEmptyStringSchema,
-  ok: z.boolean(),
-  sessionId: nonEmptyStringSchema.optional(),
-  error: z.string().optional(),
-});
-
-export const hostBotRemoteWorkspaceConnectionStatusResultMessageSchema = z.object({
-  type: z.literal("bot-remote-workspace-connection-status-result"),
-  requestId: nonEmptyStringSchema,
-  ok: z.boolean(),
-  connected: z.boolean().optional(),
-  error: z.string().optional(),
-});
-
-export const hostBotRemoteWorkspaceRuntimePortMessageSchema = z.object({
-  type: z.literal("bot-remote-workspace-runtime-port"),
-  requestId: nonEmptyStringSchema,
-  ok: z.boolean(),
-  error: z.string().optional(),
-});
-
 export const sessionMessageRequestSchema = z.object({
   content: nonEmptyStringSchema,
   createdAt: nonEmptyStringSchema,
@@ -365,6 +353,15 @@ export const hostSessionMessageDeliveryResultMessageSchema = z.object({
   result: sessionMessageDeliveryResultSchema,
 });
 
+export const hostFeedbackLogArchiveResultMessageSchema = z.object({
+  type: z.literal("feedback-log-archive-result"),
+  requestId: nonEmptyStringSchema,
+  ok: z.boolean(),
+  path: z.string().optional(),
+  size: z.number().int().nonnegative().optional(),
+  error: z.string().optional(),
+});
+
 // main → host：定时任务到点派发。会话内 cron 带 targetTaskId 时直接 sendPrompt 到当前会话；
 // 历史未绑定任务才 fallback createTask + sendPrompt 建 session。
 export const hostCronRunMessageSchema = z.object({
@@ -377,6 +374,23 @@ export const hostCronRunMessageSchema = z.object({
   targetTaskId: nonEmptyStringSchema.optional(),
   modelSelection: modelSelectionSchema.optional(),
   mode: z.string().optional(),
+});
+
+// main → host：闲时任务派发（仿 cron-run，字段独立不复用）。首跑不带 conversationId/sessionId，
+// host createTask 新建 session；3h 续跑 / 中断恢复带上两者 resume 同一会话。
+// serverTicketId 供 idle plan 适配层注入 X-Off-Peak-Ticket-ID 请求头（run 作用域）。
+export const hostOffPeakRunMessageSchema = z.object({
+  type: z.literal("off-peak-run"),
+  offPeakTaskId: nonEmptyStringSchema,
+  workspacePath: nonEmptyStringSchema,
+  workspaceIdentity: z.string().optional(),
+  prompt: nonEmptyStringSchema,
+  // 权限四档映射现有 ZCodeTaskMode；与 cron-run 的 mode 同样按宽松 string 传输
+  permissionMode: nonEmptyStringSchema,
+  modelSelection: modelSelectionSchema,
+  conversationId: z.string().optional(),
+  sessionId: z.string().optional(),
+  serverTicketId: z.string().optional(),
 });
 
 // main → host：browser-use 命令执行结果（按 requestId 关联到 host 的 pending）。
@@ -392,37 +406,6 @@ export const hostLocalMediaPreviewPathAuthorizeResultMessageSchema = z
     requestId: nonEmptyStringSchema,
     ok: z.boolean(),
     path: nonEmptyStringSchema.optional(),
-    error: z.string().optional(),
-  })
-  .strict();
-
-/** main → host：插件 UI 沙箱登记结果（PluginSandboxRegisterResultPayload）。 */
-export const hostPluginSandboxRegisterResultMessageSchema = z
-  .object({
-    type: z.literal("plugin-sandbox-register-result"),
-    requestId: nonEmptyStringSchema,
-    ok: z.boolean(),
-    instance: mcpAppInstanceSchema.optional(),
-    sandboxId: nonEmptyStringSchema.optional(),
-    initId: z.number().int().nonnegative().optional(),
-    shellUrl: nonEmptyStringSchema.optional(),
-    partition: nonEmptyStringSchema.optional(),
-    // 登记时生效的呈现字段（资源级优先合并后的值），回 renderer 定初始高度 / 边框。
-    // Bugfix：这条 schema 是 strict 的——句柄多带一个未声明字段，整条回包会被 host 拒收，桥永远等不到句柄，
-    // 卡片卡在 preparing（2026-09-12 inline e2e 复现）。改 PluginSandboxHandle 必须同步这里。
-    resourceMeta: z
-      .object({
-        prefersBorder: z.boolean().optional(),
-        heightHint: z.number().int().positive().optional(),
-        minFrameHeight: z.number().int().positive().optional(),
-        showInline: z.boolean().optional(),
-        // 资源声明的浏览器权限随句柄回 renderer（进 hostContext.permissions）；与登记请求的 permissions 同一枚举。
-        permissions: z
-          .array(z.enum(["camera", "microphone", "geolocation", "clipboardWrite"]))
-          .optional(),
-      })
-      .strict()
-      .optional(),
     error: z.string().optional(),
   })
   .strict();
@@ -483,15 +466,13 @@ export const hostIncomingMessageSchema = z.discriminatedUnion("type", [
   hostTaskRunLeaseResultMessageSchema,
   hostTaskOwnerCommandDeliverMessageSchema,
   hostTaskOwnerCommandResultMessageSchema,
-  hostBotRemoteWorkspaceReconnectResultMessageSchema,
-  hostBotRemoteWorkspaceConnectionStatusResultMessageSchema,
-  hostBotRemoteWorkspaceRuntimePortMessageSchema,
   hostSessionMessageDeliverMessageSchema,
   hostSessionMessageDeliveryResultMessageSchema,
+  hostFeedbackLogArchiveResultMessageSchema,
   hostCronRunMessageSchema,
+  hostOffPeakRunMessageSchema,
   hostBrowserExecuteResultMessageSchema,
   hostLocalMediaPreviewPathAuthorizeResultMessageSchema,
-  hostPluginSandboxRegisterResultMessageSchema,
   hostCuaPipFocusChangedMessageSchema,
   hostProviderProvisioningExecuteMessageSchema,
 ]);
@@ -536,8 +517,7 @@ export const hostLogResponseSchema = z.object({
   type: z.literal("log"),
   level: z.enum(["info", "warn", "error"]),
   source: z.string(),
-  message: z.string().optional(),
-  args: z.array(z.unknown()).max(32).optional(),
+  message: z.string(),
 });
 
 export { zcodeProviderSchema };
@@ -551,6 +531,8 @@ export const hostAgentProcessSpawnedResponseSchema = z.object({
   pid: z.number().int().positive(),
   provider: zcodeProviderSchema,
   workspacePath: nonEmptyStringSchema,
+  command: z.string(),
+  args: z.array(z.string()),
   startedAt: z.number().int().nonnegative(),
   runtimeGeneration: z.number().int().positive().optional(),
   runtimeInstanceId: nonEmptyStringSchema.optional(),
@@ -563,6 +545,7 @@ export const hostAgentProcessReadyResponseSchema = z.object({
   lane: nonEmptyStringSchema.optional(),
   pid: z.number().int().positive(),
   provider: zcodeProviderSchema,
+  workspacePath: nonEmptyStringSchema,
   readyAt: z.number().int().nonnegative(),
   startupDurationMs: z.number().int().nonnegative(),
   runtimeGeneration: z.number().int().positive(),
@@ -576,6 +559,7 @@ export const hostAgentProcessExitedResponseSchema = z.object({
   lane: nonEmptyStringSchema.optional(),
   pid: z.number().int().positive(),
   provider: zcodeProviderSchema,
+  workspacePath: nonEmptyStringSchema,
   exitCode: z.number().int().nullable(),
   signal: z.string().nullable(),
   endedAt: z.number().int().nonnegative(),
@@ -587,6 +571,7 @@ export const hostAgentProcessExitedResponseSchema = z.object({
   runtimeInstanceId: nonEmptyStringSchema.optional(),
   uptimeMs: z.number().int().nonnegative(),
   stderrLineCount: z.number().int().nonnegative(),
+  stderrTail: z.array(z.string().max(1_100)).max(20).optional(),
 });
 
 export type HostAgentProcessExitedResponse = z.infer<typeof hostAgentProcessExitedResponseSchema>;
@@ -597,8 +582,13 @@ export const hostAgentProcessErrorResponseSchema = z.object({
   lane: nonEmptyStringSchema.optional(),
   pid: z.number().int().positive().nullable(),
   provider: zcodeProviderSchema,
-  errorCode: DiagnosticRecordSchema.shape.errorCode,
-  frames: zcodeProcessDiagnosticSchema.shape.frames,
+  workspacePath: nonEmptyStringSchema,
+  command: z.string(),
+  args: z.array(z.string()),
+  errorName: nonEmptyStringSchema,
+  errorCode: z.string().optional(),
+  errorMessage: z.string(),
+  errorStack: z.string().optional(),
   runtimeGeneration: z.number().int().positive(),
   runtimeInstanceId: nonEmptyStringSchema.optional(),
   occurredAt: z.number().int().nonnegative(),
@@ -612,6 +602,7 @@ export const hostAgentProcessExceptionResponseSchema = z
     lane: nonEmptyStringSchema.optional(),
     pid: z.number().int().positive(),
     provider: zcodeProviderSchema,
+    workspacePath: nonEmptyStringSchema,
     runtimeGeneration: z.number().int().positive(),
     runtimeInstanceId: nonEmptyStringSchema,
     diagnostic: zcodeProcessDiagnosticSchema,
@@ -634,8 +625,8 @@ export const agentLaneResourceSampleSchema = zcodeProcessResourceSampleSchema
   .strict();
 export type AgentLaneResourceSample = z.infer<typeof agentLaneResourceSampleSchema>;
 
-/** 业务环境路由key仅在owner内存用于隔离/去重，禁止复制进诊断记录。 */
-const resourceTelemetryEnvironmentKeySchema = z.string().min(1).max(8192);
+/** Host 仅传运行环境的 SHA-256 哈希，避免原始主机、用户或 URL 进入消息与日志。 */
+const resourceTelemetryEnvironmentKeySchema = z.string().regex(/^[a-f0-9]{64}$/);
 
 export const hostAgentResourceSampleResponseSchema = z
   .object({
@@ -715,6 +706,16 @@ export const hostMcpTelemetryResponseSchema = z
   .strict();
 export type HostMcpTelemetryResponse = z.infer<typeof hostMcpTelemetryResponseSchema>;
 
+export const hostSessionCreateTelemetryResponseSchema = z
+  .object({
+    type: z.literal("session-create-telemetry"),
+    event: automationSessionCreateTelemetrySchema,
+  })
+  .strict();
+export type HostSessionCreateTelemetryResponse = z.infer<
+  typeof hostSessionCreateTelemetryResponseSchema
+>;
+
 export const hostAgentRunningTaskCountChangedResponseSchema = z.object({
   type: z.literal("agent-running-task-count-changed"),
   runningTaskCount: z.number().int().nonnegative(),
@@ -789,30 +790,6 @@ export const hostTaskOwnerCommandResultResponseSchema = z.object({
   result: taskOwnerCommandResultSchema,
 });
 
-export const hostBotRemoteWorkspaceReconnectRequestResponseSchema = z.object({
-  type: z.literal("bot-remote-workspace-reconnect-request"),
-  requestId: nonEmptyStringSchema,
-  workspacePath: nonEmptyStringSchema,
-  workspaceIdentity: nonEmptyStringSchema,
-  target: remoteTargetSchema,
-});
-
-export const hostBotRemoteWorkspaceConnectionStatusRequestResponseSchema = z.object({
-  type: z.literal("bot-remote-workspace-connection-status-request"),
-  requestId: nonEmptyStringSchema,
-  workspacePath: nonEmptyStringSchema,
-  workspaceIdentity: nonEmptyStringSchema,
-  target: remoteTargetSchema,
-});
-
-export const hostBotRemoteWorkspaceRuntimePortRequestResponseSchema = z.object({
-  type: z.literal("bot-remote-workspace-runtime-port-request"),
-  requestId: nonEmptyStringSchema,
-  workspacePath: nonEmptyStringSchema,
-  workspaceIdentity: nonEmptyStringSchema,
-  target: remoteTargetSchema,
-});
-
 export const hostSessionMessageSendRequestedResponseSchema = z.object({
   type: z.literal("session-message-send-requested"),
   request: sessionMessageRequestSchema,
@@ -828,6 +805,12 @@ export const hostSessionMessageDeliverResultResponseSchema = z.object({
   result: sessionMessageDeliveryResultSchema,
 });
 
+export const hostFeedbackLogArchiveRequestResponseSchema = z.object({
+  type: z.literal("feedback-log-archive-request"),
+  requestId: nonEmptyStringSchema,
+  sourceDir: nonEmptyStringSchema,
+});
+
 // host → main：定时任务派发结果。ok=已成功创建 session 且 prompt 已发出。
 export const hostCronRunResultResponseSchema = z.object({
   type: z.literal("cron-run-result"),
@@ -839,10 +822,27 @@ export const hostCronRunResultResponseSchema = z.object({
   failureKind: z.enum(["transient", "permanent"]).optional(),
 });
 
+// host → main：闲时任务派发结果。ok=session 已确保存在且 prompt 已发出；迟到结果用 offPeakTaskId 兜底结算。
+export const hostOffPeakRunResultResponseSchema = z.object({
+  type: z.literal("off-peak-run-result"),
+  offPeakTaskId: nonEmptyStringSchema,
+  ok: z.boolean(),
+  conversationId: z.string().optional(),
+  sessionId: z.string().optional(),
+  error: z.string().optional(),
+  failureKind: z.enum(["transient", "permanent"]).optional(),
+});
+
 // host → main：manual run 落库后的 scheduler 唤醒请求；业务数据仍由 scheduler 从 sqlite 读取。
 export const hostCronSchedulerWakeRequestResponseSchema = z.object({
   type: z.literal("cron-scheduler-wake-request"),
   automationId: nonEmptyStringSchema,
+});
+
+// host → main：闲时任务 schedulable 翻转后的 scheduler 唤醒；业务数据仍由 scheduler 从 sqlite 读取。
+export const hostOffPeakSchedulerWakeRequestResponseSchema = z.object({
+  type: z.literal("off-peak-scheduler-wake-request"),
+  offPeakTaskId: z.string().optional(),
 });
 
 // host → main：执行一条 browser-use 命令（main 用 WebContentsView+CDP 执行）。
@@ -870,57 +870,6 @@ export const hostLocalMediaPreviewPathAuthorizeRequestResponseSchema = z
     path: nonEmptyStringSchema,
   })
   .strict();
-
-/** host → main：登记已校验的插件 UI HTML。 */
-export const hostPluginSandboxRegisterRequestResponseSchema = z
-  .object({
-    type: z.literal("plugin-sandbox-register-request"),
-    instance: mcpAppInstanceSchema,
-    requestId: nonEmptyStringSchema,
-    workspacePath: z.string().optional(),
-    workspaceIdentity: z.string().optional(),
-    ownerWebContentsId: z.number().int().nonnegative(),
-    sessionId: nonEmptyStringSchema,
-    contentKind: z.literal("gen-ui").optional(),
-    pluginId: nonEmptyStringSchema.optional(),
-    // 资源所属 MCP server 运行时名：沙箱 partition 按它派生。
-    serverName: nonEmptyStringSchema.optional(),
-    // 沙箱作用域 id（`tool:<toolCallId>` / `surface:<surfaceId>`），main 只当不透明字符串。
-    scopeId: nonEmptyStringSchema,
-    html: z.string(),
-    // MCP Apps 资源级 CSP 的四类域；与 mcp-apps 的 mcpToolUiCspSchema 同步。
-    csp: z
-      .object({
-        connectDomains: z.array(z.string()).optional(),
-        resourceDomains: z.array(z.string()).optional(),
-        frameDomains: z.array(z.string()).optional(),
-        baseUriDomains: z.array(z.string()).optional(),
-      })
-      .strict()
-      .optional(),
-    // 资源级 `_meta["zcode/csp"]` 放宽项；与 mcp-apps 的 mcpAppCspRelaxationsSchema 同步。
-    cspRelaxations: z
-      .object({ unsafeEval: z.boolean().optional(), wasmUnsafeEval: z.boolean().optional() })
-      .strict()
-      .optional(),
-    // 资源级 `_meta.ui.permissions`（规范四键）；与 mcp-apps 的 MCP_APPS_RESOURCE_PERMISSIONS 同步。
-    permissions: z
-      .array(z.enum(["camera", "microphone", "geolocation", "clipboardWrite"]))
-      .optional(),
-    prefersBorder: z.boolean().optional(),
-    // 资源级尺寸提示，main 原样放进句柄的 resourceMeta。strict schema：改 PluginSandboxRegisterRequestPayload 必须同步这里。
-    heightHint: z.number().int().positive().optional(),
-    minFrameHeight: z.number().int().positive().optional(),
-    showInline: z.boolean().optional(),
-  })
-  .strict()
-  .refine(
-    (value) =>
-      value.contentKind === "gen-ui"
-        ? !value.pluginId && !value.serverName && !value.permissions?.length
-        : Boolean(value.pluginId && value.serverName),
-    "Invalid sandbox provenance",
-  );
 
 export const networkObservationSchema = z.object({
   transport: z.enum(["http", "websocket", "rpc"]),
@@ -984,7 +933,6 @@ export type HostResourceUsageSnapshotResultResponse = z.infer<
 >;
 
 export const hostResponseMessageSchema = z.discriminatedUnion("type", [
-  z.object({ type: z.literal("safe-diagnostic"), record: DiagnosticRecordSchema }).strict(),
   z
     .object({ type: z.literal("database-startup-state"), state: databaseStartupStateSchema })
     .strict(),
@@ -1004,6 +952,7 @@ export const hostResponseMessageSchema = z.discriminatedUnion("type", [
   hostMcpTelemetryResponseSchema,
   hostMcpResourceSamplesResponseSchema,
   hostToolExecResourceResponseSchema,
+  hostSessionCreateTelemetryResponseSchema,
   hostAgentRunningTaskCountChangedResponseSchema,
   hostWorkspaceRunningTaskCountChangedResponseSchema,
   hostCuaOperationStateResponseSchema,
@@ -1017,20 +966,19 @@ export const hostResponseMessageSchema = z.discriminatedUnion("type", [
   hostTaskRunLeaseReleaseResponseSchema,
   hostTaskOwnerCommandRequestResponseSchema,
   hostTaskOwnerCommandResultResponseSchema,
-  hostBotRemoteWorkspaceReconnectRequestResponseSchema,
-  hostBotRemoteWorkspaceConnectionStatusRequestResponseSchema,
-  hostBotRemoteWorkspaceRuntimePortRequestResponseSchema,
   hostSessionMessageSendRequestedResponseSchema,
   hostSessionRouteAnnounceResponseSchema,
   hostSessionMessageDeliverResultResponseSchema,
+  hostFeedbackLogArchiveRequestResponseSchema,
   hostBrowserExecuteRequestResponseSchema,
   hostLocalMediaPreviewPathAuthorizeRequestResponseSchema,
-  hostPluginSandboxRegisterRequestResponseSchema,
   hostNetworkTelemetryBatchResponseSchema,
   hostProviderProvisioningSourceChangedResponseSchema,
   hostProviderProvisioningExecutionResultResponseSchema,
   hostCronRunResultResponseSchema,
+  hostOffPeakRunResultResponseSchema,
   hostCronSchedulerWakeRequestResponseSchema,
+  hostOffPeakSchedulerWakeRequestResponseSchema,
 ]);
 
 export const zcodeTaskPersistStatusSchema = z.enum(["running", "completed", "error"]);

@@ -87,12 +87,19 @@ export function parseSlashCommand(input: string): SlashCommand | null {
     };
   }
 
-  // `/workflow` 与 `/init` 同为 bootstrap 展开的内置 prompt 命令：这里只识别名字，
-  // 正文由 builtin-prompt-command.ts 生成；headless 下按 known 且非 expert/goal 走普通 prompt 路径。
-  if (rawName === "workflow") {
+  if (rawName === "login") {
     return {
       args,
-      name: "workflow",
+      name: "login",
+      rawName,
+      type: "known",
+    };
+  }
+
+  if (rawName === "logout") {
+    return {
+      args,
+      name: "logout",
       rawName,
       type: "known",
     };

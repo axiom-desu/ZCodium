@@ -32,21 +32,7 @@ export {
   type WorkflowProgram,
 } from "./compiler/compile.js";
 export { analyzeWorkflowScript, type AnalyzeResult } from "./analysis/analyze.js";
-export { collectSites, type SiteTable, type HoleSite } from "./analysis/sites.js";
-// 留白：id 键（名字的 FNV-1a 哈希）、编译规则 9012、补全服务的拼接与稳定性复核。
-export {
-  HOLE_SITE_ID_PATTERN,
-  holePrefixOf,
-  holeSiteId,
-  isHoleSiteId,
-} from "./analysis/hole-id.js";
-export { collectHoleDiagnostics, HOLE_CODE, HOLE_NAME_MAX_CHARS } from "./analysis/hole-sites.js";
-export {
-  checkSiteStability,
-  spliceHoleBody,
-  type SiteStability,
-  type SplicedHoleBody,
-} from "./analysis/hole-splice.js";
+export { collectSites, type SiteTable } from "./analysis/sites.js";
 export {
   collectWorldRunCommands,
   WORLD_RUN_LITERAL_CODE,
@@ -94,14 +80,11 @@ export {
   type ControlFlowGraph,
   type FlowEdge,
   type FlowEdgeKind,
-  type FlowHole,
   type FlowNode,
   type FlowNodeKind,
   type FlowPhase,
   type FlowVia,
 } from "./analysis/flow-graph.js";
-// 站点 → 出生阶段名（引擎戳）与 run 声明阶段表（含留白下标）：执行引擎 / 侧栏的唯一来源。
-export { collectPhaseNames, collectSitePhases } from "./analysis/site-phases.js";
 export {
   actorGraphToMermaid,
   causalityGraphToMermaid,
@@ -135,7 +118,6 @@ export {
   type CoreAskSite,
   type CoreFacts,
   type CoreFanoutSite,
-  type CoreHoleSite,
   type CoreSimpleSite,
   type CoreSites,
   type CoreTypes,
@@ -214,7 +196,6 @@ export {
   type EngineConfig,
   type ImportedActorCandidate,
   type ImportedAskEntry,
-  type ImportedInFlightAsk,
   type ImportedRunCache,
   type ImportedWorldEntry,
   type InstanceRef,
@@ -259,11 +240,4 @@ export {
   CONCURRENCY_INCREASE_STEP,
   type ConcurrencyControllerSnapshot,
   type ConcurrencyThrottleReason,
-} from "./engine/index.js";
-export {
-  HOLE_PROMPT_MAX_CHARS,
-  type FilledHole,
-  type FillHoleResult,
-  type HoleFill,
-  type OpenHole,
 } from "./engine/index.js";

@@ -3,7 +3,7 @@
   <head>
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-    <title>ZCodium</title>
+    <title>ZCode</title>
     <style>
       html,
       body,
@@ -13,44 +13,177 @@
         height: 100%;
       }
 
-      /* React bundle 执行前主窗口（透明/vibrancy）会先显示这一层。只留纯色底会让
-         "窗口已出现、屏幕上却没有任何品牌内容"的空档被放大。这里同时渲染一枚静态
-         ZCodium 标记：与 React 的 ZCodeStartupLogoBadge 共用同一枚 512 图标、同一
-         96px 尺寸与居中位置，React 首次 commit 后接管 #root，衔接时不跳动。
-
-         关键：`src` 必须是 HTML 解析期就存在的静态资源。样式与脚本都会在解析后执行，
-         而 bundle 下载/解析/执行正是我们要覆盖的空档；只有静态 src 才能让浏览器在
-         bundle 执行前就开始取图并绘制珊瑚。
-
-         图标放在 renderer 的 publicDir（`src/renderer/public/logo/icons/512x512.png`），
-         以根路径 `/logo/...` 引用：dev 由 Vite 直接 serve，生产由 Vite 拷贝进产物并
-         按 base 重写，不会依赖 transformIndexHtml 的顺序与缓存。 */
-      html {
-        background: #161616;
+      #root {
+        opacity: 0;
+        transition: opacity 0.16s ease;
       }
 
-      .zcode-startup-placeholder {
+      body.zcode-startup-ready #root {
+        opacity: 1;
+      }
+
+      #loading {
         position: fixed;
         inset: 0;
+        z-index: 2147483647;
         display: flex;
         align-items: center;
         justify-content: center;
+        transition: opacity 0.16s ease;
+      }
+
+      body.zcode-startup-ready #loading {
         pointer-events: none;
+        opacity: 0;
+      }
+
+      .startup-logo-shell {
+        position: relative;
+        display: flex;
+        width: 96px;
+        height: 96px;
+        align-items: center;
+        justify-content: center;
+        border-radius: 24px;
+        background: linear-gradient(180deg, #000000 0%, #151718 100%);
+        box-shadow:
+          0 20px 25px -5px rgb(0 0 0 / 0.2),
+          0 8px 10px -6px rgb(0 0 0 / 0.2);
+        transform: scale(0.72);
+        opacity: 0;
+        animation: startup-logo-pop 0.72s cubic-bezier(0.22, 1, 0.36, 1) forwards;
+        transform-origin: center;
+      }
+
+      .startup-logo-shell::before {
+        position: absolute;
+        inset: 0;
+        pointer-events: none;
+        content: "";
+        /* 启动 logo 壳是固定深色底，边框不能跟随浅色主题 token，否则首屏边框过重。*/
+        border: 1px solid rgba(255, 255, 255, 0.1);
+        border-radius: inherit;
+      }
+
+      .startup-logo {
+        width: 56px;
+        height: auto;
+        color: #ffffff;
+      }
+
+      @keyframes startup-logo-pop {
+        0% {
+          opacity: 0;
+          transform: scale(0.72);
+        }
+
+        38% {
+          opacity: 1;
+          transform: scale(1.045);
+        }
+
+        58% {
+          transform: scale(0.985);
+        }
+
+        76% {
+          transform: scale(1.008);
+        }
+
+        100% {
+          opacity: 1;
+          transform: scale(1);
+        }
+      }
+
+      @media (prefers-reduced-motion: reduce) {
+        .startup-logo-shell {
+          opacity: 1;
+          transform: scale(1);
+          animation: none;
+        }
       }
     </style>
   </head>
   <body>
-    <div id="root">
-      <div class="zcode-startup-placeholder" aria-hidden="true">
-        <!-- 与 ZCodeStartupLogoBadge 同图（仓库 public/logo/icons/512x512.png 的 renderer
-             public 副本）；改用根路径让 Vite 在 dev 与产物里都能稳定解析。 -->
-        <img src="/logo/icons/512x512.png" width="96" height="96" alt="" />
+    <div id="root"></div>
+    <div
+      id="loading"
+      class="[app-region:drag]"
+      role="status"
+      aria-busy="true"
+      aria-label="Loading..."
+    >
+      <div class="startup-logo-shell">
+        <svg
+          xmlns="http://www.w3.org/2000/svg"
+          width="118"
+          height="100"
+          fill="none"
+          viewBox="0 0 256 218"
+          class="startup-logo"
+          aria-hidden="true"
+        >
+          <path
+            fill="currentColor"
+            d="M134.4 0.130152L116.48 25.6022C113.665 29.5699 109.054 32.0019 104.064 32.0019H6.3999V0C6.3999 0.130149 134.4 0.130152 134.4 0.130152Z"
+          />
+          <path fill="currentColor" d="M256 0.130127L102.401 217.732H0L153.599 0.130127H256Z" />
+          <path
+            fill="currentColor"
+            d="M121.601 217.732L139.65 192.134C142.465 188.166 147.076 185.734 152.067 185.734H249.604V217.736H121.601V217.732Z"
+          />
+        </svg>
       </div>
     </div>
-    <script>
-      // 更新状态窗口复用本 HTML，但它本身是轻量弹窗，不应出现启动标记。
-      if (new URLSearchParams(window.location.search).get("windowKind") === "update-status") {
-        document.querySelector(".zcode-startup-placeholder")?.remove();
+    <script type="module">
+      const startupLogoShell = document.querySelector(".startup-logo-shell");
+      const startupLoading = document.getElementById("loading");
+      const isUpdateStatusWindow =
+        new URLSearchParams(window.location.search).get("windowKind") === "update-status";
+      const reduceMotion = window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+      let finished = false;
+      let animationDone = false;
+      let reactReady = false;
+
+      // 主入口不能依赖动画结束后的动态 import；一旦导入路径在 Electron/Vite 下失败，
+      // 页面会永久停在 HTML loading。这里让主入口静态加载，只把启动壳作为动画遮罩延迟移除。
+      const tryFinishStartupAnimation = () => {
+        if (finished || !animationDone || !reactReady) return;
+        finished = true;
+        document.body.classList.add("zcode-startup-ready");
+        window.setTimeout(() => startupLoading?.remove(), 500);
+      };
+
+      const markAnimationDone = () => {
+        animationDone = true;
+        tryFinishStartupAnimation();
+      };
+
+      const markReactReady = () => {
+        reactReady = true;
+        tryFinishStartupAnimation();
+      };
+
+      if (isUpdateStatusWindow) {
+        // 更新状态窗口本身就是一个轻量弹窗，复用主入口 HTML 时不应再显示启动壳。
+        // 否则透明独立窗口里的启动 logo 会短暂或持续盖在更新按钮上，看起来像弹窗 UI 异常。
+        finished = true;
+        document.body.classList.add("zcode-startup-ready");
+        startupLoading?.remove();
+      } else {
+        window.addEventListener("zcode-react-startup-ready", markReactReady, { once: true });
+      }
+
+      if (isUpdateStatusWindow || reduceMotion || !startupLogoShell) {
+        markAnimationDone();
+      } else {
+        startupLogoShell.addEventListener("animationend", markAnimationDone, { once: true });
+        window.setTimeout(markAnimationDone, 1000);
+      }
+
+      if (!isUpdateStatusWindow) {
+        window.setTimeout(markReactReady, 3000);
       }
     </script>
     <script type="module" src="./src/main.tsx"></script>

@@ -127,7 +127,7 @@ const WorkflowRunContent = memo(function WorkflowRunContent({
   const graph = useMemo<WorkflowCausalityGraphData | undefined>(
     () =>
       resolveWorkflowRunGraph(
-        buildWorkflowGraphByToolCallId(snapshot?.rows.window, snapshot?.workflowRuns?.runs),
+        buildWorkflowGraphByToolCallId(snapshot?.rows.window),
         tab.toolCallId,
         snapshot?.workflowRuns?.runs,
       ),

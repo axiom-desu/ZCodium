@@ -1,4 +1,3 @@
-import { measureOperation } from "@/lib/diagnostics/operations.js";
 /**
  * useSettingService —— 设置服务 hooks
  */
@@ -107,7 +106,7 @@ async function refreshSettingsStore(settingService: ISettingService | undefined)
 
 /** 获取和更新应用设置 */
 export function useSettings() {
-  const { botsService, broadcastService, settingService, zcodeAgentService } = useServices();
+  const { broadcastService, settingService, zcodeAgentService } = useServices();
   const platform = usePlatform();
   const settingsStore = getSettingsStore(settingService);
   const [snapshot, setSnapshot] = useState<SettingsSnapshot>(settingsStore.snapshot);
@@ -140,18 +139,23 @@ export function useSettings() {
 
   const update = useCallback(
     async (patch: Partial<AppSettings>) => {
-      await measureOperation("settings", () => settingService.update(patch));
+      await settingService.update(patch);
       platform.syncAppSettings?.(patch);
       await refresh();
-      if (typeof patch.askUserQuestionAutoResolutionEnabled === "boolean") {
+      if (
+        typeof patch.askUserQuestionAutoResolutionEnabled === "boolean" ||
+        typeof patch.modelIoFullRetentionEnabled === "boolean"
+      ) {
         const preferences = {
           askUserQuestionAutoResolutionEnabled:
             patch.askUserQuestionAutoResolutionEnabled ??
             settingsStore.snapshot.settings?.askUserQuestionAutoResolutionEnabled !== false,
+          modelIoFullRetentionEnabled:
+            patch.modelIoFullRetentionEnabled ??
+            settingsStore.snapshot.settings?.modelIoFullRetentionEnabled === true,
         };
         const syncResults = await Promise.allSettled([
           zcodeAgentService.syncAppRuntimePreferences(preferences),
-          botsService.syncAppRuntimePreferences(preferences),
         ]);
         const syncError = syncResults.find(
           (result): result is PromiseRejectedResult => result.status === "rejected",
@@ -165,15 +169,7 @@ export function useSettings() {
         }
       }
     },
-    [
-      botsService,
-      broadcastService,
-      settingService,
-      settingsStore,
-      zcodeAgentService,
-      platform,
-      refresh,
-    ],
+    [broadcastService, settingService, settingsStore, zcodeAgentService, platform, refresh],
   );
 
   return {

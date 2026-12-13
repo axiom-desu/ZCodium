@@ -1,9 +1,12 @@
 import { access, readFile, mkdir, rename } from "node:fs/promises";
 import { join } from "node:path";
 import { homedir } from "node:os";
-import type { AppSettings } from "@zcode/shared";
+import type {
+  AppSettings,
+  ProviderFamilyDomain,
+  ProviderFamilyConnectionSelectionSettings,
+} from "@zcode/shared";
 import {
-  ZCODE_USER_DATA_DIR_NAME,
   appSettingsPatchSchema,
   appSettingsSchema,
   formatLogPrefix,
@@ -15,7 +18,6 @@ import { copyDataDirectory, getDataBaseDir, validateDataBaseDirTarget } from "..
 import { isEffectiveDevelopmentNodeEnv } from "../runtime-tools/nodeEnv.js";
 import { maybeThrowInjectedFsFault } from "../fs/fsFaultInjection.js";
 import { atomicWriteText } from "../fs/atomicFileUtils.js";
-import { withFileLock } from "@zcode/shared/node";
 import { withSettingsWriteQueueTimeout } from "./settingsWriteQueue.js";
 import {
   migrateLegacyAccountConnectionSettings,
@@ -23,6 +25,7 @@ import {
   readLegacyAccountConnectionSettingsFile,
   readIncompleteLegacyTeamConnections,
   retainLegacyAccountConnectionFields,
+  type LegacyTeamConnection,
 } from "#src/setting/legacyAccountConnectionSettings.js";
 const MAX_RECENT_PROJECTS = 10;
 const DEFAULT_PROJECT_NAME = "ZCodeProject";
@@ -50,7 +53,7 @@ function resolveUserHomeDir() {
 }
 
 function getSettingsDir() {
-  return join(resolveUserHomeDir(), ZCODE_USER_DATA_DIR_NAME, "v2");
+  return join(resolveUserHomeDir(), ".zcode", "v2");
 }
 
 function getSettingsFile() {
@@ -101,10 +104,7 @@ function shouldPersistSettingsMigrations(rawValue: unknown): boolean {
     (needsLegacyAccountConnectionMigration(rawValue) &&
       readIncompleteLegacyTeamConnections(rawValue).length === 0) ||
     raw.closeToTrayOnWindowsMigrationInitialized !== true ||
-    raw.messageStreamShowReasoningMigrationInitialized !== true ||
-    // 自动归档重置迁移：首读在内存里关掉旧开关后必须落盘，否则用户重新开启后
-    // 下一次启动又会因为磁盘上仍缺标记而再关一次。
-    raw.taskAutoArchiveResetVersion !== 1
+    raw.messageStreamShowReasoningMigrationInitialized !== true
   );
 }
 
@@ -206,14 +206,12 @@ async function writeSettings(
   const raw = await readLegacyAccountConnectionSettingsFile(settingsFile);
   const rollbackFields = retainLegacyAccountConnectionFields(raw);
   const persisted = { ...rollbackFields, ...settings };
-  // 旧 Team 缺少组织信息，schema 的默认 {} 不是用户的新选择。
-  // 联网补全已移除；普通偏好保存仍保留原字段，不伪造或覆盖历史连接。
+  // 旧 Team 尚待 OAuth 补组织时，schema 的默认 {} 不是用户的新选择。
+  // 普通偏好保存必须保留新字段缺席；只有迁移提交或用户显式选连接才结束旧导入。
   if (!commitAccountSelection && readIncompleteLegacyTeamConnections(raw).length > 0) {
     delete persisted.providerFamilyConnectionSelections;
   }
   await atomicWriteText(settingsFile, JSON.stringify(persisted, null, 2), {
-    // 调用方 withFileLock 已持有 setting.json 的跨进程锁，这里再加锁会自我等待到超时。
-    useFileLock: false,
     beforeRename: () => {
       if (!shouldCommit()) {
         // 提交前超时的旧写只能清理临时文件，不能晚到 rename 覆盖新语言偏好。
@@ -231,6 +229,16 @@ async function writeSettings(
 }
 
 export function createSettingService(): ISettingService {
+  return createSettingServiceWithMigrations().service;
+}
+
+/** Host 私有迁移入口，不加入 Setting RPC；普通 get/update 从不等待 OAuth 查询。 */
+export function createSettingServiceWithMigrations(): {
+  service: ISettingService;
+  prepareLegacyAccountConnections: (
+    resolveOrganization: (connection: LegacyTeamConnection) => Promise<string | null>,
+  ) => Promise<readonly ProviderFamilyDomain[]>;
+} {
   let updateQueue = Promise.resolve();
   let commitQueue = Promise.resolve();
   let writeQueueGeneration = 0;
@@ -247,19 +255,13 @@ export function createSettingService(): ISettingService {
     const runCurrentUpdate = () => {
       const currentGeneration = ++writeQueueGeneration;
       const shouldCommit = () => currentGeneration === writeQueueGeneration;
-      // Bug 原因：Main 与各窗口 Host 各有一个 setting service，原先的跨进程锁只覆盖临时文件写入和
-      // rename，两个进程会各自读到旧快照再整文件写回，后写的一方抹掉前者刚保存的字段。
-      // 修复依据：与 credentialService 相同，让跨进程锁覆盖读取、合并和原子替换的全过程。
-      // 进程内仍走原有 updateQueue 串行，锁只负责跨进程。
-      return withFileLock(getSettingsFile(), () =>
-        withSettingsWriteQueueTimeout(
-          (enterCommitPhase) => runUpdate(shouldCommit, enterCommitPhase),
-          () => {
-            if (writeQueueGeneration === currentGeneration) {
-              writeQueueGeneration += 1;
-            }
-          },
-        ),
+      return withSettingsWriteQueueTimeout(
+        (enterCommitPhase) => runUpdate(shouldCommit, enterCommitPhase),
+        () => {
+          if (writeQueueGeneration === currentGeneration) {
+            writeQueueGeneration += 1;
+          }
+        },
       );
     };
     const queued = updateQueue.then(
@@ -339,7 +341,7 @@ export function createSettingService(): ISettingService {
       const targetBaseDir = newDir?.trim() || homedir();
       const validation = validateDataBaseDirTarget(targetBaseDir);
       if (!validation.ok) {
-        // Windows 安装目录由安装器/自动更新管理，把 .zcodium/v2 放进去可能在升级时被覆盖。
+        // Windows 安装目录由安装器/自动更新管理，把 .zcode/v2 放进去可能在升级时被覆盖。
         // 迁移前在 service 层拦截，避免 UI 入口变化或 RPC 调用绕过前端判断。
         const error = new Error(`${validation.code}: ${validation.forbiddenDir}`);
         (error as Error & { code: string }).code = validation.code;
@@ -374,5 +376,73 @@ export function createSettingService(): ISettingService {
     },
   };
 
-  return service;
+  let inFlight: Promise<readonly ProviderFamilyDomain[]> | null = null;
+  let migrationComplete = false;
+  return {
+    service,
+    prepareLegacyAccountConnections(resolveOrganization) {
+      // 已完成导入后不让每次请求鉴权重复读迁移文件。恢复旧备份需要重启 Host。
+      if (migrationComplete) return Promise.resolve([]);
+      if (inFlight) return inFlight;
+      const run = async (): Promise<readonly ProviderFamilyDomain[]> => {
+        await service.get();
+        const original = await readLegacyAccountConnectionSettingsFile(getSettingsFile());
+        const incomplete = readIncompleteLegacyTeamConnections(original);
+        if (incomplete.length === 0) return [];
+        // 网络在写队列外：代理设置读取及用户操作均可继续，不形成 get -> HTTP -> get 循环。
+        const resolved = await Promise.all(
+          incomplete.map(async (connection) => ({
+            ...connection,
+            organizationId: await resolveOrganization(connection).catch(() => null),
+          })),
+        );
+        await enqueueSettingsWrite(async (shouldCommit, enterCommitPhase) => {
+          const latest = await readLegacyAccountConnectionSettingsFile(getSettingsFile());
+          // 只核对迁移输入，不因普通语言/窗口设置变化丢失合法结果，也不覆盖用户新账号意图。
+          if (
+            Object.hasOwn(latest, "providerFamilyConnectionSelections") ||
+            latest.providerFamilyDomain !== original.providerFamilyDomain ||
+            JSON.stringify(retainLegacyAccountConnectionFields(latest)) !==
+              JSON.stringify(retainLegacyAccountConnectionFields(original))
+          )
+            return;
+          if (resolved.some((entry) => !entry.organizationId?.trim())) return;
+          const migrated = appSettingsSchema.parse(migrateLegacyAccountConnectionSettings(latest));
+          const selections: ProviderFamilyConnectionSelectionSettings = {
+            ...migrated.providerFamilyConnectionSelections,
+          };
+          for (const { family, productId, projectId, organizationId } of resolved) {
+            selections[family] = {
+              kind: "team-coding-plan",
+              productId,
+              projectId,
+              organizationId: organizationId!.trim(),
+            };
+          }
+          await writeSettings(
+            { ...migrated, providerFamilyConnectionSelections: selections },
+            shouldCommit,
+            runSettingsCommit,
+            enterCommitPhase,
+            true,
+          );
+        });
+        return readIncompleteLegacyTeamConnections(
+          await readLegacyAccountConnectionSettingsFile(getSettingsFile()),
+        ).map((entry) => entry.family);
+      };
+      const pending = run();
+      inFlight = pending;
+      void pending.then(
+        (unresolved) => {
+          migrationComplete = unresolved.length === 0;
+          if (inFlight === pending) inFlight = null;
+        },
+        () => {
+          if (inFlight === pending) inFlight = null;
+        },
+      );
+      return pending;
+    },
+  };
 }

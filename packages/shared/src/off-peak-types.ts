@@ -28,7 +28,13 @@ export function isOffPeakTerminalStatus(
   return (OFF_PEAK_TERMINAL_STATUSES as readonly string[]).includes(status);
 }
 
-/** 历史闲时会话错误的本地展示标记；不触发续跑或票据请求。 */
+/**
+ * 票据不可用（服务端 400/3102：active 3h 到期 / ready 5min 废票 / settled / 非本人）的
+ * 稳定错误标记。zcode-cli 适配层把该业务码分类为不可重试失败并在错误消息里嵌入本标记；
+ * host 终态回写据此改走"同 task_id 重新取号 → resume 续跑"而非落 failed。
+ * 跨进程只能靠错误文本传递，标记必须全链路唯一且稳定，勿改；与
+ * apps/zcode-cli/packages/adapters/src/model/offpeak-retry.ts 的同名常量跨包同值。
+ */
 export const OFF_PEAK_TICKET_EXPIRED_MARKER = "off-peak-ticket-expired";
 
 /** Off-Peak Provider 与当前账号 Family 同身份；任务保存精确选择，不跨 Family 静默迁移。 */
@@ -195,6 +201,7 @@ export type OffPeakTaskCreateErrorCategory =
 
 /**
  * 创建 RPC 的判别联合。失败只保留稳定分类/业务码，禁止把 raw error 或响应体带过 RPC。
+ * providerName 已在 Host 侧收窄为显式安全 hostname，不允许传完整 URL。
  */
 export type OffPeakTaskCreateResult =
   | {
@@ -202,10 +209,12 @@ export type OffPeakTaskCreateResult =
       task: ZCodeOffPeakTask;
       ticketInitialState: OffPeakTaskTicketInitialState;
       queuePosition?: number;
+      providerName: string;
     }
   | {
       ok: false;
       failureStage: OffPeakTaskCreateFailureStage;
       errorCategory: OffPeakTaskCreateErrorCategory;
       errorCode: string;
+      providerName: string;
     };

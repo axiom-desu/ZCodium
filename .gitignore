@@ -31,9 +31,6 @@ coverage/
 z-work/
 openclaw/
 .run-logs/
-# 本地执行器（如 CLI 调试运行）直接落盘的 logs/ 日志目录，纯运行时产物；
-# 不忽略会让 git status 长期出现未跟踪项，也会被 oxfmt/oxlint 的目录扫描带进来。
-logs/
 .worktrees/
 packages/stream-animate/dist-server/
 packages/stream-animate/.stream-animate-data/
@@ -72,33 +69,3 @@ packages/desktop/.e2e-artifacts/
 packages/desktop/.e2e-cache/
 packages/desktop/.e2e-network-capture/
 .zcode-runtime/
-
-# 本地克隆的 AstrBot 插件仓库，仅作参考，不随主仓库入库。
-/astrbot-zcodium-plugin/
-
-# 手动复制到仓库根的桌面安装包（真正的产物在 CI artifact / GitHub Release，
-# 这里只是本地测试下载或构建后顺手丢进来的，体积大且可再生产。
-/ZCode-*.deb
-/ZCode-*.dmg
-/ZCode-*.exe
-/ZCode-*.AppImage
-/ZCode-*.rpm
-/ZCode-*.pkg.tar.zst
-/ZCodium-*.deb
-/ZCodium-*.dmg
-/ZCodium-*.exe
-/ZCodium-*.AppImage
-/ZCodium-*.rpm
-/ZCodium-*.pkg.tar.zst
-
-packages/desktop/bundled-remote-assets/
-
-# 官方上游（zai-org/ZCode）构建的安装包，下载到本地仅作对比参考；与本站产物
-# （ZCodium-*）的命名和内容均不同，体积大且可随时重新下载，不随主仓库入库。
-/official-builds/
-
-# 误落仓库根的 favicon（真实资源在各包的 public/material-icons/ 下），不随主仓库入库。
-/favicon.svg
-
-# Rust CLI runtime
-/apps/zcode-cli-rust/target/

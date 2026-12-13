@@ -1,41 +1,42 @@
 /* eslint-disable max-lines -- desktop runtime/env 解析需要集中维护 main/host/remote assets 的启动边界，拆分会扩大远程连接回归面。 */
-import { existsSync, readFileSync, renameSync } from "node:fs";
+import { existsSync, readFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { join, resolve, win32 } from "node:path";
 import type { ConnectOptions } from "@zcode/server/remote";
 import { listSSHConfigAliasesFromLocalConfig } from "@zcode/services/node";
+import { DEV_HELPER_APP_NAME, HELPER_APP_NAME } from "@zcode/zcode-cua/broker/helperConstants";
 import {
-  ZCODE_AGENT_RUNTIME,
   ZCODE_APP_VERSION_ENV,
+  ZCODE_AGENT_RUNTIME,
   ZCODE_DYNAMIC_WORKFLOW_MODE_ENV,
   ZCODE_ENV,
   ZCODE_PRODUCT_FLAVOR,
   ZCODE_RUNTIME_ENV_KEY,
   ZCODE_VERSION,
   buildZCodeToolEnvPassthroughEnv,
-  normalizeDynamicWorkflowMode,
-  pickProductEndpointEnv,
-  readProductEndpointEnv,
   resolveRuntimeZCodeEndpointOrigin,
+  readProductEndpointEnv,
+  pickProductEndpointEnv,
   resolveZaiBusinessBaseUrl,
   resolveZaiOAuthClientId,
   resolveZaiOAuthOrigin,
+  normalizeDynamicWorkflowMode,
+  readZCodeAgentTelemetryEnv,
   sanitizeZCodeRuntimeEnv,
-  type ZCodeProductFlavor,
   type ZCodeRuntimeEnv,
 } from "@zcode/shared";
 import { resolvePlatformKeyForPackagedApp } from "../../scripts/target-platform.mjs";
-import { desktopProductIdentities } from "../../scripts/desktop-product-identity.mjs";
 import {
   getAppConfigDir,
   getDataBaseDir,
+  ZCODE_CUA_BUNDLED_HELPER_APP_PATH_ENV,
   ZCODE_WINDOWS_APP_INSTALL_DIR_ENV,
 } from "@zcode/services/node";
-import { getElectronAppPath, isElectronAppPackaged } from "./desktopElectronApp.js";
 import {
-  ZCODE_AGENT_SERVER_RUNTIME_ENV_KEY,
-  resolveHostProcessAgentServerRuntimeEnv,
-} from "./desktopAgentRuntimeEnv.js";
+  resolveRemoteCdnBaseUrls as resolveOrderedRemoteCdnBaseUrls,
+  type ResolveRemoteCdnOptions,
+} from "./remoteCdn.js";
+import { getElectronAppPath, isElectronAppPackaged } from "./desktopElectronApp.js";
 
 const isLocalDevelopmentRuntime = !isElectronAppPackaged();
 export const desktopRuntimeEnv: ZCodeRuntimeEnv = isLocalDevelopmentRuntime
@@ -57,24 +58,9 @@ function isTruthyRuntimeEnvOverride(name: string): boolean {
 // e2e 运行的是生产构建，默认会和本机正式版 ZCode 共用 app name / userData，
 // 触发 Electron 单实例锁后只激活已有窗口，Chromedriver 无法接管测试进程。
 // 这里允许测试显式隔离运行时身份，正常桌面/远控路径保持原来的默认值。
-// 应用名取构建期产品身份（desktop-product-identity.mjs），与安装包身份同源：
-// 之前这里硬编码 "ZCode"，导致 app 菜单、process.title、Linux desktop 条目的 Name
-// 和 Electron 用户数据目录都还是旧名，和包里的身份不一致。现在身份是 `ZCodium Exp`，
-// 于是 app 菜单名、进程标题、Linux desktop 条目 Name 与 userData 目录都跟着变成新名；
-// userData 的搬迁见下方 LEGACY_RUNTIME_APPLICATION_NAME 处的链式迁移。
 export const runtimeApplicationName =
   readRuntimeEnvOverride("ZCODE_DESKTOP_APPLICATION_NAME") ??
-  (isLocalDevelopmentRuntime
-    ? `${desktopProductIdentities.production.productName} Dev`
-    : desktopProductIdentities[isPreviewPackagedRuntime ? "preview" : "production"].productName);
-// 改名前的 Electron 用户数据目录名，只用于一次性迁移。
-// Bugfix：产品身份从 `ZCodium` 改名为 `ZCodium Exp` 后，runtimeApplicationName 变成
-// "ZCodium Exp"，userData 目录随之从 `<appData>/ZCodium` 换到 `<appData>/ZCodium Exp`。
-// 若不做迁移，存量用户的登录态、会话与缓存会留在旧目录，表现为升级后要重新登录。
-// 于是这里从"单条链"变成"按时间倒序的链"：先搬最近一次改名前的身份，搬不动再试更早的。
-// 顺序很重要——若先把 `ZCode` 搬成 `ZCodium Exp`，用户的 `ZCodium` 数据就被跳过而遗留在原地。
-const LEGACY_RUNTIME_APPLICATION_NAME = "ZCode";
-const RENAMED_FROM_RUNTIME_APPLICATION_NAME = "ZCodium";
+  (isLocalDevelopmentRuntime ? "ZCode Dev" : isPreviewPackagedRuntime ? "ZCode Preview" : "ZCode");
 // Electron 的 app.getPath("home") 不一定跟随测试进程里的 HOME 覆盖。
 // e2e 默认工作区依赖 home 路径，因此提供显式覆盖，避免测试写到开发者真实 ~/ZCodeProject。
 export const runtimeHomePath = readRuntimeEnvOverride("ZCODE_DESKTOP_HOME_DIR");
@@ -90,61 +76,6 @@ export const runtimeUserDataPath =
 export const runtimeSessionDataPath =
   readRuntimeEnvOverride("ZCODE_DESKTOP_SESSION_DATA_DIR") ??
   (runtimeUserDataPath ? join(runtimeUserDataPath, "session") : undefined);
-
-interface RuntimeUserDataMigrationLogger {
-  info: (...args: unknown[]) => void;
-  warn: (...args: unknown[]) => void;
-}
-
-/**
- * 把改名前的 Electron 用户数据目录整体搬到新身份目录，只搬一次。
- *
- * 运行时应用名从 ZCode 改成 ZCodium 后，userData 会从 ~/config/ZCode 换到 ~/config/ZCodium。
- * 这里在 app.setPath("userData") 之前做 rename，让登录态、会话、缓存跟着一起搬家；
- * 与 `.zcode` → `.zcodium` 数据目录那次「不迁移」不同：那是一次产品级数据换根，
- * 而这是同一份桌面身份数据改名，搬过去用户才不用重新登录。
- *
- * 只在同时满足「新目录不存在、旧目录存在、没有显式 userData 覆盖」时搬迁：
- * 两边都在时保留现状并告警，避免覆盖任何一方的数据。
- */
-export function migrateRuntimeUserDataDir(logger: RuntimeUserDataMigrationLogger): void {
-  if (
-    shouldUseElectronDefaultUserDataPath ||
-    readRuntimeEnvOverride("ZCODE_DESKTOP_USER_DATA_DIR")
-  ) {
-    return;
-  }
-  const appDataDir = getElectronAppPath("appData");
-  const nextPath = join(appDataDir, runtimeApplicationName);
-  // 从最近的旧身份开始试：`ZCodium` 优先于更早的 `ZCode`。只搬一次到 nextPath 就停，
-  // 避免连锁覆盖——连续换名两次时，用户真正的数据在 `ZCodium` 里，先搬 `ZCode` 会把
-  // 更近的那份留在原地。
-  for (const legacyName of [
-    RENAMED_FROM_RUNTIME_APPLICATION_NAME,
-    LEGACY_RUNTIME_APPLICATION_NAME,
-  ]) {
-    const legacyPath = join(appDataDir, legacyName);
-    if (nextPath === legacyPath || !existsSync(legacyPath)) {
-      continue;
-    }
-    if (existsSync(nextPath)) {
-      logger.warn("[runtime] 新旧用户数据目录同时存在，跳过迁移", {
-        legacyPath,
-        nextPath,
-      });
-      return;
-    }
-    try {
-      renameSync(legacyPath, nextPath);
-      logger.info("[runtime] 用户数据目录已迁移到新应用名", { legacyPath, nextPath });
-    } catch (error) {
-      // 目录被占用或跨设备时 rename 会失败；不能因此阻断启动，应用只在新目录重建，
-      // 旧目录原地保留，用户重新登录一次即可。
-      logger.warn("[runtime] 用户数据目录迁移失败，保留旧目录", { legacyPath, nextPath, error });
-    }
-    return;
-  }
-}
 // Chromedriver 会注入临时 --user-data-dir，并在该目录等待 DevToolsActivePort。
 // e2e 如果再用 app.setPath 覆盖 userData/sessionData，端口文件会被写到另一个目录，
 // 导致 Electron 已启动但 WebDriver session 一直创建失败。测试态打开该开关后保留 Chromedriver 的目录。
@@ -154,7 +85,10 @@ export function getCredentialsDir() {
   return getAppConfigDir();
 }
 
-export type RemoteAssetDirs = Pick<ConnectOptions, "bundledRemoteAssetsDir">;
+export type RemoteAssetDirs = Pick<
+  ConnectOptions,
+  "mockCdnDir" | "remoteCdnBaseUrl" | "remoteCdnBaseUrls" | "remoteCacheDir"
+>;
 type LocalRuntimeEnv = Record<string, string | undefined>;
 
 export async function isDockerDaemonAvailable(): Promise<boolean> {
@@ -219,7 +153,9 @@ function resolveWorkspaceRootForEnvFiles(): string | null {
 
 export function loadHostProcessEnvFromLocalFiles(): Record<string, string> {
   if (isElectronAppPackaged()) {
-    return {};
+    // 安装包不内嵌 OTLP 端点或鉴权，避免 CI 凭据随产物公开；连接配置由运行时环境提供。
+    // 只保留打包身份元数据，缺少端点时不会启用上报。
+    return { ZCODE_TELEMETRY_RUNTIME_DISTRIBUTION: "packaged" };
   }
 
   const desktopRoot = resolve(import.meta.dirname, "../..");
@@ -262,6 +198,48 @@ export function loadHostProcessEnvFromLocalFiles(): Record<string, string> {
   }
 
   return applySelectedZCodeEnvLinks(merged);
+}
+
+function resolveDevelopmentMockCdnDir(): string {
+  return join(import.meta.dirname, "../../mock-cdn");
+}
+
+function resolveAvailableDevelopmentMockCdnDir(): string | undefined {
+  const mockCdnDir = resolveDevelopmentMockCdnDir();
+  const releaseDir = join(mockCdnDir, "releases", ZCODE_VERSION);
+  // 开发态 mock-cdn 是可选离线缓存。当前版本目录不存在时继续传 mockCdnDir，
+  // 会让 WSL/SSH 重连先命中一个必然缺失的本地路径，遮蔽已有的 CDN/cache fallback。
+  return existsSync(releaseDir) ? mockCdnDir : undefined;
+}
+
+function isTruthyEnvFlag(value: string | undefined): boolean {
+  if (!value) {
+    return false;
+  }
+
+  const normalized = value.trim().toLowerCase();
+  return normalized === "1" || normalized === "true" || normalized === "yes" || normalized === "on";
+}
+
+function shouldUseRemoteCdnInDevelopment(localEnv: LocalRuntimeEnv = {}): boolean {
+  return isTruthyEnvFlag(resolveEnvValue("ZCODE_DEV_REMOTE_ASSET_USE_CDN", localEnv));
+}
+
+function resolveRemoteCdnBaseUrls(
+  options: ResolveRemoteCdnOptions = {},
+  localEnv: LocalRuntimeEnv = {},
+): string[] {
+  const raw = resolveEnvValue("ZCODE_REMOTE_ASSET_CDN_BASE_URL", localEnv);
+  return resolveOrderedRemoteCdnBaseUrls({
+    ...options,
+    env: ZCODE_ENV,
+    overrideBaseUrl: raw,
+    version: ZCODE_VERSION,
+  });
+}
+
+function resolveEnvValue(envName: string, localEnv: LocalRuntimeEnv = {}): string | undefined {
+  return process.env[envName]?.trim() || localEnv[envName]?.trim() || undefined;
 }
 
 export function resolveZCodeEndpointEnvBaseOrigin(
@@ -311,12 +289,44 @@ function resolveHostProcessNodeEnv(): ZCodeRuntimeEnv {
   return desktopRuntimeEnv;
 }
 
-export function resolveRemoteAssetDirs(): RemoteAssetDirs {
-  // 开发与发行都读取同一种随包清单；缺失时由部署入口报错，不回退网络或旧 cache。
+function resolveRemoteAssetCacheDir(localEnv: LocalRuntimeEnv = {}): string {
+  const overrideCacheDir = resolveEnvValue("ZCODE_REMOTE_ASSET_CACHE_DIR", localEnv);
+  if (overrideCacheDir) {
+    // 开发态需要复用正式版 remote cache 验证下载判断，但不能整体切换 Electron userData。
+    // 因此只允许覆盖 remote assets cache 目录，避免污染登录态、窗口状态等其它开发数据。
+    return resolve(overrideCacheDir);
+  }
+
+  return join(getElectronAppPath("userData"), "remote-assets-cache");
+}
+
+export function resolveRemoteAssetDirs(
+  options: ResolveRemoteCdnOptions = {},
+  localEnv: LocalRuntimeEnv = {},
+): RemoteAssetDirs {
+  const remoteCdnBaseUrls = resolveRemoteCdnBaseUrls(options, localEnv);
+  const remoteCdnBaseUrl = remoteCdnBaseUrls[0];
+
+  // remote 资源之前和 desktop 本地 provider 资源共用安装包内路径，
+  // 结果打包后会把整套 Linux 远程运行时一起塞进 .app，和“remote 资源走 CDN / mock-cdn”的职责边界冲突。
+  // 这里改成显式分流：开发态只读仓库里的 mock-cdn；生产态统一走 CDN + 本地缓存目录，
+  // 不再暴露任何安装包内 remote-assets 路径，避免 remote 资源再次被塞回安装包。
+  // 功能开关：开发态默认继续走 mock-cdn，只有显式打开开关才切到公网 CDN。
+  // 这样能兼容离线开发场景，同时允许在开发环境提前验证真实 CDN 下载链路。
+  if (isElectronAppPackaged() || shouldUseRemoteCdnInDevelopment(localEnv)) {
+    return {
+      remoteCdnBaseUrl,
+      remoteCdnBaseUrls,
+      remoteCacheDir: resolveRemoteAssetCacheDir(localEnv),
+    };
+  }
+
+  const developmentMockCdnDir = resolveAvailableDevelopmentMockCdnDir();
   return {
-    bundledRemoteAssetsDir: isElectronAppPackaged()
-      ? join(process.resourcesPath, "remote-assets")
-      : join(import.meta.dirname, "../../bundled-remote-assets"),
+    ...(developmentMockCdnDir ? { mockCdnDir: developmentMockCdnDir } : {}),
+    remoteCdnBaseUrl,
+    remoteCdnBaseUrls,
+    remoteCacheDir: resolveRemoteAssetCacheDir(localEnv),
   };
 }
 
@@ -453,25 +463,7 @@ function resolveDynamicWorkflowModeHostEnv(options: {
   return {};
 }
 
-/**
- * buildHostProcessEnv 的产品身份决定项。生产调用不传，默认取真实打包状态与构建期 flavor；
- * 单测可显式注入这两项，从而在不启动 Electron 的前提下验证真实 env 接线。
- */
-export interface BuildHostProcessEnvOptions {
-  isPackaged?: boolean;
-  productFlavor?: ZCodeProductFlavor;
-}
-
-export function buildHostProcessEnv(
-  hostProcessLocalEnv: Record<string, string>,
-  options: BuildHostProcessEnvOptions = {},
-) {
-  // 上游 9976f24 拆除 Computer Use Helper 链路时删除了本声明，但漏删下方
-  // resolveDynamicWorkflowModeHostEnv({ isPackaged: packagedDesktop }) 处的引用，
-  // 打包产物启动即抛 ReferenceError: packagedDesktop is not defined，
-  // 主进程启动链断裂、host 进程不再 spawn，窗口卡在启动页（startup_status_timeout）。
-  // 补回声明；isElectronAppPackaged 的 import 本文件本就存在。
-  const packagedDesktop = options.isPackaged ?? isElectronAppPackaged();
+export function buildHostProcessEnv(hostProcessLocalEnv: Record<string, string>) {
   const glmBinaryPath = resolveBundledGlmBinaryPath();
   const larkCliBinaryPath = resolveBundledLarkCliBinaryPath();
   const resolvedGlmBinaryPath = resolveHostProcessBinaryEnv(
@@ -489,19 +481,50 @@ export function buildHostProcessEnv(
     ...hostProcessLocalEnv,
     ...readDefinedProcessEnv(),
   };
+  const packagedDesktop = isElectronAppPackaged();
+  const bundledCuaHelperAppPath =
+    process.platform !== "darwin"
+      ? undefined
+      : packagedDesktop
+        ? join(process.resourcesPath, "cua-helper", HELPER_APP_NAME)
+        : // Truthy grammar must match the producer's isUnsignedHelperLocalDevRequested
+          // (1|true|on, case-insensitive). Accepting only the literal "1" silently
+          // ignored `true`/`on` set by scripts following the documented dev flow.
+          ["1", "true", "on"].includes(
+              rawInheritedEnv.ZCODE_CUA_HELPER_ALLOW_UNSIGNED_LOCAL?.trim().toLowerCase() ?? "",
+            )
+          ? rawInheritedEnv.ZCODE_CUA_BUNDLED_HELPER_APP_PATH?.trim() ||
+            join(
+              rawInheritedEnv.ZCODE_HOME?.trim() || join(homedir(), ".zcode"),
+              "computer-use",
+              "dev",
+              DEV_HELPER_APP_NAME,
+            )
+          : undefined;
   const windowsAppInstallDir = resolveWindowsAppInstallDirForDataBaseDirGuard();
+  const agentTelemetryEnv = readZCodeAgentTelemetryEnv(rawInheritedEnv);
+  // Desktop 身份由 host 从凭据仓库和本机状态读取后可信注入；外部环境只能配置 OTLP 连接，
+  // 不能伪造 uid/device/runtime surface 或绕过本地 identity state 的隔离边界。
+  for (const key of [
+    "ZCODE_TELEMETRY_USER_ID",
+    "ZCODE_TELEMETRY_USER_ID_HASH",
+    "ZCODE_TELEMETRY_USER_SUBJECT_ID",
+    "ZCODE_TELEMETRY_IDENTITY_STATE",
+    "ZCODE_TELEMETRY_DEVICE_MID",
+    "ZCODE_TELEMETRY_RUNTIME_SURFACE",
+  ]) {
+    delete agentTelemetryEnv[key];
+  }
   const inheritedEnv = applySelectedZCodeEnvLinks({
     ...sanitizeZCodeRuntimeEnv(rawInheritedEnv),
     ...buildZCodeToolEnvPassthroughEnv(rawInheritedEnv),
   });
-  // Agent runtime 产品默认由 Main 决定：打包的 Preview 默认 Rust，其余默认 TS。
-  // 非空显式值（含拼写错误）优先并原样保留，交由 Services resolver 校验/fail-closed；
-  // 读取 rawInheritedEnv 以保持 process.env 覆盖 hostProcessLocalEnv 的既有优先级。
-  const agentServerRuntimeEnv = resolveHostProcessAgentServerRuntimeEnv({
-    inheritedValue: rawInheritedEnv[ZCODE_AGENT_SERVER_RUNTIME_ENV_KEY],
-    isPackaged: packagedDesktop,
-    productFlavor: options.productFlavor ?? ZCODE_PRODUCT_FLAVOR,
-  });
+  // A release app must never inherit the local unsigned-Helper escape hatch.
+  // Otherwise a developer shell/launchctl variable can make the signed app
+  // reject its verified bundled Helper and route onboarding to a stale dev app.
+  if (packagedDesktop) {
+    delete inheritedEnv.ZCODE_CUA_HELPER_ALLOW_UNSIGNED_LOCAL;
+  }
   const dynamicWorkflowModeHostEnv = resolveDynamicWorkflowModeHostEnv({
     inheritedValue: rawInheritedEnv[ZCODE_DYNAMIC_WORKFLOW_MODE_ENV],
     isPackaged: packagedDesktop,
@@ -513,7 +536,9 @@ export function buildHostProcessEnv(
 
   return {
     ...inheritedEnv,
-    ...agentServerRuntimeEnv,
+    // OTLP 凭据只定向传到 host；host 初始化 services 时会立即捕获并从 process.env 清除，
+    // 后续只在启动 Agent 时短暂注入，不会进入 Bash/MCP/tool env。
+    ...agentTelemetryEnv,
     // ZCode 运行时不再使用 NODE_ENV；它会被用户 shell、包管理器和测试框架复用。
     // 这里显式下发 ZCODE_RUNTIME_ENV，并在继承环境里清掉 NODE_ENV，避免 host/agent/Bash 被污染。
     [ZCODE_RUNTIME_ENV_KEY]: resolveHostProcessNodeEnv(),
@@ -522,6 +547,7 @@ export function buildHostProcessEnv(
     ZCODE_ENV,
     // Preview 与生产版共享任务、配置和凭据，但不同版本的 Helper 不能互相覆盖或触发降级保护。
     // 只隔离 computer-use 下的运行组件，不改写 ZCODE_HOME / ZCODE_DATA_BASE_DIR 业务数据根。
+    ...(isPreviewPackagedRuntime ? { ZCODE_CUA_HELPER_INSTALL_VARIANT: "preview" } : {}),
     // Dynamic Workflow 灰度的本地覆盖：Main 决策后写入，production 包为空对象（继承值已在上面删除）。
     ...dynamicWorkflowModeHostEnv,
     // 模型请求默认 header 由 agent 进程构造，过去只继承 shell env 导致桌面启动时拿不到 app 版本。
@@ -529,6 +555,9 @@ export function buildHostProcessEnv(
     [ZCODE_APP_VERSION_ENV]: ZCODE_VERSION,
     ...(dataBaseDir !== homedir() ? { ZCODE_DATA_BASE_DIR: dataBaseDir } : {}),
     ...(windowsAppInstallDir ? { [ZCODE_WINDOWS_APP_INSTALL_DIR_ENV]: windowsAppInstallDir } : {}),
+    ...(bundledCuaHelperAppPath
+      ? { [ZCODE_CUA_BUNDLED_HELPER_APP_PATH_ENV]: bundledCuaHelperAppPath }
+      : {}),
     ...(resolvedGlmBinaryPath ? { GLM_BINARY_PATH: resolvedGlmBinaryPath } : {}),
     ...(resolvedLarkCliBinaryPath ? { ZCODE_LARK_CLI_BINARY: resolvedLarkCliBinaryPath } : {}),
   };

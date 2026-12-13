@@ -5,17 +5,6 @@ import type { RuntimeInputPresentation } from "../interfaces/runtime-input-prese
 // Session Events - All event types for the agent loop
 // ============================================================
 
-import type { HttpClientEgressInfo } from "../interfaces/http-client.port.js";
-import type { PermissionOptionsPolicy, PermissionUpdate } from "../interfaces/permission.port.js";
-import type {
-  CollaborationMode,
-  RiskLevel,
-  TurnInputIntentMetadata,
-  TurnSteerCommandKind,
-  TurnSteerDeliveryMode,
-  TurnSteerRejectReason,
-  TurnSteerSource,
-} from "../interfaces/session.port.js";
 import type {
   EventId,
   InteractionRequestOrigin,
@@ -23,18 +12,28 @@ import type {
   PartId,
   QueryId,
   SessionId,
-  ToolCallId,
   TraceId,
+  ToolCallId,
   TurnId,
 } from "../interfaces/shared.js";
+import type {
+  CollaborationMode,
+  RiskLevel,
+  TurnSteerCommandKind,
+  TurnSteerDeliveryMode,
+  TurnSteerRejectReason,
+  TurnSteerSource,
+  TurnInputIntentMetadata,
+} from "../interfaces/session.port.js";
 import type {
   ModelNetworkStatusEvent,
   ModelSelection,
   ModelUsage,
   ModelUsageSummary,
 } from "../model/index.js";
+import type { HttpClientEgressInfo } from "../interfaces/http-client.port.js";
 import { createModelUsageSummary } from "../model/index.js";
-import type { ModelApiErrorPhase, ModelFailureExceptionKind } from "../model/observation.js";
+import type { ModelApiErrorPhase, ModelFailureExceptionKind } from "../telemetry/index.js";
 import type {
   CompactBoundaryPayload,
   CompactTimelinePayload,
@@ -45,12 +44,14 @@ import type { CheckpointCreatedPayload, RewindTriggeredPayload } from "../rewind
 import type { GoalCompletionVerificationOutput, SessionGoal } from "../tools/target.js";
 import type { ToolSideEffectScope } from "../tools/contract.js";
 import type { ToolResultDisplayPayload } from "../tools/tool-result-metadata.js";
+import type { SkillTelemetryMetadata } from "../skills/index.js";
 import type {
   MessageVisibility,
   SessionTitleSource,
   SyntheticUserMessageSource,
 } from "../interfaces/session-store.port.js";
 import type { SavedWorkflowScope } from "../tools/saved-workflow.js";
+import type { PermissionOptionsPolicy, PermissionUpdate } from "../interfaces/permission.port.js";
 import type {
   StreamRecoveryAnchorPayload,
   StreamRecoveryAnchorSelectedPayload,
@@ -110,8 +111,6 @@ export const SessionEventType = {
   UserMessage: "user_message",
   AssistantMessage: "assistant_message",
   AssistantFeedbackUpdated: "assistant_feedback_updated",
-  // （2026-09-12）：原 ToolWidgetStateUpdated / SessionPluginUiStateUpdated 已删除，
-  // 插件 UI widgetState 回退 renderer 内存，不再经 CLI 事件流。
   SystemMessage: "system_message",
   ModelRequest: "model_request",
   ModelSelected: "model_selected",
@@ -145,12 +144,6 @@ export const SessionEventType = {
   PermissionRequested: "permission_requested",
   PermissionResolved: "permission_resolved",
   PermissionDenied: "permission_denied",
-  // 插件 UI 订阅的 MCP 资源变化。只进 live 投影（v4Gateway.ingest，seq 0），不落盘、不进冷恢复。
-  PluginUiResourceUpdated: "plugin_ui_resource_updated",
-  PluginUiResourceListChanged: "plugin_ui_resource_list_changed",
-  /** App-Provided Tools：模型发起的页面工具调用，只进 live 投影（实例信箱），不落盘。 */
-  PluginUiInstanceClosed: "plugin_ui_instance_closed",
-  PluginUiAppToolCallRequested: "plugin_ui_app_tool_call_requested",
   UserInputAutoResolutionUpdated: "user_input_auto_resolution_updated",
   WorkspaceHookReviewRequested: "workspace_hook_review_requested",
   WorkspaceHookReviewSettled: "workspace_hook_review_settled",
@@ -285,23 +278,6 @@ export type WorkflowNotificationMeta =
       context?: string;
       askedAt?: number;
     }
-  /**
-   * 留白（`hole-reached`）：run 走到一个开着的 `hole<T>()`，那条分支停驻、主代理欠一段代码。
-   * 与 shared 的 `workflowNotificationMetaSchema` 的 `hole` 分支手工同步；`siteId` 是时间线定位键。
-   */
-  | {
-      kind: "hole";
-      siteId: string;
-      ordinal: number;
-      name: string;
-      type: string;
-      prompt?: string;
-      draftPath?: string;
-      line?: number;
-      before?: string;
-      after?: string;
-      reachedAt?: number;
-    }
   /** run 级停滞：每个 stall 段一条，不是终态。 */
   | {
       kind: "stall";
@@ -309,19 +285,6 @@ export type WorkflowNotificationMeta =
       reason?: string;
       cap?: number;
     };
-
-/**
- * 主代理闲着、run 还欠着决定时的提醒：每个 run 一条，带发出那一刻开着的问题数、等着的留白数与
- * 其中最久的等待。不是 run 事件——由父会话的空闲钟发出，也不随进程重启恢复。
- *
- * 它是 originMeta 上独立的键，不是 WorkflowNotificationMeta 的成员：那个 union 在线上是闭集，多一个
- * kind 会让不认识它的客户端拒掉整帧、打不开会话；不认识的键只是被剥掉。
- */
-export interface WorkflowBlockedMeta {
-  questions: number;
-  holes: number;
-  sinceMs: number;
-}
 
 /** 独立后台结果轮的展示元信息；批量轮可复用代表任务身份并合成 title，不从通知文本反向解析。 */
 export interface BackgroundResultOriginMeta {
@@ -331,8 +294,6 @@ export interface BackgroundResultOriginMeta {
   title: string;
   /** 只在 backgroundSource === "workflow" 的单条通知轮上在场；manifest 渲染的唯一数据源。 */
   workflowNotification?: WorkflowNotificationMeta;
-  /** 空闲提醒的载荷；与 workflowNotification 至多在场一个。 */
-  workflowBlocked?: WorkflowBlockedMeta;
 }
 
 /**
@@ -341,7 +302,20 @@ export interface BackgroundResultOriginMeta {
  */
 export type TurnExecutionKind = "agent" | "controlOnly";
 
-export type TurnBackgroundAttribution = { automationId?: string };
+export type OffPeakRunType = "init" | "resume";
+
+export type TurnBackgroundAttribution =
+  | { automationId: string; offPeakTaskId?: never; offPeakRunType?: never }
+  | {
+      offPeakTaskId: string;
+      offPeakRunType?: OffPeakRunType;
+      automationId?: never;
+    }
+  | {
+      automationId?: undefined;
+      offPeakTaskId?: undefined;
+      offPeakRunType?: never;
+    };
 
 /**
  * 中枢直接启动已保存工作流的启动轮元数据。同一份同时写进 user message 的 `metadata`（冷恢复来源）与 `TurnStarted`
@@ -356,12 +330,8 @@ export type WorkflowLaunchDisplay = Extract<ToolResultDisplayPayload, { kind: "c
  * 供「13 → 4」这种读法。与 shared 的 `workflowSettingsAmendMetaSchema` 同形。
  */
 export interface WorkflowSettingsAmendMeta {
-  /**
-   * 被这次调整替代（或接着跑）的那个 run。**缺席即就地生效**：只改并发上界、run 又还在飞时，
-   * 那次「配置」既不停这次 run 也不另起一次，于是没有前驱可指——`runId` 指的就是被调整的那一个。
-   * 与 shared 的 `workflowSettingsAmendMetaSchema` 同形。
-   */
-  predecessorRunId?: string;
+  /** 被这次调整替代（或接着跑）的那个 run。 */
+  predecessorRunId: string;
   subagentModel?: { from?: string; to?: string };
   maxConcurrency?: { from?: number; to?: number };
   ceiling?: number;
@@ -471,7 +441,7 @@ export interface TurnStartedPayloadBase {
    */
   messageId?: MessageId;
   inputId?: string;
-  /** 由 admission 明确标记执行来源，不能从 session 归属反推。 */
+  /** 仅 admission 透传给无正文 telemetry fact；不能从 session 归属反推。 */
   /** 同一 runtime command 内覆盖 primary turn → goal verify/continue 的稳定取消身份。 */
   foregroundExecutionId?: string;
   queryId?: QueryId;
@@ -875,10 +845,6 @@ export interface ToolCallProgressPayload {
   toolCallId: ToolCallId;
   toolName?: string;
   elapsedMs?: number;
-  /** MCP `notifications/progress`（A8）：progress / total / message 原样转发。 */
-  progress?: number;
-  total?: number;
-  message?: string;
   pid?: number;
   stdoutBytes?: number;
   stderrBytes?: number;
@@ -892,11 +858,15 @@ export interface ToolCallResultPayload {
   toolCallId: ToolCallId;
   result: ToolResultPayload;
   duration: number;
+  /** Skill metadata 仅用于 telemetry，不进入模型可见的 result.content。 */
+  skillMetadata?: SkillTelemetryMetadata;
 }
 
 export interface ToolCallErrorPayload {
   toolCallId: ToolCallId;
   error: ErrorPayload;
+  /** Skill metadata 仅用于 telemetry，不进入模型可见的错误正文。 */
+  skillMetadata?: SkillTelemetryMetadata;
 }
 
 export interface ToolBatchCompletePayload {
@@ -995,35 +965,6 @@ export interface PermissionRequestedPayload {
   display?: ToolResultDisplayPayload;
   fullAccessSupported?: boolean;
   optionsPolicy?: PermissionOptionsPolicy;
-}
-
-/** 订阅者以 (scopeId, generation) 标识沙箱实例；renderer 只投递给 generation 一致的实例。 */
-export interface PluginUiResourceSubscriberRef {
-  instance: import("@zcode/shared/mcp-apps").McpAppInstance;
-  scopeId: string;
-  generation: number;
-}
-export interface PluginUiResourceUpdatedPayload {
-  pluginId: string;
-  serverName: string;
-  uri: string;
-  subscribers: PluginUiResourceSubscriberRef[];
-}
-export interface PluginUiResourceListChangedPayload {
-  pluginId: string;
-  serverName: string;
-  subscribers: PluginUiResourceSubscriberRef[];
-}
-/** App-Provided Tools：一次待执行的页面工具调用，投递给 subscribers 里唯一的实例。 */
-export interface PluginUiAppToolCallRequestedPayload {
-  activity?: boolean;
-  cancelled?: boolean;
-  pluginId: string;
-  serverName: string;
-  subscribers: PluginUiResourceSubscriberRef[];
-  callId: string;
-  toolName: string;
-  arguments: Record<string, unknown>;
 }
 
 export interface PermissionResolvedPayload {
@@ -1132,7 +1073,7 @@ export interface ToolResultPayload {
   success: boolean;
   content: string;
   display?: ToolResultDisplayPayload;
-  perf?: import("../tools/performance.js").ToolExecutionPerformance;
+  perf?: import("../tools/performance.js").ToolExecutionTelemetry;
   error?: ErrorPayload;
   truncated?: boolean;
   originalBytes?: number;
@@ -1156,7 +1097,7 @@ export interface TokenUsage {
 export interface ErrorPayload {
   code?: string;
   detail?: string;
-  /** 错误链中最深的非 wrapper frame 的原始 message，供客户端诊断 定位根因。 */
+  /** 错误链中最深的非 wrapper frame 的原始 message，供客户端 telemetry 定位根因。 */
   underlyingErrorMessage?: string;
   /** 同一底层 frame 的 detail/errorDetails/details 内容。 */
   underlyingErrorDetail?: string;
@@ -1217,11 +1158,6 @@ export function createModelUsageSummaryFromEvents(
   const usages: ModelUsage[] = [];
 
   for (const event of events) {
-    if (event.type === SessionEventType.ModelNetworkStatus) {
-      const payload = event.payload as ModelNetworkStatusEvent;
-      // 成功请求由 ModelComplete 计入；只补充失败请求的已报告用量，避免双计。
-      if (payload.type === "model_request_failed" && payload.usage) usages.push(payload.usage);
-    }
     if (event.type !== SessionEventType.ModelComplete) continue;
     const payload = event.payload as Partial<ModelCompletePayload>;
     if (payload.usage) {
@@ -1285,9 +1221,6 @@ export type SessionEventPayload =
   | PermissionRequestedPayload
   | PermissionResolvedPayload
   | PermissionDeniedPayload
-  | PluginUiResourceUpdatedPayload
-  | PluginUiResourceListChangedPayload
-  | PluginUiAppToolCallRequestedPayload
   | UserInputAutoResolutionUpdatedPayload
   | WorkspaceHookReviewRequestedPayload
   | WorkspaceHookReviewSettledPayload

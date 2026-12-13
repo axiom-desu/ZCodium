@@ -1,4 +1,3 @@
-import type { RendererHeapSample } from "./validation.js";
 /* eslint-disable max-lines -- 通信频道和请求响应映射必须集中定义，避免跨进程 channel 字符串散落。 */
 import type {
   ResourceUsageSnapshot,
@@ -7,18 +6,25 @@ import type {
   MigrateLegacyCommonMcpRequest,
   MigrateLegacyCommonMcpResult,
   SaveCliMcpToUserDirectoryRequest,
-  WebRemoteControlStartRequest,
-  WebRemoteControlResetPairingRequest,
-  WebRemoteControlStatusSnapshot,
-  WebRemoteControlTaskSync,
-  WebRemoteControlWorkspaceSync,
 } from "./index.js";
+import type { OAuthStateRegistration } from "./oauth.js";
 import type { AppSettings, Locale } from "./protocol.js";
 import type { StorageCleanRequest, StorageCleanResult, StorageUsageSnapshot } from "./storage.js";
 import type {
+  ArmsCustomEventPayload,
+  ConfigureFinalArmsCustomEventE2ERequest,
+  FinalArmsCustomEventE2EEntry,
+  RendererTelemetryEventPayload,
+  TelemetryRendererContext,
+} from "./telemetry.js";
+import type {
+  RendererActionTraceBatchV1,
+  RendererActionTraceConfigV1,
+} from "./rendererActionTrace.js";
+import type { RendererHeapSample } from "./validation.js";
+import type {
   CancelPendingRemoteConnectionRequest,
   BindRemoteWorkspaceSessionContextRequest,
-  BotRemoteWorkspaceReconnectedEvent,
   BrowserViewScreenshotSurfacePreparePayload,
   BrowserViewScreenshotSurfaceReadyPayload,
   BrowserViewScreenshotSurfaceReleasePayload,
@@ -52,7 +58,6 @@ import type {
   DesktopWindowChromeState,
   WindowControlsOverlayMetrics,
   WindowControlsOverlayReadyPayload,
-  BuiltinProviderConfigFileInfo,
 } from "./platform.js";
 import type { BrowserViewportSize } from "./browser-use/command-metadata.js";
 import type {
@@ -80,6 +85,8 @@ export const ServiceChannels = {
   Credential: "credential",
   /** Computer Use Helper macOS 权限服务 */
   CuaPermission: "cua-permission",
+  /** producer-owned PiP session presentation client */
+  CuaPipSession: "cua-pip-session",
   /** 跨窗口广播 */
   Broadcast: "broadcast",
   /** ZCode task wrapper 服务 */
@@ -90,13 +97,12 @@ export const ServiceChannels = {
   ZCodeAgent: "zcode-agent",
   /** ZCode session 应用服务 */
   ZCodeSession: "zcode-session",
-  /** Host 项目组织态唯一写者（项目/roots/任务归属/自动归档） */
-  Project: "project",
   /** 会话分享发布、预览与 continuation API 编排 */
   ConversationShare: "conversation-share",
   /** 文件系统监视服务 */
   FileWatcher: "file-watcher",
   /** OAuth 认证服务 */
+  OAuth: "oauth",
   /** 新 Provider Config 的设置读写 Facade */
   ProviderSettings: "provider-settings",
   /** 新 Provider Registry 的模型选择 Facade */
@@ -122,10 +128,6 @@ export const ServiceChannels = {
   Plugins: "plugins",
   /** 设置页插件管理服务（UI 平台能力面收敛，不再直触 zcodeAgentService） */
   PluginManagement: "plugin-management",
-  /** 插件 UI 沙箱桥：host 读取 ui:// 资源并向 main 登记、代理 UI 发起的工具调用 */
-  PluginUiBridge: "plugin-ui-bridge",
-  PluginUiSampling: "plugin-ui-sampling",
-  PluginUiAppTools: "plugin-ui-app-tools",
   /** Subagents 管理服务 */
   Subagents: "subagents",
   /** Commands 管理服务 */
@@ -136,16 +138,14 @@ export const ServiceChannels = {
   Memory: "memory",
   /** 首次启动设置同步服务 */
   SettingsSync: "settings-sync",
-  /** Bots 远程聊天控制服务 */
-  Bots: "bots",
-  /** AstrBot 桥接传输控制面（官方 BotsService 的 astrbot provider） */
-  AstrBotBridge: "bots-astrbot-bridge",
+  /** 用户反馈工单服务 */
+  Feedback: "feedback",
   /** Composer 附件在 host-local 与 remote runtime 之间的预传服务 */
   PromptAttachmentTransfer: "prompt-attachment-transfer",
+  /** 闲时任务管理服务（与 automation 服务面独立） */
+  OffPeakTask: "off-peak-task",
   /** Onboarding 完成记录服务（本地持久化，后续上传服务器） */
   OnboardingRecord: "onboarding-record",
-  /** Source Server 管理（profile/连接/更新/删除）；只操作既有 window registry */
-  SourceServerManagement: "source-server-management",
 } as const;
 
 export type ServiceChannelName = (typeof ServiceChannels)[keyof typeof ServiceChannels];
@@ -156,20 +156,13 @@ export type ServiceChannelName = (typeof ServiceChannels)[keyof typeof ServiceCh
 
 /** Electron IPC 频道名。仅在 preload ↔ main 之间使用。 */
 export const PlatformChannels = {
-  /** renderer → main：释放插件 UI 沙箱（关闭 ports、撤 protocol handler、清 partition） */
-  PluginSandboxDispose: "zcode:plugin-sandbox-dispose",
-  PluginSandboxCopyImage: "zcode:plugin-sandbox-copy-image",
-  /** renderer → main：一次性消费插件 UI 沙箱 guest 的用户手势 token */
-  PluginSandboxConsumeUserGesture: "zcode:plugin-sandbox-consume-user-gesture",
-  /** renderer → main：查询自身 webContents id，作为沙箱登记的 owner */
-  PluginSandboxOwnerWebContentsId: "zcode:plugin-sandbox-owner-web-contents-id",
   /** 打开系统目录选择框 */
   SelectDirectory: "zcode:select-directory",
   /** 打开系统文件选择框 */
   SelectFile: "zcode:select-file",
   /** 打开系统多文件选择框 */
   SelectFiles: "zcode:select-files",
-  /** Renderer → Main：写入宿主 ~/.zcodium 临时文本附件 */
+  /** Renderer → Main：写入宿主 ~/.zcode 临时文本附件 */
   CreateTempTextAttachment: "zcode:create-temp-text-attachment",
   /** Renderer → Main：通过原生另存为对话框保存文件 */
   SaveFile: "zcode:save-file",
@@ -179,36 +172,16 @@ export const PlatformChannels = {
   RemoteConnectionLog: "zcode:remote-connection-log",
   /** Main → Renderer：远程 workspace session 已关闭 */
   RemoteSessionClosed: "zcode:remote-session-closed",
-  /** Main → Renderer：Bot 已触发远端 workspace 重连成功 */
-  BotRemoteWorkspaceReconnected: "zcode:bot-remote-workspace-reconnected",
   /** 检查目录是否已在其他窗口打开，如果是则激活该窗口 */
   ActivateOrSetWorkspace: "zcode:activate-or-set-workspace",
   /** 建立 SSH 远程连接 */
   ConnectRemote: "zcode:connect-remote",
-  /** Renderer → Main：为已在线 Source 创建配置专用 attachment（不创建 Agent 会话） */
-  RequestSourceSettingsAttachment: "zcode:request-source-settings-attachment",
   /** 取消当前窗口正在进行中的远程连接 */
   CancelPendingRemoteConnection: "zcode:cancel-pending-remote-connection",
   /** Renderer → Main：绑定远程 logical session 的 canonical workspace context */
   BindRemoteWorkspaceSessionContext: "zcode:bind-remote-workspace-session-context",
   /** 释放当前窗口里的远程 session */
   DisposeRemoteSession: "zcode:dispose-remote-session",
-  /** Renderer → Main：开启当前窗口的手机远控（配对 / QR） */
-  StartWebRemoteControl: "zcode:web-remote-control:start",
-  /** Renderer → Main：停止当前窗口的手机远控 */
-  StopWebRemoteControl: "zcode:web-remote-control:stop",
-  /** Renderer → Main：查询当前窗口的手机远控状态 */
-  GetWebRemoteControlStatus: "zcode:web-remote-control:get-status",
-  /** Renderer → Main：刷新配对（作废旧链接并重新注册） */
-  ResetWebRemoteControlPairing: "zcode:web-remote-control:reset-pairing",
-  /** Renderer → Main：同步窗口内已打开的工作区清单 */
-  SyncWebRemoteControlWorkspaces: "zcode:web-remote-control:sync-workspaces",
-  /** Renderer → Main：同步窗口内任务清单 */
-  SyncWebRemoteControlTasks: "zcode:web-remote-control:sync-tasks",
-  /** Main → Renderer：远控状态变化推送 */
-  WebRemoteControlStatusChanged: "zcode:web-remote-control:status-changed",
-  /** Main → Renderer：请 renderer 重连指定 workspace 的远端会话 */
-  WebRemoteControlReconnectWorkspace: "zcode:web-remote-control:reconnect-workspace",
   /** Renderer → Main：检查本机 Docker daemon 是否可用 */
   IsDockerAvailable: "zcode:is-docker-available",
   /** Renderer → Main：列出本机可用的 WSL 发行版 */
@@ -267,6 +240,10 @@ export const PlatformChannels = {
   OpenWorkspace: "zcode:open-workspace",
   /** Main → Renderer：deep link 直接打开指定本地工作区目录 */
   OpenWorkspacePath: "zcode:open-workspace-path",
+  /** Main → Renderer：打开内置反馈对话框 */
+  OpenFeedbackDialog: "zcode:open-feedback-dialog",
+  /** Main → Renderer：打开我的工单面板 */
+  OpenTicketsPanel: "zcode:open-tickets-panel",
   /** Main → Renderer：窗口全屏状态变化 */
   WindowFullscreenChanged: "zcode:window-fullscreen-changed",
   /** Renderer → Main：读取窗口最大化状态与系统原生圆角能力 */
@@ -282,7 +259,7 @@ export const PlatformChannels = {
   SetResourceUsageSamplingActive: "zcode:set-resource-usage-sampling-active",
   /** 打开资源管理器窗口（其他窗口触发） */
   OpenResourceManager: "zcode:open-resource-manager",
-  /** 资源管理器「存储」tab：开始扫描本机 .zcodium 占用（main 持有 StorageService，Worker 线程遍历） */
+  /** 资源管理器「存储」tab：开始扫描本机 .zcode 占用（main 持有 StorageService，Worker 线程遍历） */
   StorageStartScan: "zcode:storage-start-scan",
   /** 资源管理器「存储」tab：取消扫描 */
   StorageCancelScan: "zcode:storage-cancel-scan",
@@ -302,19 +279,10 @@ export const PlatformChannels = {
   OpenInFileManager: "zcode:open-in-file-manager",
   /** Renderer → Main：使用系统默认应用打开本地文件 */
   OpenExternalFile: "zcode:open-external-file",
-  /** Renderer → Main：查询当前生效的 Provider 配置文件路径 */
-  GetBuiltinProviderConfigFile: "zcode:get-builtin-provider-config-file",
   /** Renderer → Main：打开 ZCode Computer Use 权限引导 */
   OpenCuaPermissionOnboarding: "zcode:open-cua-permission-onboarding",
   /** Renderer → Main：取消当前 renderer 发起的一次权限引导 participant */
   CancelCuaPermissionOnboarding: "zcode:cancel-cua-permission-onboarding",
-  /**
-   * Renderer → Main：申请 macOS TCC 授权（辅助功能 / 屏幕录制）。
-   * 必须由 Electron main 在 app.whenReady() 之后触发，授权才归属 ZCode.app。
-   */
-  RequestCuaPermissions: "zcode:request-cua-permissions",
-  /** Renderer → Main：打开 macOS「屏幕录制」系统设置面板 */
-  OpenCuaPermissionSystemSettings: "zcode:open-cua-permission-system-settings",
   /**
    * Renderer → Main：预热并缓存已验证的 Helper 路径 + bundle 指纹。
    * 必须在拖拽浮窗挂载时调用 —— dragstart 链路里不允许任何异步 I/O。
@@ -329,18 +297,46 @@ export const PlatformChannels = {
    * 立刻消失可能打断正在进行的拖拽。
    */
   NotifyCuaHelperPermissionDragEnded: "zcode:notify-cua-helper-permission-drag-ended",
+  /** Renderer → Main：上报 OAuth state 用于 deep link 路由 */
+  OAuthRegisterState: "zcode:oauth-register-state",
+  /** Main → Renderer：转发 deep link URL */
+  OAuthCallback: "zcode:oauth-callback",
+  /** Main → Renderer：转发支付 deep link URL */
+  PaymentCallback: "zcode:payment-callback",
+  /** Main → Renderer：外部分享页请求导入 share code。 */
+  ShareImport: "zcode:share-import",
+  /** Renderer → Main：OAuth 回调已处理完成，可继续后置启动流程 */
+  OAuthCallbackHandled: "zcode:oauth-callback-handled",
   /** Renderer → Main：renderer 已就绪，可接收缓存的 deep link */
   RendererReady: "zcode:renderer-ready",
+  /** Renderer → Main：同步当前 renderer 的 telemetry 上下文 */
+  SyncTelemetryContext: "zcode:sync-telemetry-context",
+  /** Renderer → Main：通过统一 telemetry 层上报业务事件 */
+  ReportTelemetryEvent: "zcode:report-telemetry-event",
+  /** Renderer → Main：上报 ARMS 自定义事件 */
+  ReportArmsCustomEvent: "zcode:report-arms-custom-event",
+  /** Renderer → Main：读取 Renderer 用户操作 Trace 灰度配置。 */
+  GetRendererActionTraceConfig: "zcode:get-renderer-action-trace-config",
+  /** Main → Renderer：Renderer 用户操作 Trace 灰度配置变化。 */
+  RendererActionTraceConfigChanged: "zcode:renderer-action-trace-config-changed",
+  /** Renderer → Main：发送已结束的 ui_action batch。 */
+  ReportRendererActionTraceBatch: "zcode:report-renderer-action-trace-batch",
+  /** Renderer → Main：主窗口 renderer 每 60 秒的 heap 读数，单向 send，不需要回执。 */
   ReportRendererHeapSample: "zcode:report-renderer-heap-sample",
-  ReportDiagnostic: "zcode:report-diagnostic",
   ReportLocalTtftBatch: "zcode:report-local-ttft-batch",
+  /** E2E preload → Main：读取 sendCustom 最终参数的内存 ring。 */
+  ReadFinalArmsCustomEventsE2E: "zcode:e2e:read-final-arms-custom-events",
+  /** E2E preload → Main：清空 sendCustom 最终参数的内存 ring。 */
+  ClearFinalArmsCustomEventsE2E: "zcode:e2e:clear-final-arms-custom-events",
+  /** E2E preload → Main：配置只针对目标 event name 的真实网络抑制。 */
+  ConfigureFinalArmsCustomEventsE2E: "zcode:e2e:configure-final-arms-custom-events",
   /** Renderer → Main：触发任务完成/失败的系统通知 */
   ShowTaskNotification: "zcode:show-task-notification",
   /** Main → Preload：通知 renderer 播放任务通知提示音 */
   TaskNotificationSound: "zcode:task-notification-sound",
   /** Main → Preload：用户点击了系统通知，携带 taskId 让 renderer 跳转到对应任务 */
   TaskNotificationClick: "zcode:task-notification-click",
-  /** Renderer → Main：导出日志（打包 ~/.zcodium/v2 及外部 agent 日志为 zip 并在 Finder 中显示） */
+  /** Renderer → Main：导出日志（打包 ~/.zcode/v2 及外部 agent 日志为 zip 并在 Finder 中显示） */
   ExportLogs: "zcode:export-logs",
   /** Renderer → Main：截取当前窗口作为反馈附件 */
   CaptureWindowScreenshot: "zcode:capture-window-screenshot",
@@ -423,6 +419,8 @@ export const PlatformChannels = {
   SetTitleBarTheme: "zcode:set-title-bar-theme",
   /** Renderer → Main：迁移旧版 Common MCP 配置 */
   MigrateLegacyCommonMcp: "zcode:migrate-legacy-common-mcp",
+  /** Renderer → Main：获取当前设备的稳定标识符（deviceMid） */
+  GetDeviceId: "zcode:get-device-id",
 } as const;
 
 export type PlatformChannelName = (typeof PlatformChannels)[keyof typeof PlatformChannels];
@@ -453,15 +451,6 @@ export interface EmbeddedBrowserWheelBoundaryPayload {
 export const CodingPlanWebviewChannels = {
   /** 官网页购买成功后通知 App 刷新 entitlements 并关闭 webview。 */
   PurchaseComplete: "zcode:coding-plan-purchase-complete",
-} as const;
-
-/**
- * 插件 UI 沙箱 guest（partition=plugin-sandbox:<id>）的 main → guest preload 频道。
- * preload 只把 MessagePort 组经 window.postMessage 转交给受信 shell，不暴露任何 contextBridge API。
- */
-export const PluginSandboxChannels = {
-  /** main → guest：{ sandboxId, initId, names } + port1[]，shell 据此建立宿主端口 */
-  Init: "zcode:plugin-sandbox-init",
 } as const;
 
 /** 购买完成回传 payload。provider 与官网 CodingPlanProvider / auth-ready 事件 detail.provider 同构。 */
@@ -499,12 +488,8 @@ export const InternalChannels = {
   ScopedServicePort: "zcode:scoped-service-port",
   /** renderer → main：scoped MessagePort 已注册，可安全切换 attachment */
   ScopedServicePortReady: "zcode:scoped-service-port-ready",
-  /** main → renderer 转发 source-settings attachment 的 MessagePort */
-  SourceSettingsServicePort: "zcode:source-settings-service-port",
   /** preload → renderer：主进程已确认系统通知展示，renderer 可播放提示音 */
   TaskNotificationSound: "zcode:task-notification-sound",
-  /** main → 宿主 renderer：插件 UI 沙箱的 MessagePort 组（port2[]），payload { sandboxId, initId, names } */
-  PluginSandboxPorts: "zcode:plugin-sandbox-ports",
 } as const;
 
 /** @deprecated `/ws` 已忽略该头；保留常量仅供旧客户端兼容。 */
@@ -547,24 +532,20 @@ export const HostMessageTypes = {
   TaskOwnerCommandDeliver: "task-owner-command-deliver",
   /** main → host：deliver owner command result to requester */
   TaskOwnerCommandResult: "task-owner-command-result",
-  /** main → host：Bot 远端 workspace 重连结果 */
-  BotRemoteWorkspaceReconnectResult: "bot-remote-workspace-reconnect-result",
-  /** main → host：Bot 远端 workspace 连接状态查询结果 */
-  BotRemoteWorkspaceConnectionStatusResult: "bot-remote-workspace-connection-status-result",
-  /** main → host：Bot 远端 workspace runtime RPC 端口 */
-  BotRemoteWorkspaceRuntimePort: "bot-remote-workspace-runtime-port",
   /** main → host：把 session message 投递到该 host 管理的目标 session */
   SessionMessageDeliver: "session-message-deliver",
   /** main → host：把 session message 投递结果回写到源 session */
   SessionMessageDeliveryResult: "session-message-delivery-result",
+  /** main → host：反馈日志归档创建结果 */
+  FeedbackLogArchiveResult: "feedback-log-archive-result",
   /** main → host：定时任务到点派发；会话内 cron 复用 targetTaskId，历史未绑定任务才建 session */
   CronRun: "cron-run",
+  /** main → host：闲时任务派发；首跑 createTask 新建 session，续跑带 conversationId/sessionId resume */
+  OffPeakRun: "off-peak-run",
   /** main → host：browser-use 命令执行结果（CDP 执行完回传，按 requestId 关联） */
   BrowserExecuteResult: "browser-execute-result",
   /** main → host：本地视频 canonical path 授权结果 */
   LocalMediaPreviewPathAuthorizeResult: "local-media-preview-path-authorize-result",
-  /** main → host：插件 UI 沙箱登记结果（PluginSandboxRegisterResultPayload） */
-  PluginSandboxRegisterResult: "plugin-sandbox-register-result",
   /** Main → Host：全局前台 ZCode 窗口派生的 producer focus fact。 */
   CuaPipFocusChanged: "cua-pip-focus-changed",
   /** main → host：要求 Host 现读本地 Source，并同步指定 Remote Environment。 */
@@ -596,13 +577,16 @@ export const HostResponseTypes = {
   /** host 内的 agent 子进程启动失败 */
   AgentProcessError: "agent-process-error",
   AgentProcessException: "agent-process-exception",
-  SafeDiagnostic: "safe-diagnostic",
+  /** host → main：CLI 进程内自采样的 CPU / RSS */
   AgentResourceSample: "agent-resource-sample",
+  /** host → main：Host 进程自身每 60 秒自采的 CPU / RSS / heap（资源遥测 host 角色的 heap 来源） */
   HostResourceSample: "host-resource-sample",
+  /** host → main：CLI 内 MCP 进程生命周期与内存遥测 */
   McpTelemetry: "mcp-telemetry",
   McpResourceSamples: "mcp-resource-samples",
   ToolExecResource: "tool-exec-resource",
-  NetworkTelemetryBatch: "network-telemetry-batch",
+  /** 自动化 Host 首次输入 accepted 后报告新建 Session。 */
+  SessionCreateTelemetry: "session-create-telemetry",
   /** host → main：资源管理器采样结果（按 requestId 关联） */
   ResourceUsageSnapshotResult: "resource-usage-snapshot-result",
   /** host 内当前正在执行 prompt 的 agent session 数量变化 */
@@ -633,28 +617,28 @@ export const HostResponseTypes = {
   TaskOwnerCommandRequest: "task-owner-command-request",
   /** host → main：owner 返回 task command result */
   TaskOwnerCommandResult: "task-owner-command-result",
-  /** host → main：Bot 请求创建远端 workspace session */
-  BotRemoteWorkspaceReconnectRequest: "bot-remote-workspace-reconnect-request",
-  /** host → main：Bot 查询当前窗口是否已有远端 workspace session */
-  BotRemoteWorkspaceConnectionStatusRequest: "bot-remote-workspace-connection-status-request",
-  /** host → main：Bot 请求远端 workspace runtime RPC 端口 */
-  BotRemoteWorkspaceRuntimePortRequest: "bot-remote-workspace-runtime-port-request",
   /** host → main：Agent 请求向另一个 session 发送消息 */
   SessionMessageSendRequested: "session-message-send-requested",
   /** host → main：声明一个 ZCode Agent session 当前归属该 host */
   SessionRouteAnnounce: "session-route-announce",
   /** host → main：目标 host 完成本地 session message 投递 */
   SessionMessageDeliverResult: "session-message-deliver-result",
+  /** host → main：请求 main 复用导出日志逻辑创建反馈日志归档 */
+  FeedbackLogArchiveRequest: "feedback-log-archive-request",
   /** host → main：定时任务派发结果（成功回填 taskId/sessionId，失败带 transient/permanent） */
   CronRunResult: "cron-run-result",
+  /** host → main：闲时任务派发结果（成功回填 conversationId/sessionId，失败带 transient/permanent） */
+  OffPeakRunResult: "off-peak-run-result",
   /** host → main：manual run 已落库，请立即唤醒 scheduler 认领派发 */
   CronSchedulerWakeRequest: "cron-scheduler-wake-request",
+  /** host → main：闲时任务翻 schedulable，请立即唤醒 scheduler 认领派发（与 cron 消息独立） */
+  OffPeakSchedulerWakeRequest: "off-peak-scheduler-wake-request",
   /** host → main：执行一条 browser-use 命令（main 用 WebContentsView+CDP 执行，按 requestId 关联） */
   BrowserExecuteRequest: "browser-execute-request",
   /** host → main：请求授权 Agent 已精确校验的本地视频路径 */
   LocalMediaPreviewPathAuthorizeRequest: "local-media-preview-path-authorize-request",
-  /** host → main：登记已校验的插件 UI HTML 与 CSP，换取 sandbox 句柄（PluginSandboxRegisterRequestPayload） */
-  PluginSandboxRegisterRequest: "plugin-sandbox-register-request",
+  /** host → main：RPC 网络遥测批次（channel.command 成功率/耗时） */
+  NetworkTelemetryBatch: "network-telemetry-batch",
   /** host → main：本地 Provisioning Source 成功持久化。 */
   ProviderProvisioningSourceChanged: "provider-provisioning-source-changed",
   /** host → main：一次 Remote Environment 同步执行完毕。 */
@@ -667,11 +651,6 @@ export const HostResponseTypes = {
 
 /** 平台频道的请求/响应类型映射 */
 export interface PlatformChannelMap {
-  [PlatformChannels.ReportDiagnostic]: {
-    request: import("./diagnostics.js").DiagnosticRecordInput;
-    response: void;
-  };
-  [PlatformChannels.ReportRendererHeapSample]: { request: RendererHeapSample; response: void };
   [PlatformChannels.SelectDirectory]: {
     request: void;
     response: string | null;
@@ -712,10 +691,6 @@ export interface PlatformChannelMap {
     request: RemoteSessionClosedEvent;
     response: void;
   };
-  [PlatformChannels.BotRemoteWorkspaceReconnected]: {
-    request: BotRemoteWorkspaceReconnectedEvent;
-    response: void;
-  };
   [PlatformChannels.ActivateOrSetWorkspace]: {
     request: string;
     response: { activated: boolean };
@@ -739,38 +714,6 @@ export interface PlatformChannelMap {
   [PlatformChannels.DisposeRemoteSession]: {
     request: string;
     response: void;
-  };
-  [PlatformChannels.StartWebRemoteControl]: {
-    request: WebRemoteControlStartRequest;
-    response: WebRemoteControlStatusSnapshot;
-  };
-  [PlatformChannels.StopWebRemoteControl]: {
-    request: void;
-    response: void;
-  };
-  [PlatformChannels.GetWebRemoteControlStatus]: {
-    request: void;
-    response: WebRemoteControlStatusSnapshot;
-  };
-  [PlatformChannels.ResetWebRemoteControlPairing]: {
-    request: WebRemoteControlResetPairingRequest;
-    response: WebRemoteControlStatusSnapshot;
-  };
-  [PlatformChannels.SyncWebRemoteControlWorkspaces]: {
-    request: WebRemoteControlWorkspaceSync;
-    response: void;
-  };
-  [PlatformChannels.SyncWebRemoteControlTasks]: {
-    request: WebRemoteControlTaskSync;
-    response: void;
-  };
-  [PlatformChannels.WebRemoteControlStatusChanged]: {
-    request: WebRemoteControlStatusSnapshot;
-    response: void;
-  };
-  [PlatformChannels.WebRemoteControlReconnectWorkspace]: {
-    request: { requestId: string; workspaceKey: string };
-    response: { requestId: string; success: boolean; error?: string };
   };
   [PlatformChannels.IsDockerAvailable]: {
     request: void;
@@ -911,10 +854,6 @@ export interface PlatformChannelMap {
     request: string;
     response: { success: boolean; error?: string };
   };
-  [PlatformChannels.GetBuiltinProviderConfigFile]: {
-    request: void;
-    response: BuiltinProviderConfigFileInfo;
-  };
   [PlatformChannels.OpenCuaPermissionOnboarding]: {
     request: OpenCuaPermissionOnboardingOptions | undefined;
     response: CuaAccessibilitySettingsResult;
@@ -936,8 +875,69 @@ export interface PlatformChannelMap {
     request: { operationId: string };
     response: void;
   };
+  [PlatformChannels.OAuthRegisterState]: {
+    request: OAuthStateRegistration;
+    response: void;
+  };
+  [PlatformChannels.OAuthCallback]: {
+    request: string;
+    response: void;
+  };
+  [PlatformChannels.PaymentCallback]: {
+    request: string;
+    response: void;
+  };
+  [PlatformChannels.ShareImport]: {
+    request: { shareCode: string };
+    response: void;
+  };
+  [PlatformChannels.OAuthCallbackHandled]: {
+    request: void;
+    response: void;
+  };
   [PlatformChannels.RendererReady]: {
     request: void;
+    response: void;
+  };
+  [PlatformChannels.SyncTelemetryContext]: {
+    request: TelemetryRendererContext;
+    response: void;
+  };
+  [PlatformChannels.ReportTelemetryEvent]: {
+    request: RendererTelemetryEventPayload;
+    response: void;
+  };
+  [PlatformChannels.ReportArmsCustomEvent]: {
+    request: ArmsCustomEventPayload;
+    response: void;
+  };
+  [PlatformChannels.GetRendererActionTraceConfig]: {
+    request: void;
+    response: RendererActionTraceConfigV1;
+  };
+  [PlatformChannels.RendererActionTraceConfigChanged]: {
+    request: RendererActionTraceConfigV1;
+    response: void;
+  };
+  [PlatformChannels.ReportRendererActionTraceBatch]: {
+    request: RendererActionTraceBatchV1;
+    response: void;
+  };
+  // 单向 send（不是 invoke）：60 秒一条的旁路遥测样本，renderer 不等 main 回执。
+  [PlatformChannels.ReportRendererHeapSample]: {
+    request: RendererHeapSample;
+    response: void;
+  };
+  [PlatformChannels.ReadFinalArmsCustomEventsE2E]: {
+    request: void;
+    response: FinalArmsCustomEventE2EEntry[];
+  };
+  [PlatformChannels.ClearFinalArmsCustomEventsE2E]: {
+    request: void;
+    response: void;
+  };
+  [PlatformChannels.ConfigureFinalArmsCustomEventsE2E]: {
+    request: ConfigureFinalArmsCustomEventE2ERequest;
     response: void;
   };
   [PlatformChannels.ShowTaskNotification]: {

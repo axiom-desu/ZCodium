@@ -3,7 +3,6 @@ import {
   ZCODE_VERSION,
   SERVICE_AUTHORITY_MODE_ENV,
   formatLogPrefix,
-  safeLogArgs,
   formatZodError,
   helloAckMessageSchema,
 } from "@zcode/shared";
@@ -11,6 +10,7 @@ import type { HelloMessage, HelloAckMessage } from "@zcode/shared";
 import { createStdioServer } from "./stdio.js";
 import { registerStdioProcessLifecycle } from "./stdio-lifecycle.js";
 import { createStdioServices } from "./stdioServices.js";
+import { ensureRemoteServerDeviceMid } from "./stdioDeviceMid.js";
 import {
   materializeBundledZCodeBuiltinProviderConfig,
   readBundledZCodeBuiltinProviderConfig,
@@ -19,9 +19,7 @@ import {
 // In stdio mode, all logging goes to stderr
 const log = (...args: unknown[]) =>
   console.error(formatLogPrefix("zcode-server:stdio", process.pid), ...args);
-const stderrOutput = console.error.bind(console);
-const stderrConsoleLog = (...args: unknown[]) =>
-  stderrOutput(JSON.stringify({ kind: "zcodium.diagnostic", args: safeLogArgs(args) }));
+const stderrConsoleLog = (...args: unknown[]) => console.error(...args);
 
 // stdio 模式下 stdout 只能承载 RPC 帧。
 // 之前 services 里的 info/debug 日志仍会走 console.log / console.info，
@@ -31,7 +29,6 @@ console.log = stderrConsoleLog;
 console.info = stderrConsoleLog;
 console.warn = stderrConsoleLog;
 console.debug = stderrConsoleLog;
-console.error = stderrConsoleLog;
 
 // --version flag: print version and exit (used by deploy version check)
 if (process.argv.includes("--version")) {
@@ -47,14 +44,17 @@ async function main() {
     platform: process.platform,
     arch: process.arch,
     pid: process.pid,
-    // 本构建的 standalone server 总会注册 Host ProjectService；旧 server 不声明该能力。
-    capabilities: { virtualProjects: true },
   };
   process.stdout.write(JSON.stringify(hello) + "\n");
 
   // Phase 2: Wait for hello-ack
   const ack = await waitForAck();
   log(`client connected: ${ack.clientId} (v${ack.version})`);
+
+  // 远端主机没有 Desktop main，没人写 telemetry-state.json，services 发往 ZCode endpoint
+  // 的请求缺 X-Device-Mid，Start Plan 的 billing/balance 被拒。远端 server 是本机设备身份的
+  // 生命周期所有者，必须在 services 创建前确保 deviceMid 存在（详见 stdioDeviceMid.ts）。
+  await ensureRemoteServerDeviceMid({ log });
 
   // Phase 3: Initialize services and start stdio RPC server
   const zcodeBuiltinProviderConfigFilePath = await materializeBundledZCodeBuiltinProviderConfig({

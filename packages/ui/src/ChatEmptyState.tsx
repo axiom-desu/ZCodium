@@ -41,11 +41,12 @@ import {
   TID_COMPOSER_REMOTE_CONNECTION,
   TID_COMPOSER_WORK_OUTSIDE_PROJECT,
   TID_COMPOSER_WORKSPACE_TRIGGER,
+  resolveWorkspaceKey,
   type RemoteTarget,
   type RemoteWorkspaceSessionEntry,
   type WorkspacePurpose,
 } from "@zcode/shared";
-
+import { runUserAction, runUserActionAsync } from "@/lib/userActionTelemetry.js";
 export {
   getScratchWorkspaceLocationHint,
   getScratchWorkspaceNameErrorKind,
@@ -103,11 +104,7 @@ function isWorkspaceMenuTabSelected(
   workspaceTab: ChatEmptyWorkspaceMenuTab,
   current: { workspacePath: string; workspaceIdentity?: string },
 ): boolean {
-  // 空 identity 只能命中同路径本地项，不可通配另一个执行设备。
-  return (
-    workspaceTab.workspacePath === current.workspacePath &&
-    (workspaceTab.workspaceIdentity?.trim() || "") === (current.workspaceIdentity?.trim() || "")
-  );
+  return resolveWorkspaceKey(workspaceTab) === resolveWorkspaceKey(current);
 }
 
 function getRemoteWorkspaceSearchText(workspaceTab: ChatEmptyWorkspaceMenuTab) {
@@ -172,8 +169,6 @@ function filterVisibleWorkspaceMenuTabs({
 export function ChatEmptyWorkspacePreviewMenu({
   workspacePath,
   workspaceIdentity,
-  remoteTarget,
-  remoteSessionId,
   isWindowsDesktop = false,
   workspaceTabs,
   allowConversationWorkspaceSelection = true,
@@ -193,8 +188,6 @@ export function ChatEmptyWorkspacePreviewMenu({
 }: {
   workspacePath: string;
   workspaceIdentity?: string;
-  remoteTarget?: RemoteTarget;
-  remoteSessionId?: string;
   isWindowsDesktop?: boolean;
   workspaceTabs: ReadonlyArray<ChatEmptyWorkspaceMenuTab>;
   allowConversationWorkspaceSelection?: boolean;
@@ -235,20 +228,10 @@ export function ChatEmptyWorkspacePreviewMenu({
       }),
     ) ?? null;
   const isConversationWorkspace = currentWorkspaceTab?.workspacePurpose === "conversation";
-  // 源端规则禁止远端项目脱离到本机；缺 tab 时仍消费 pane 的远端身份。
-  const isCurrentRemoteWorkspace = Boolean(
-    workspaceIdentity?.trim() ||
-    remoteTarget ||
-    remoteSessionId ||
-    currentWorkspaceTab?.workspaceIdentity?.trim() ||
-    currentWorkspaceTab?.remoteTarget ||
-    currentWorkspaceTab?.remoteSessionId,
-  );
   const canDetachProject =
     allowConversationWorkspaceSelection &&
     allowConversationWorkspaceDetach &&
-    !isConversationWorkspace &&
-    !isCurrentRemoteWorkspace;
+    !isConversationWorkspace;
   const localWorkspacePathForRemoteConnection =
     isConversationWorkspace ||
     currentWorkspaceTab?.remoteSessionId ||
@@ -258,6 +241,7 @@ export function ChatEmptyWorkspacePreviewMenu({
       : workspacePath;
   const homeWorkspacePath = inferWorkspaceHomePath(workspacePath);
   const homeWorkspaceLabel = intl.formatMessage({ id: "chat.empty.home" });
+  const isCurrentRemoteWorkspace = hasRemoteWorkspaceIdentity(currentWorkspaceTab ?? {});
   const visibleWorkspaceTabs = useMemo(
     () =>
       filterVisibleWorkspaceMenuTabs({
@@ -296,7 +280,16 @@ export function ChatEmptyWorkspacePreviewMenu({
             data-testid={TID_COMPOSER_PROJECT_DETACH}
             onClick={(event) => {
               event.stopPropagation();
-              void Promise.resolve(onSelectConversationWorkspace());
+              void runUserActionAsync({
+                input: {
+                  featureId: "workspace.project_binding",
+                  action: "detach",
+                  trigger: "button",
+                },
+                operation: () => Promise.resolve(onSelectConversationWorkspace()),
+                completed: { resultSource: "optimistic_projection" },
+                failureStage: "project_detach",
+              });
             }}
           >
             <X className="size-3.5" />
@@ -371,7 +364,19 @@ export function ChatEmptyWorkspacePreviewMenu({
                   workspaceIdentity,
                 })}
                 onSelect={() => {
-                  onSelectWorkspace(workspaceTab);
+                  runUserAction({
+                    input: {
+                      featureId: isConversationWorkspace
+                        ? "workspace.project_binding"
+                        : "workspace.local.lifecycle",
+                      action: isConversationWorkspace ? "attach" : "switch",
+                      trigger: "menu",
+                      workspaceKind: isRemoteWorkspace ? "remote" : "local",
+                    },
+                    operation: () => onSelectWorkspace(workspaceTab),
+                    completed: { resultSource: "local_commit" },
+                    failureStage: "workspace_switch",
+                  });
                 }}
               >
                 <WorkspaceIcon className="size-4 text-foreground-subtle" />
@@ -401,18 +406,39 @@ export function ChatEmptyWorkspacePreviewMenu({
                 logger.info(
                   `[ChatEmptyWorkspacePreviewMenu] open remote dialog from workspace menu workspace=${workspacePath}`,
                 );
-                setSshDialogOpen(true);
+                runUserAction({
+                  input: {
+                    featureId: "workspace.remote.lifecycle",
+                    action: "open_dialog",
+                    trigger: "menu",
+                    workspaceKind: "remote",
+                  },
+                  operation: () => setSshDialogOpen(true),
+                  completed: { resultSource: "local_commit" },
+                  failureStage: "dialog_open",
+                });
               }}
             >
               <Cloud className="size-4 text-foreground-subtle" />
               <span>{intl.formatMessage({ id: "remote.trigger" })}</span>
             </DropdownMenuItem>
           ) : null}
-          {allowConversationWorkspaceSelection && !isCurrentRemoteWorkspace ? (
+          {allowConversationWorkspaceSelection ? (
             <DropdownMenuCheckboxItem
               data-testid={TID_COMPOSER_WORK_OUTSIDE_PROJECT}
               checked={isConversationWorkspace}
-              onSelect={() => void Promise.resolve(onSelectConversationWorkspace())}
+              onSelect={() =>
+                void runUserActionAsync({
+                  input: {
+                    featureId: "workspace.project_binding",
+                    action: "work_outside_project",
+                    trigger: "menu",
+                  },
+                  operation: () => Promise.resolve(onSelectConversationWorkspace()),
+                  completed: { resultSource: "optimistic_projection" },
+                  failureStage: "project_detach",
+                })
+              }
             >
               <MessageCircle className="size-4 text-foreground-subtle" />
               <span>{intl.formatMessage({ id: "chat.empty.workOutsideProject" })}</span>

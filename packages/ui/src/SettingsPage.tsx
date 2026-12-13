@@ -1,4 +1,3 @@
-import { logger } from "@/logger.js";
 /* oxlint-disable eslint(max-lines) */
 import { ArrowLeft, Rocket, type LucideIcon } from "lucide-react";
 import {
@@ -11,16 +10,19 @@ import {
 } from "react";
 import type {
   AppSettings,
-  AppToolSearchMode,
   IntegratedTerminalShellOption,
   IntegratedTerminalShellSelection,
   Locale,
+  UsageEntitlementSnapshot,
+  UserInfo,
   ZCodeInteractionBehavior,
 } from "@zcode/shared";
 import {
+  BUILTIN_MODEL_PROVIDER_IDS,
   TID_SETTINGS_BACK_BUTTON,
   TID_SETTINGS_PAGE,
   TID_SETTINGS_SECTION_NAV,
+  TID_SETTINGS_USAGE_TAB,
   testId,
 } from "@zcode/shared";
 import { Button } from "@/components/ui/button.js";
@@ -29,6 +31,8 @@ import { DesktopWindowFrame } from "@/DesktopWindowFrame.js";
 import { useZCodeIntl } from "@/i18n/IntlProvider.js";
 import { usePlatform } from "@/hooks/usePlatform.js";
 import { getPathLeaf } from "@/lib/path.js";
+import { useProviderSettingsView } from "@/hooks/useProviderSettingsView.js";
+import { useUsageEntitlement } from "@/hooks/useUsageEntitlement.js";
 import {
   addPendingSettingsSectionListener,
   clearPendingSettingsPluginOrigin,
@@ -38,14 +42,30 @@ import {
   consumePendingSettingsPluginScopeKey,
   consumePendingSettingsPluginTab,
   consumePendingSettingsModelProviderTarget,
+  consumePendingSettingsUsageTab,
   resolveSettingsSection,
+  shouldFallbackSettingsUsageTabToApp,
   writeLastSettingsSectionPreference,
   type SettingsModelProviderTarget,
 } from "@/lib/settingsNavigation.js";
+import { readSidebarUsageCodingPlanSourcePreference } from "@/lib/sidebarUsageCodingPlanProviderPreference.js";
+import {
+  resolveEntitledAccountProviderAccess,
+  resolveEntitledAccountProviderAccessFingerprint,
+} from "@/lib/accountProviderAccess.js";
+import { buildUsageEntitlementCacheKey } from "@/lib/usageEntitlementCache.js";
 import { ModelProviderSection } from "@/settings/ModelProviderSection.js";
-import { UsageStatsSection } from "@/settings/UsageStatsSection.js";
+import { useCodingPlanUpgradeDialog } from "@/settings/CodingPlanUpgradeDialogProvider.js";
+import { useEnterpriseCodingPlanProducts } from "@/settings/model-provider-section/useEnterpriseCodingPlanProducts.js";
+import { UsageStatsSection, type UsageStatsSectionTab } from "@/settings/UsageStatsSection.js";
+import {
+  buildCodingPlanUsageSources,
+  type CodingPlanUsageSource,
+} from "@/settings/usage-stats/CodingPlanUsagePanel.js";
+import { buildPersonalCodingPlanUsageSource } from "@/lib/codingPlanUsageSources.js";
 import { SubagentsSection } from "@/settings/SubagentsSection.js";
 import { AutomationsSection } from "@/settings/AutomationsSection.js";
+import { SegmentPill } from "@/settings/PluginStoreListView.js";
 import { PluginsSection } from "@/settings/PluginsSection.js";
 import { HooksSection } from "@/settings/HooksSection.js";
 import { WorkspaceFileSearchSection } from "@/settings/WorkspaceFileSearchSection.js";
@@ -86,6 +106,126 @@ import {
 import { AppearanceSectionContent } from "./settingsCodePreview.js";
 import type { SettingsSectionId } from "@/lib/settingsNavigation.js";
 import { requestPluginStoreOpen } from "@/lib/pluginStoreNavigation.js";
+import {
+  runUserAction,
+  runUserActionAsync,
+  type UserActionResult,
+  type UserActionTrigger,
+} from "@/lib/userActionTelemetry.js";
+import type { SettingsUserActionFeatureId } from "@/lib/userActionTraceCatalog.js";
+
+function runSettingsActionAsync<T>(options: {
+  featureId: SettingsUserActionFeatureId;
+  action: string;
+  trigger: UserActionTrigger;
+  operation: () => Promise<T>;
+  completed: UserActionResult;
+  failureStage?: string;
+}): Promise<T> {
+  return runUserActionAsync({
+    input: {
+      featureId: options.featureId,
+      action: options.action,
+      trigger: options.trigger,
+    },
+    operation: options.operation,
+    completed: options.completed,
+    failureStage: options.failureStage ?? "settings_commit",
+  });
+}
+
+function SettingsUsageProviderTabs({
+  activeTab,
+  codingPlanSources,
+  onTabChange,
+}: {
+  activeTab: UsageStatsSectionTab;
+  codingPlanSources: CodingPlanUsageSource[];
+  onTabChange: (tab: UsageStatsSectionTab) => void;
+}) {
+  const { intl } = useZCodeIntl();
+  const tabItems = [
+    {
+      id: "app" as const,
+      label: intl.formatMessage({ id: "settings.usage.tab.appUsage" }),
+    },
+    ...codingPlanSources.map((source, index) => ({
+      id: createSettingsUsageCodingPlanTabId(source.id),
+      label: resolveSettingsUsageCodingPlanTabLabel({
+        defaultLabel: intl.formatMessage({
+          id: "settings.usage.tab.codingPlan",
+        }),
+        hasMultiplePersonalSources:
+          codingPlanSources.filter((item) => !isTeamCodingPlanUsageSource(item)).length > 1,
+        index,
+        source,
+      }),
+    })),
+  ];
+  const visibleActiveTab =
+    activeTab === "codingPlan" && codingPlanSources[0]
+      ? createSettingsUsageCodingPlanTabId(codingPlanSources[0].id)
+      : activeTab;
+
+  return (
+    <div className="flex items-center gap-1.5">
+      {tabItems.map((item) => (
+        <SegmentPill
+          key={item.id}
+          active={visibleActiveTab === item.id}
+          label={item.label}
+          testId={testId(TID_SETTINGS_USAGE_TAB, item.id)}
+          onClick={() => onTabChange(item.id)}
+        />
+      ))}
+    </div>
+  );
+}
+
+function isTeamCodingPlanUsageSource(source: CodingPlanUsageSource): boolean {
+  return "planKind" in source.accountAccess && source.accountAccess.planKind === "team-coding-plan";
+}
+
+function createSettingsUsageCodingPlanTabId(sourceId: string): UsageStatsSectionTab {
+  return `codingPlan:${sourceId}`;
+}
+
+function resolveSettingsUsageCodingPlanSourceId(tab: UsageStatsSectionTab): string | null {
+  return tab.startsWith("codingPlan:") ? tab.slice("codingPlan:".length) : null;
+}
+
+function resolveSettingsUsageCodingPlanTabLabel({
+  defaultLabel,
+  hasMultiplePersonalSources,
+  source,
+}: {
+  defaultLabel: string;
+  hasMultiplePersonalSources: boolean;
+  index: number;
+  source: CodingPlanUsageSource;
+}): string {
+  if (isTeamCodingPlanUsageSource(source)) {
+    return source.label.replace(/^BigModel\s*-\s*/i, "").trim() || source.label;
+  }
+  if (hasMultiplePersonalSources) {
+    return source.label.replace(/\s*-\s*Coding Plan$/i, "").trim() || source.label;
+  }
+  return defaultLabel;
+}
+
+function hasActiveCodingPlanSnapshot(
+  snapshot: UsageEntitlementSnapshot | null,
+  providerId: string,
+): boolean {
+  return (
+    snapshot?.provider?.id === providerId &&
+    snapshot.unavailableReason !== "no_plan" &&
+    (Boolean(snapshot.subscription?.details.length) ||
+      // quota 暂时失败时服务仍能确认当前 provider，但旧过滤条件会把
+      // Coding Plan tab 当成未开通套餐删除。只有明确 no_plan 才应隐藏入口。
+      snapshot.unavailableReason === "unavailable")
+  );
+}
 
 function SettingsSidebarButton({
   icon: Icon,
@@ -135,6 +275,11 @@ export function SettingsPage({
   captionWorkspacePath,
   onBack,
   onCreateTask,
+  onOpenWorkspace,
+  allowOpenWorkspace = true,
+  onLogin,
+  onLogout,
+  user,
 }: {
   isDesktop?: boolean;
   isWindowsDesktop?: boolean;
@@ -145,6 +290,9 @@ export function SettingsPage({
   onCreateTask?: (request?: CreateTaskRequest) => void;
   onOpenWorkspace?: () => void;
   allowOpenWorkspace?: boolean;
+  onLogin?: () => void;
+  onLogout?: () => void;
+  user?: UserInfo | null;
 }) {
   const { intl, localePreference, setLocalePreference } = useZCodeIntl();
   const { settingsSectionGroups, settingsSections } = useMemo(
@@ -199,10 +347,248 @@ export function SettingsPage({
   const setNotificationEnabled = useZCodeStore((state) => state.setNotificationEnabled);
   const notificationSoundEnabled = useZCodeStore((state) => state.notificationSoundEnabled);
   const setNotificationSoundEnabled = useZCodeStore((state) => state.setNotificationSoundEnabled);
+  const usageProviderSettingsRead = useProviderSettingsView();
+  const usageProviderSettingsView =
+    usageProviderSettingsRead.state.status === "ready"
+      ? usageProviderSettingsRead.state.view
+      : null;
+  const usageProviderSettingsLoading = usageProviderSettingsRead.state.status !== "ready";
+  const usageZaiProvider = usageProviderSettingsView?.providers.find(
+    (provider) => provider.providerId === BUILTIN_MODEL_PROVIDER_IDS.zaiIndividualCodingPlan,
+  );
+  const usageBigmodelProvider = usageProviderSettingsView?.providers.find(
+    (provider) => provider.providerId === BUILTIN_MODEL_PROVIDER_IDS.bigmodelIndividualCodingPlan,
+  );
+  const usageZaiProviderAccess = resolveEntitledAccountProviderAccess(
+    usageProviderSettingsView,
+    BUILTIN_MODEL_PROVIDER_IDS.zaiIndividualCodingPlan,
+  );
+  const usageBigmodelProviderAccess = resolveEntitledAccountProviderAccess(
+    usageProviderSettingsView,
+    BUILTIN_MODEL_PROVIDER_IDS.bigmodelIndividualCodingPlan,
+  );
+  const usageZaiProviderFingerprint = resolveEntitledAccountProviderAccessFingerprint(
+    usageProviderSettingsView,
+    BUILTIN_MODEL_PROVIDER_IDS.zaiIndividualCodingPlan,
+  );
+  const usageBigmodelProviderFingerprint = resolveEntitledAccountProviderAccessFingerprint(
+    usageProviderSettingsView,
+    BUILTIN_MODEL_PROVIDER_IDS.bigmodelIndividualCodingPlan,
+  );
+  const usageZaiTeamProviderFingerprint = resolveEntitledAccountProviderAccessFingerprint(
+    usageProviderSettingsView,
+    BUILTIN_MODEL_PROVIDER_IDS.zaiTeamCodingPlan,
+  );
+  const usageBigmodelTeamProviderFingerprint = resolveEntitledAccountProviderAccessFingerprint(
+    usageProviderSettingsView,
+    BUILTIN_MODEL_PROVIDER_IDS.bigmodelTeamCodingPlan,
+  );
+  const usageZaiEntitlement = useUsageEntitlement({
+    enabled:
+      activeSection === "usage" &&
+      !usageProviderSettingsLoading &&
+      Boolean(usageZaiProviderFingerprint),
+    includeSubscription: true,
+    preferredProviderId: BUILTIN_MODEL_PROVIDER_IDS.zaiIndividualCodingPlan,
+    accountAccess: usageZaiProviderAccess?.access,
+    allowDisabledPreferredProvider: true,
+    requirePreferredProvider: true,
+    allowEnvApiKey: false,
+    cacheKey: buildUsageEntitlementCacheKey({
+      providerId: BUILTIN_MODEL_PROVIDER_IDS.zaiIndividualCodingPlan,
+      providerFingerprint: usageZaiProviderFingerprint,
+    }),
+    // 个人 Usage source 依赖 entitlement snapshot；冷启动无缓存时若不先探测，
+    // source 不会渲染，子面板也无法触发 access 刷新。共享 freshness window 继续负责限频。
+    refreshOnMount: true,
+  });
+  const usageBigmodelEntitlement = useUsageEntitlement({
+    enabled:
+      activeSection === "usage" &&
+      !usageProviderSettingsLoading &&
+      Boolean(usageBigmodelProviderFingerprint),
+    includeSubscription: true,
+    preferredProviderId: BUILTIN_MODEL_PROVIDER_IDS.bigmodelIndividualCodingPlan,
+    accountAccess: usageBigmodelProviderAccess?.access,
+    allowDisabledPreferredProvider: true,
+    requirePreferredProvider: true,
+    allowEnvApiKey: false,
+    cacheKey: buildUsageEntitlementCacheKey({
+      providerId: BUILTIN_MODEL_PROVIDER_IDS.bigmodelIndividualCodingPlan,
+      providerFingerprint: usageBigmodelProviderFingerprint,
+    }),
+    refreshOnMount: true,
+  });
+  // 原只拉 bigmodel family 的企业 pricing，zai team plan 在使用统计页
+  // 永远拿不到 team project 上下文；后续又误用 Individual Provider 的权益作为 Team
+  // 商品门禁，导致仅有 Team Plan 的账号仍然没有 Usage 来源。企业商品只依赖对应的
+  // Team Account Provider，个人额度继续依赖 Individual Provider，避免两个产品身份串线。
+  const usageBigmodelEnterpriseProducts = useEnterpriseCodingPlanProducts({
+    enabled: !usageProviderSettingsLoading && Boolean(usageBigmodelTeamProviderFingerprint),
+    authenticated: true,
+    family: "bigmodel",
+  });
+  const usageZaiEnterpriseProducts = useEnterpriseCodingPlanProducts({
+    enabled: !usageProviderSettingsLoading && Boolean(usageZaiTeamProviderFingerprint),
+    authenticated: true,
+    family: "zai",
+  });
+  const usageSubscribedTeamProducts = useMemo(
+    () => [
+      ...(usageBigmodelEnterpriseProducts.snapshot?.productList.filter(
+        (product) => product.subscribed === true,
+      ) ?? []),
+      ...(usageZaiEnterpriseProducts.snapshot?.productList.filter(
+        (product) => product.subscribed === true,
+      ) ?? []),
+    ],
+    [
+      usageBigmodelEnterpriseProducts.snapshot?.productList,
+      usageZaiEnterpriseProducts.snapshot?.productList,
+    ],
+  );
+  const [usageActiveTab, setUsageActiveTab] = useState<UsageStatsSectionTab>(() => {
+    const pendingTab = consumePendingSettingsUsageTab();
+    return pendingTab === "codingPlan" ? "codingPlan" : (pendingTab ?? "app");
+  });
+  const usagePersonalCodingPlanSources = useMemo(() => {
+    const sources: CodingPlanUsageSource[] = [];
+    if (
+      usageZaiProviderAccess &&
+      hasActiveCodingPlanSnapshot(
+        usageZaiEntitlement.snapshot,
+        BUILTIN_MODEL_PROVIDER_IDS.zaiIndividualCodingPlan,
+      )
+    ) {
+      sources.push(
+        buildPersonalCodingPlanUsageSource({
+          providerId: BUILTIN_MODEL_PROVIDER_IDS.zaiIndividualCodingPlan,
+          accountAccess: usageZaiProviderAccess.access,
+          label: usageZaiProvider?.providerName,
+        }),
+      );
+    }
+    if (
+      usageBigmodelProviderAccess &&
+      hasActiveCodingPlanSnapshot(
+        usageBigmodelEntitlement.snapshot,
+        BUILTIN_MODEL_PROVIDER_IDS.bigmodelIndividualCodingPlan,
+      )
+    ) {
+      sources.push(
+        buildPersonalCodingPlanUsageSource({
+          providerId: BUILTIN_MODEL_PROVIDER_IDS.bigmodelIndividualCodingPlan,
+          accountAccess: usageBigmodelProviderAccess.access,
+          label: usageBigmodelProvider?.providerName,
+        }),
+      );
+    }
+    return sources;
+  }, [
+    usageBigmodelEntitlement.snapshot,
+    usageBigmodelProvider,
+    usageBigmodelProviderAccess,
+    usageZaiEntitlement.snapshot,
+    usageZaiProvider,
+    usageZaiProviderAccess,
+  ]);
+  const usageTeamCodingPlanSources = useMemo(
+    () =>
+      buildCodingPlanUsageSources({
+        accountAccesses: {
+          ...(resolveEntitledAccountProviderAccess(
+            usageProviderSettingsView,
+            BUILTIN_MODEL_PROVIDER_IDS.zaiTeamCodingPlan,
+          )?.access
+            ? {
+                zai: resolveEntitledAccountProviderAccess(
+                  usageProviderSettingsView,
+                  BUILTIN_MODEL_PROVIDER_IDS.zaiTeamCodingPlan,
+                )!.access,
+              }
+            : {}),
+          ...(resolveEntitledAccountProviderAccess(
+            usageProviderSettingsView,
+            BUILTIN_MODEL_PROVIDER_IDS.bigmodelTeamCodingPlan,
+          )?.access
+            ? {
+                bigmodel: resolveEntitledAccountProviderAccess(
+                  usageProviderSettingsView,
+                  BUILTIN_MODEL_PROVIDER_IDS.bigmodelTeamCodingPlan,
+                )!.access,
+              }
+            : {}),
+        },
+        subscribedTeamProducts: usageSubscribedTeamProducts,
+      }),
+    [usageProviderSettingsView, usageSubscribedTeamProducts],
+  );
+  const usageCodingPlanSources = useMemo(
+    () => [...usagePersonalCodingPlanSources, ...usageTeamCodingPlanSources],
+    [usagePersonalCodingPlanSources, usageTeamCodingPlanSources],
+  );
+  const selectedUsageCodingPlanSourceId =
+    usageActiveTab === "codingPlan"
+      ? (usageCodingPlanSources[0]?.id ?? null)
+      : resolveSettingsUsageCodingPlanSourceId(usageActiveTab);
+  const selectedUsageCodingPlanSource =
+    usageCodingPlanSources.find((source) => source.id === selectedUsageCodingPlanSourceId) ?? null;
+  const showUsageCodingPlanTab = usageCodingPlanSources.length > 0;
+  const checkingUsageZaiCodingPlanTab = Boolean(
+    usageZaiProviderFingerprint &&
+    (usageZaiEntitlement.loading || (!usageZaiEntitlement.snapshot && !usageZaiEntitlement.error)),
+  );
+  const checkingUsageBigmodelCodingPlanTab = Boolean(
+    usageBigmodelProviderFingerprint &&
+    (usageBigmodelEntitlement.loading ||
+      (!usageBigmodelEntitlement.snapshot && !usageBigmodelEntitlement.error)),
+  );
+  const checkingUsageCodingPlanTab =
+    usageProviderSettingsLoading ||
+    checkingUsageZaiCodingPlanTab ||
+    checkingUsageBigmodelCodingPlanTab ||
+    usageBigmodelEnterpriseProducts.loading ||
+    usageZaiEnterpriseProducts.loading;
   const [initialModelProviderTarget] = useState(() => consumePendingSettingsModelProviderTarget());
+  const { openCodingPlanUpgrade } = useCodingPlanUpgradeDialog();
   const [pendingModelProviderTarget, setPendingModelProviderTarget] = useState<
     SettingsModelProviderTarget | undefined
   >(() => initialModelProviderTarget);
+  const handleUsageTabSelect = useCallback((tab: UsageStatsSectionTab) => {
+    setUsageActiveTab(tab);
+  }, []);
+  /*
+   * 使用统计是账号级 sources，不再绑定当前 workspace 连接方式。
+   * 旧入口只会写入 "codingPlan" 意图；等 sources 加载后需要落到真实来源。
+   * 剩余额度「更多」等入口会先写入来源偏好（当前 coding plan 类型/团队项目），
+   * 解析时优先选中该来源，缺失或已不可用时回退第一份真实来源。
+   */
+  useEffect(() => {
+    if (usageActiveTab !== "codingPlan" || !usageCodingPlanSources[0]) {
+      return;
+    }
+    const preferredSourceId = readSidebarUsageCodingPlanSourcePreference();
+    const preferredSource = preferredSourceId
+      ? usageCodingPlanSources.find((source) => source.id === preferredSourceId)
+      : undefined;
+    setUsageActiveTab(
+      createSettingsUsageCodingPlanTabId((preferredSource ?? usageCodingPlanSources[0]).id),
+    );
+  }, [usageActiveTab, usageCodingPlanSources]);
+  useEffect(() => {
+    if (
+      usageActiveTab === "app" ||
+      usageActiveTab === "codingPlan" ||
+      selectedUsageCodingPlanSource
+    ) {
+      return;
+    }
+    setUsageActiveTab(
+      usageCodingPlanSources[0]
+        ? createSettingsUsageCodingPlanTabId(usageCodingPlanSources[0].id)
+        : "app",
+    );
+  }, [selectedUsageCodingPlanSource, usageActiveTab, usageCodingPlanSources]);
   const setNewUserOnboardingOpen = useZCodeStore((state) => state.setNewUserOnboardingOpen);
   const requestOnboardingDialog = () => setNewUserOnboardingOpen(true);
   const setActiveSettingsSection = useCallback(
@@ -212,6 +598,18 @@ export function SettingsPage({
       writeLastSettingsSectionPreference(resolvedSection);
     },
     [activeSection],
+  );
+  const handleOpenCodingPlanUpgradeSettings = useCallback(
+    (
+      providerId: string,
+      funnelContext?: import("@/lib/codingPlanFunnelTelemetry.js").CodingPlanFunnelContext,
+    ) => {
+      openCodingPlanUpgrade({
+        providerId,
+        funnelContext,
+      });
+    },
+    [openCodingPlanUpgrade],
   );
   const handleOpenModelProviderSettings = useCallback(() => {
     setActiveSettingsSection("modelProvider");
@@ -282,10 +680,9 @@ export function SettingsPage({
   }, [sharedSettings?.recentProjects, workspaceTabs]);
   const memoryEnabled = sharedSettings?.memoryEnabled === true;
   const nativeSearchEnhancementsEnabled = sharedSettings?.nativeSearchEnhancementsEnabled !== false;
-  // 缺省 Off 不覆盖用户已保存的 Auto/Local；旧设置缺字段即 Off。
-  const toolSearchMode = sharedSettings?.toolSearchMode ?? "off";
   const askUserQuestionAutoResolutionEnabled =
     sharedSettings?.askUserQuestionAutoResolutionEnabled !== false;
+  const modelIoFullRetentionEnabled = sharedSettings?.modelIoFullRetentionEnabled === true;
   const [dataBaseDir, setDataBaseDir] = useState("");
   const [terminalInheritSystemProfile, setTerminalInheritSystemProfile] = useState(true);
   const [terminalFontFamily, setTerminalFontFamily] = useState("");
@@ -300,7 +697,7 @@ export function SettingsPage({
   const [embeddedBrowserAllowInsecureCertificates, setEmbeddedBrowserAllowInsecureCertificates] =
     useState(false);
   const [taskAutoArchiveEnabled, setTaskAutoArchiveEnabled] = useState(false);
-  const [taskAutoArchiveOlderThanDays, setTaskAutoArchiveOlderThanDays] = useState(30);
+  const [taskAutoArchiveOlderThanDays, setTaskAutoArchiveOlderThanDays] = useState(7);
   const [closeToTrayOnWindows, setCloseToTrayOnWindows] = useState(true);
   const [
     desktopChromiumHardwareAccelerationEnabled,
@@ -318,6 +715,30 @@ export function SettingsPage({
   const [defaultHomeDir, setDefaultHomeDir] = useState("");
   const [hostPlatform, setHostPlatform] = useState("");
 
+  useEffect(() => {
+    if (
+      !shouldFallbackSettingsUsageTabToApp({
+        activeTab: usageActiveTab === "app" ? "app" : "codingPlan",
+        checkingCodingPlanTab: checkingUsageCodingPlanTab,
+        loadingModelProviders: usageProviderSettingsLoading,
+        showCodingPlanTab: showUsageCodingPlanTab,
+      })
+    ) {
+      return;
+    }
+
+    // 剩余额度入口会先写入 Coding Plan tab 意图，再打开设置页。
+    // 如果首帧 provider/entitlement 仍在加载就立刻回退，会让“更多”看起来只打开了 App Usage。
+    // 这里等数据确认没有套餐后再回退，避免空入口误导用户。
+    setUsageActiveTab("app");
+  }, [
+    checkingUsageCodingPlanTab,
+    showUsageCodingPlanTab,
+    usageSubscribedTeamProducts.length,
+    usageActiveTab,
+    usageProviderSettingsLoading,
+  ]);
+
   useEffect(
     () =>
       addPendingSettingsSectionListener((section, detail) => {
@@ -327,6 +748,9 @@ export function SettingsPage({
         setActiveSettingsSection(section, activeSection);
         // 设置入口是一级路由边界。即使仍落在同一 section，也必须销毁旧的 New/Edit/Detail 子状态。
         setSettingsSectionNavigationVersion((version) => version + 1);
+        if (section === "usage" && detail?.usageTab) {
+          setUsageActiveTab(detail.usageTab);
+        }
         if (resolveSettingsSection(section) === "plugin" && detail?.pluginTab) {
           setPluginTab(detail.pluginTab);
           setPluginNavigationOrigin(detail.pluginOrigin);
@@ -358,7 +782,7 @@ export function SettingsPage({
           settings.embeddedBrowserAllowInsecureCertificates ?? false,
         );
         setTaskAutoArchiveEnabled(settings.taskAutoArchiveEnabled ?? false);
-        setTaskAutoArchiveOlderThanDays(settings.taskAutoArchiveOlderThanDays ?? 30);
+        setTaskAutoArchiveOlderThanDays(settings.taskAutoArchiveOlderThanDays ?? 7);
         setCloseToTrayOnWindows(settings.closeToTrayOnWindows ?? true);
         setDesktopChromiumHardwareAccelerationEnabled(
           settings.desktopChromiumHardwareAccelerationEnabled ?? true,
@@ -409,7 +833,16 @@ export function SettingsPage({
   }, [sharedSettings]);
   const handleTerminalInheritSystemProfileChange = useCallback(
     async (enabled: boolean) => {
-      await services.settingService.update({ terminalInheritSystemProfile: enabled });
+      await runSettingsActionAsync({
+        featureId: "settings.terminal",
+        action: "toggle_system_profile",
+        trigger: "switch",
+        operation: () => services.settingService.update({ terminalInheritSystemProfile: enabled }),
+        completed: {
+          resultSource: "setting_service",
+          stateAfter: enabled ? "enabled" : "disabled",
+        },
+      });
       setTerminalInheritSystemProfile(enabled);
     },
     [services.settingService],
@@ -417,58 +850,119 @@ export function SettingsPage({
   const handleTerminalFontFamilyChange = useCallback(
     async (fontFamily: string) => {
       const normalizedFontFamily = fontFamily.trim();
-      await services.settingService.update({ terminalFontFamily: normalizedFontFamily });
+      await runSettingsActionAsync({
+        featureId: "settings.terminal",
+        action: "save_font_family",
+        trigger: "button",
+        operation: () =>
+          services.settingService.update({ terminalFontFamily: normalizedFontFamily }),
+        completed: { resultSource: "setting_service", configured: normalizedFontFamily.length > 0 },
+      });
       setTerminalFontFamily(normalizedFontFamily);
     },
     [services.settingService],
   );
   const handleIntegratedTerminalShellChange = useCallback(
     async (selection: IntegratedTerminalShellSelection) => {
-      await services.settingService.update({ integratedTerminalShell: selection });
+      await runSettingsActionAsync({
+        featureId: "settings.terminal",
+        action: "change_shell",
+        trigger: "select",
+        operation: () => services.settingService.update({ integratedTerminalShell: selection }),
+        completed: {
+          resultSource: "setting_service",
+          valueAfter: selection.mode === "auto" ? "auto" : "explicit",
+        },
+      });
       setIntegratedTerminalShell(selection);
     },
     [services.settingService],
   );
   const handleNativeSearchEnhancementsEnabledChange = useCallback(
     async (enabled: boolean) => {
-      await updateSharedSettings({ nativeSearchEnhancementsEnabled: enabled });
+      await runSettingsActionAsync({
+        featureId: "settings.search",
+        action: "toggle_native_search",
+        trigger: "switch",
+        operation: () => updateSharedSettings({ nativeSearchEnhancementsEnabled: enabled }),
+        completed: {
+          resultSource: "shared_settings",
+          stateAfter: enabled ? "enabled" : "disabled",
+        },
+      });
     },
     [updateSharedSettings],
   );
   const handleAskUserQuestionAutoResolutionEnabledChange = useCallback(
     async (enabled: boolean) => {
-      await updateSharedSettings({ askUserQuestionAutoResolutionEnabled: enabled });
+      await runSettingsActionAsync({
+        featureId: "settings.conversation",
+        action: "toggle_ask_user_auto_resolution",
+        trigger: "switch",
+        operation: () => updateSharedSettings({ askUserQuestionAutoResolutionEnabled: enabled }),
+        completed: {
+          resultSource: "shared_settings",
+          stateAfter: enabled ? "enabled" : "disabled",
+        },
+      });
     },
     [updateSharedSettings],
   );
-  // 工具搜索模式写共享设置（单一 owner）；Host 只在新建或冷恢复的 materialization 阶段读取，
-  // 不假装热会话已换模式，也不建第二条写路径。
-  const handleToolSearchModeChange = useCallback(
-    async (mode: AppToolSearchMode) => {
-      await updateSharedSettings({ toolSearchMode: mode });
+  const handleModelIoFullRetentionEnabledChange = useCallback(
+    async (enabled: boolean) => {
+      await runSettingsActionAsync({
+        featureId: "settings.conversation",
+        action: "toggle_model_io_retention",
+        trigger: "switch",
+        operation: () => updateSharedSettings({ modelIoFullRetentionEnabled: enabled }),
+        completed: {
+          resultSource: "shared_settings",
+          stateAfter: enabled ? "enabled" : "disabled",
+        },
+      });
     },
     [updateSharedSettings],
   );
   const handleMemoryEnabledChange = useCallback(
     async (enabled: boolean) => {
-      await (async () => {
-        await updateSharedSettings({ memoryEnabled: enabled });
-        // 手动修改反向回写 record，换号同步不会复活旧值；失败不阻塞开关。
-        await onboardingRecordService
-          ?.updateRecordPreferences({ memoryEnabled: enabled })
-          .catch((cause: unknown) => {
-            logger.warn("[settings] 回写引导记录失败", cause);
-          });
-      })();
+      await runSettingsActionAsync({
+        featureId: "settings.memory",
+        action: "toggle_memory",
+        trigger: "switch",
+        operation: async () => {
+          await updateSharedSettings({ memoryEnabled: enabled });
+          // 手动修改反向回写 record，换号同步不会复活旧值；失败不阻塞开关。
+          await onboardingRecordService
+            ?.updateRecordPreferences({ memoryEnabled: enabled })
+            .catch((cause: unknown) => {
+              console.warn("[settings] 回写引导记录失败", String(cause));
+            });
+        },
+        completed: {
+          resultSource: "shared_settings",
+          stateAfter: enabled ? "enabled" : "disabled",
+        },
+      });
     },
     [updateSharedSettings],
   );
   const handleHttpProxyChange = useCallback(
     async (proxy: string) => {
       const normalizedProxy = proxy.trim();
-      await services.settingService.update({
-        // Bugfix: RPC 会丢弃 undefined；清空代理必须传空串，由服务层删除旧字段。
-        httpProxy: normalizedProxy,
+      await runSettingsActionAsync({
+        featureId: "settings.network",
+        action: "save_http_proxy",
+        trigger: "button",
+        operation: () =>
+          services.settingService.update({
+            // Bugfix: RPC 会丢弃 undefined；清空代理必须传空串，由服务层删除旧字段。
+            httpProxy: normalizedProxy,
+          }),
+        completed: {
+          resultSource: "setting_service",
+          configured: normalizedProxy.length > 0,
+          requiresRestart: true,
+        },
       });
       setHttpProxy(normalizedProxy);
       toast(intl.formatMessage({ id: "settings.httpProxySavedHint" }));
@@ -482,9 +976,16 @@ export function SettingsPage({
         .map((token) => token.trim())
         .filter(Boolean)
         .join(",");
-      await services.settingService.update({
-        // Bugfix: 清空 No Proxy 必须传空串，否则旧绕过规则会继续影响下次启动。
-        httpProxyNoProxy: normalizedNoProxy,
+      await runSettingsActionAsync({
+        featureId: "settings.network",
+        action: "save_no_proxy",
+        trigger: "button",
+        operation: () =>
+          services.settingService.update({
+            // Bugfix: 清空 No Proxy 必须传空串，否则旧绕过规则会继续影响下次启动。
+            httpProxyNoProxy: normalizedNoProxy,
+          }),
+        completed: { resultSource: "setting_service", configured: normalizedNoProxy.length > 0 },
       });
       setHttpProxyNoProxy(normalizedNoProxy);
       toast(intl.formatMessage({ id: "settings.httpProxySavedHint" }));
@@ -494,9 +995,20 @@ export function SettingsPage({
   const handleHttpProxyCaCertPathChange = useCallback(
     async (caCertPath: string) => {
       const normalizedCaCertPath = caCertPath.trim();
-      await services.settingService.update({
-        // Bugfix: 清空自定义 CA 必须传空串，否则旧 NODE_EXTRA_CA_CERTS 路径会残留。
-        httpProxyCaCertPath: normalizedCaCertPath,
+      await runSettingsActionAsync({
+        featureId: "settings.network",
+        action: "save_ca_certificate",
+        trigger: "button",
+        operation: () =>
+          services.settingService.update({
+            // Bugfix: 清空自定义 CA 必须传空串，否则旧 NODE_EXTRA_CA_CERTS 路径会残留。
+            httpProxyCaCertPath: normalizedCaCertPath,
+          }),
+        completed: {
+          resultSource: "setting_service",
+          configured: normalizedCaCertPath.length > 0,
+          requiresRestart: true,
+        },
       });
       setHttpProxyCaCertPath(normalizedCaCertPath);
       toast(intl.formatMessage({ id: "settings.httpProxySavedHint" }));
@@ -505,7 +1017,14 @@ export function SettingsPage({
   );
   const handleDataBaseDirChange = useCallback(
     async (dir: string) => {
-      await services.settingService.updateDataBaseDir(dir || undefined);
+      await runSettingsActionAsync({
+        featureId: "settings.storage",
+        action: "change_data_directory",
+        trigger: "button",
+        operation: () => services.settingService.updateDataBaseDir(dir || undefined),
+        completed: { resultSource: "setting_service", requiresRestart: true },
+        failureStage: "data_directory_update",
+      });
       // Bugfix: 迁移失败时不能先把本地状态改成失败路径，否则设置页会误显示为已切换。
       setDataBaseDir(dir);
     },
@@ -513,21 +1032,45 @@ export function SettingsPage({
   );
   const handleTaskAutoArchiveEnabledChange = useCallback(
     async (enabled: boolean) => {
-      await services.settingService.update({ taskAutoArchiveEnabled: enabled });
+      await runSettingsActionAsync({
+        featureId: "settings.task",
+        action: "toggle_auto_archive",
+        trigger: "switch",
+        operation: () => services.settingService.update({ taskAutoArchiveEnabled: enabled }),
+        completed: {
+          resultSource: "setting_service",
+          stateAfter: enabled ? "enabled" : "disabled",
+        },
+      });
       setTaskAutoArchiveEnabled(enabled);
     },
     [services.settingService],
   );
   const handleTaskAutoArchiveOlderThanDaysChange = useCallback(
     async (days: number) => {
-      await services.settingService.update({ taskAutoArchiveOlderThanDays: days });
+      await runSettingsActionAsync({
+        featureId: "settings.task",
+        action: "change_auto_archive_days",
+        trigger: "select",
+        operation: () => services.settingService.update({ taskAutoArchiveOlderThanDays: days }),
+        completed: { resultSource: "setting_service", valueAfter: String(days) },
+      });
       setTaskAutoArchiveOlderThanDays(days);
     },
     [services.settingService],
   );
   const handleCloseToTrayOnWindowsChange = useCallback(
     async (enabled: boolean) => {
-      await services.settingService.update({ closeToTrayOnWindows: enabled });
+      await runSettingsActionAsync({
+        featureId: "settings.desktop",
+        action: "toggle_close_to_tray",
+        trigger: "switch",
+        operation: () => services.settingService.update({ closeToTrayOnWindows: enabled }),
+        completed: {
+          resultSource: "setting_service",
+          stateAfter: enabled ? "enabled" : "disabled",
+        },
+      });
       platform.syncAppSettings?.({ closeToTrayOnWindows: enabled });
       setCloseToTrayOnWindows(enabled);
     },
@@ -536,13 +1079,33 @@ export function SettingsPage({
   // keep-awake：走 useSettings 统一写盘 + syncAppSettings，和 Automations/创建页入口共享同一状态源。
   const handleKeepAwakeWhileRunningChange = useCallback(
     async (enabled: boolean) => {
-      await updateSharedSettings({ keepAwakeWhileRunning: enabled });
+      await runSettingsActionAsync({
+        featureId: "settings.desktop",
+        action: "toggle_keep_awake",
+        trigger: "switch",
+        operation: () => updateSharedSettings({ keepAwakeWhileRunning: enabled }),
+        completed: {
+          resultSource: "shared_settings",
+          stateAfter: enabled ? "enabled" : "disabled",
+        },
+      });
     },
     [updateSharedSettings],
   );
   const handleDesktopChromiumHardwareAccelerationChange = useCallback(
     async (enabled: boolean) => {
-      await services.settingService.update({ desktopChromiumHardwareAccelerationEnabled: enabled });
+      await runSettingsActionAsync({
+        featureId: "settings.desktop",
+        action: "toggle_hardware_acceleration",
+        trigger: "switch",
+        operation: () =>
+          services.settingService.update({ desktopChromiumHardwareAccelerationEnabled: enabled }),
+        completed: {
+          resultSource: "setting_service",
+          stateAfter: enabled ? "enabled" : "disabled",
+          requiresRestart: true,
+        },
+      });
       setDesktopChromiumHardwareAccelerationEnabled(enabled);
       toast(
         intl.formatMessage({
@@ -554,7 +1117,18 @@ export function SettingsPage({
   );
   const handleEmbeddedBrowserAllowInsecureCertificatesChange = useCallback(
     async (enabled: boolean) => {
-      await services.settingService.update({ embeddedBrowserAllowInsecureCertificates: enabled });
+      await runSettingsActionAsync({
+        featureId: "settings.browser",
+        action: "toggle_insecure_certificates",
+        trigger: "switch",
+        operation: () =>
+          services.settingService.update({ embeddedBrowserAllowInsecureCertificates: enabled }),
+        completed: {
+          resultSource: "setting_service",
+          stateAfter: enabled ? "enabled" : "disabled",
+          requiresRestart: true,
+        },
+      });
       setEmbeddedBrowserAllowInsecureCertificates(enabled);
       // 证书策略在 main 启动时装到 Session 上，改完必须重启才会换掉 verifyProc。
       toast(
@@ -567,56 +1141,125 @@ export function SettingsPage({
   );
   const handleReceivePreviewUpdatesChange = useCallback(
     async (enabled: boolean) => {
-      await updateSharedSettings({ receivePreviewUpdates: enabled });
+      await runSettingsActionAsync({
+        featureId: "settings.update",
+        action: "toggle_preview_updates",
+        trigger: "switch",
+        operation: () => updateSharedSettings({ receivePreviewUpdates: enabled }),
+        completed: {
+          resultSource: "shared_settings",
+          stateAfter: enabled ? "enabled" : "disabled",
+        },
+      });
       setReceivePreviewUpdates(enabled);
     },
     [updateSharedSettings],
   );
   const handleAutoDownloadAndInstallUpdatesChange = useCallback(
     async (enabled: boolean) => {
-      await updateSharedSettings({ autoDownloadAndInstallUpdates: enabled });
+      await runSettingsActionAsync({
+        featureId: "settings.update",
+        action: "toggle_auto_update",
+        trigger: "switch",
+        operation: () => updateSharedSettings({ autoDownloadAndInstallUpdates: enabled }),
+        completed: {
+          resultSource: "shared_settings",
+          stateAfter: enabled ? "enabled" : "disabled",
+        },
+      });
       setAutoDownloadAndInstallUpdates(enabled);
     },
     [updateSharedSettings],
   );
   const handleMessageStreamShowReasoningChange = useCallback(
     async (enabled: boolean) => {
-      await updateSharedSettings({ messageStreamShowReasoning: enabled });
+      await runSettingsActionAsync({
+        featureId: "settings.conversation",
+        action: "toggle_show_reasoning",
+        trigger: "switch",
+        operation: () => updateSharedSettings({ messageStreamShowReasoning: enabled }),
+        completed: {
+          resultSource: "shared_settings",
+          stateAfter: enabled ? "enabled" : "disabled",
+        },
+      });
       setMessageStreamShowReasoning(enabled);
     },
     [updateSharedSettings],
   );
   const handleMessageStreamShowTodosChange = useCallback(
     async (enabled: boolean) => {
-      await updateSharedSettings({ messageStreamShowTodos: enabled });
+      await runSettingsActionAsync({
+        featureId: "settings.conversation",
+        action: "toggle_show_todos",
+        trigger: "switch",
+        operation: () => updateSharedSettings({ messageStreamShowTodos: enabled }),
+        completed: {
+          resultSource: "shared_settings",
+          stateAfter: enabled ? "enabled" : "disabled",
+        },
+      });
       setMessageStreamShowTodos(enabled);
     },
     [updateSharedSettings],
   );
   const handleToolGroupingExploreEnabledChange = useCallback(
     async (enabled: boolean) => {
-      await updateSharedSettings({ toolGroupingExploreEnabled: enabled });
+      await runSettingsActionAsync({
+        featureId: "settings.tool_grouping",
+        action: "toggle_explore_grouping",
+        trigger: "switch",
+        operation: () => updateSharedSettings({ toolGroupingExploreEnabled: enabled }),
+        completed: {
+          resultSource: "shared_settings",
+          stateAfter: enabled ? "enabled" : "disabled",
+        },
+      });
       setToolGroupingExploreEnabled(enabled);
     },
     [updateSharedSettings],
   );
   const handleToolGroupingTerminalEnabledChange = useCallback(
     async (enabled: boolean) => {
-      await updateSharedSettings({ toolGroupingTerminalEnabled: enabled });
+      await runSettingsActionAsync({
+        featureId: "settings.tool_grouping",
+        action: "toggle_terminal_grouping",
+        trigger: "switch",
+        operation: () => updateSharedSettings({ toolGroupingTerminalEnabled: enabled }),
+        completed: {
+          resultSource: "shared_settings",
+          stateAfter: enabled ? "enabled" : "disabled",
+        },
+      });
       setToolGroupingTerminalEnabled(enabled);
     },
     [updateSharedSettings],
   );
   const handleToolGroupingChangesEnabledChange = useCallback(
     async (enabled: boolean) => {
-      await updateSharedSettings({ toolGroupingChangesEnabled: enabled });
+      await runSettingsActionAsync({
+        featureId: "settings.tool_grouping",
+        action: "toggle_changes_grouping",
+        trigger: "switch",
+        operation: () => updateSharedSettings({ toolGroupingChangesEnabled: enabled }),
+        completed: {
+          resultSource: "shared_settings",
+          stateAfter: enabled ? "enabled" : "disabled",
+        },
+      });
       setToolGroupingChangesEnabled(enabled);
     },
     [updateSharedSettings],
   );
   const handleZCodeInteractionBehaviorChange = useCallback(
     async (behavior: ZCodeInteractionBehavior) => {
-      await updateSharedSettings({ zcodeInteractionBehavior: behavior });
+      await runSettingsActionAsync({
+        featureId: "settings.conversation",
+        action: "change_interaction_behavior",
+        trigger: "select",
+        operation: () => updateSharedSettings({ zcodeInteractionBehavior: behavior }),
+        completed: { resultSource: "shared_settings", valueAfter: behavior },
+      });
       setZCodeInteractionBehavior(behavior);
     },
     [updateSharedSettings],
@@ -624,11 +1267,21 @@ export function SettingsPage({
   const handleFooterLocaleChange = useCallback(
     (value: string) => {
       if (value === "system") {
-        setLocalePreference("system");
+        runUserAction({
+          input: { featureId: "settings.locale", action: "change_locale", trigger: "select" },
+          operation: () => setLocalePreference("system"),
+          completed: { resultSource: "local_commit", valueAfter: "system" },
+          failureStage: "local_commit",
+        });
         return;
       }
       if (value === "zh-CN" || value === "en-US") {
-        setLocalePreference(value as Locale);
+        runUserAction({
+          input: { featureId: "settings.locale", action: "change_locale", trigger: "select" },
+          operation: () => setLocalePreference(value as Locale),
+          completed: { resultSource: "local_commit", valueAfter: value },
+          failureStage: "local_commit",
+        });
       }
     },
     [setLocalePreference],
@@ -642,14 +1295,41 @@ export function SettingsPage({
         value === "zai-dark" ||
         value === "system"
       ) {
-        setTheme(value as Theme);
+        runUserAction({
+          input: { featureId: "settings.appearance", action: "change_theme", trigger: "select" },
+          operation: () => setTheme(value as Theme),
+          completed: { resultSource: "local_commit", valueAfter: value },
+          failureStage: "local_commit",
+        });
       }
     },
     [setTheme],
   );
   const handleCodePreviewSettingsChange = useCallback(
     (patch: Parameters<typeof setCodePreviewSettings>[0]) => {
-      return setCodePreviewSettings(patch);
+      const [key] = Object.keys(patch);
+      const action =
+        key === "lightTheme"
+          ? "change_code_light_theme"
+          : key === "darkTheme"
+            ? "change_code_dark_theme"
+            : key === "showLineNumbers"
+              ? "toggle_code_line_numbers"
+              : key === "wrapLongLines"
+                ? "toggle_code_line_wrap"
+                : "change_code_font_size";
+      const value = Object.values(patch)[0];
+      return runUserAction({
+        input: { featureId: "settings.appearance", action, trigger: "select" },
+        operation: () => setCodePreviewSettings(patch),
+        completed: {
+          resultSource: "local_commit",
+          ...(typeof value === "boolean"
+            ? { stateAfter: value ? ("enabled" as const) : ("disabled" as const) }
+            : { valueAfter: String(value) }),
+        },
+        failureStage: "local_commit",
+      });
     },
     [setCodePreviewSettings],
   );
@@ -727,12 +1407,21 @@ export function SettingsPage({
                       })}
                       className="m-1 w-[calc(100%-0.5rem)] justify-start gap-2 rounded-xl px-1.5 text-foreground-subtle hover:bg-surface-hover hover:text-foreground max-lg:m-1 max-lg:size-10 max-lg:justify-center max-lg:px-0"
                       onClick={() => {
-                        (() => {
-                          if (pluginNavigationOrigin === "plugin-store") {
-                            requestPluginStoreOpen("user");
-                          }
-                          onBack?.();
-                        })();
+                        runUserAction({
+                          input: {
+                            featureId: "settings.navigation",
+                            action: "back_to_workspace",
+                            trigger: "button",
+                          },
+                          operation: () => {
+                            if (pluginNavigationOrigin === "plugin-store") {
+                              requestPluginStoreOpen("user");
+                            }
+                            onBack?.();
+                          },
+                          completed: { resultSource: "local_commit" },
+                          failureStage: "navigation_commit",
+                        });
                       }}
                     >
                       <ArrowLeft className="size-4" />
@@ -792,11 +1481,20 @@ export function SettingsPage({
                               aria-current={isActive ? "page" : undefined}
                               data-testid={testId(TID_SETTINGS_SECTION_NAV, id)}
                               onClick={() => {
-                                (() => {
-                                  setPluginNavigationOrigin(undefined);
-                                  setSettingsSectionNavigationVersion((version) => version + 1);
-                                  setActiveSettingsSection(id);
-                                })();
+                                runUserAction({
+                                  input: {
+                                    featureId: "settings.navigation",
+                                    action: "open_section",
+                                    trigger: "button",
+                                  },
+                                  operation: () => {
+                                    setPluginNavigationOrigin(undefined);
+                                    setSettingsSectionNavigationVersion((version) => version + 1);
+                                    setActiveSettingsSection(id);
+                                  },
+                                  completed: { resultSource: "local_commit", sectionId: id },
+                                  failureStage: "navigation_commit",
+                                });
                               }}
                             >
                               <span className="truncate text-ui-base text-foreground">{label}</span>
@@ -813,7 +1511,16 @@ export function SettingsPage({
                   label={intl.formatMessage({ id: "settings.onboarding" })}
                   className="mt-4 border border-dashed border-border hover:border-border-hover"
                   onClick={() => {
-                    requestOnboardingDialog();
+                    runUserAction({
+                      input: {
+                        featureId: "settings.navigation",
+                        action: "open_onboarding",
+                        trigger: "button",
+                      },
+                      operation: requestOnboardingDialog,
+                      completed: { resultSource: "local_commit" },
+                      failureStage: "dialog_open",
+                    });
                   }}
                 >
                   <span className="text-ui-base text-foreground">
@@ -830,8 +1537,13 @@ export function SettingsPage({
                   onThemeChange={handleFooterThemeChange}
                   onSettingsButtonClick={onBack}
                   onUsageClick={handleOpenUsageSettings}
+                  onUpgradeClick={handleOpenCodingPlanUpgradeSettings}
+                  onLogin={onLogin}
+                  onLogout={onLogout}
                   settingsButtonMode="back"
-                  // 偏好菜单在工作区和设置页共享；透传桌面能力，保留设置页里的界面缩放入口。
+                  user={user}
+                  // 头像菜单是 WorkspaceSidebarFooter 的共享菜单，Settings 场景不能丢失桌面平台能力。
+                  // 之前这里没透传 isDesktop，导致同一个头像菜单在设置页缺少界面缩放入口。
                   isDesktop={isDesktop}
                 />
               </div>
@@ -925,6 +1637,13 @@ export function SettingsPage({
                                 })}
                               </span>
                             ) : null}
+                            {activeSection === "usage" ? (
+                              <SettingsUsageProviderTabs
+                                activeTab={usageActiveTab}
+                                codingPlanSources={usageCodingPlanSources}
+                                onTabChange={handleUsageTabSelect}
+                              />
+                            ) : null}
                           </div>
                         </div>
                         {activeSection === "general" ? (
@@ -955,16 +1674,41 @@ export function SettingsPage({
                             integratedTerminalShell={integratedTerminalShell}
                             integratedTerminalShellOptions={integratedTerminalShellOptions}
                             nativeSearchEnhancementsEnabled={nativeSearchEnhancementsEnabled}
-                            toolSearchMode={toolSearchMode}
                             httpProxy={httpProxy}
                             httpProxyNoProxy={httpProxyNoProxy}
                             httpProxyCaCertPath={httpProxyCaCertPath}
                             defaultHomeDir={defaultHomeDir}
                             showIntegratedTerminalShell={hostPlatform === "win32"}
                             setLocalePreference={handleFooterLocaleChange}
-                            setNotificationEnabled={(enabled) => setNotificationEnabled(enabled)}
+                            setNotificationEnabled={(enabled) =>
+                              runUserAction({
+                                input: {
+                                  featureId: "settings.notification",
+                                  action: "toggle_notification",
+                                  trigger: "switch",
+                                },
+                                operation: () => setNotificationEnabled(enabled),
+                                completed: {
+                                  resultSource: "local_commit",
+                                  stateAfter: enabled ? "enabled" : "disabled",
+                                },
+                                failureStage: "local_commit",
+                              })
+                            }
                             setNotificationSoundEnabled={(enabled) =>
-                              setNotificationSoundEnabled(enabled)
+                              runUserAction({
+                                input: {
+                                  featureId: "settings.notification",
+                                  action: "toggle_notification_sound",
+                                  trigger: "switch",
+                                },
+                                operation: () => setNotificationSoundEnabled(enabled),
+                                completed: {
+                                  resultSource: "local_commit",
+                                  stateAfter: enabled ? "enabled" : "disabled",
+                                },
+                                failureStage: "local_commit",
+                              })
                             }
                             taskAutoArchiveEnabled={taskAutoArchiveEnabled}
                             taskAutoArchiveOlderThanDays={taskAutoArchiveOlderThanDays}
@@ -977,6 +1721,7 @@ export function SettingsPage({
                             askUserQuestionAutoResolutionEnabled={
                               askUserQuestionAutoResolutionEnabled
                             }
+                            modelIoFullRetentionEnabled={modelIoFullRetentionEnabled}
                             onDataBaseDirChange={handleDataBaseDirChange}
                             onSelectDataBaseDir={selectDirectory}
                             onTerminalInheritSystemProfileChange={
@@ -987,7 +1732,9 @@ export function SettingsPage({
                             onNativeSearchEnhancementsEnabledChange={
                               handleNativeSearchEnhancementsEnabledChange
                             }
-                            onToolSearchModeChange={handleToolSearchModeChange}
+                            onModelIoFullRetentionEnabledChange={
+                              handleModelIoFullRetentionEnabledChange
+                            }
                             onHttpProxyChange={handleHttpProxyChange}
                             onHttpProxyNoProxyChange={handleHttpProxyNoProxyChange}
                             onHttpProxyCaCertPathChange={handleHttpProxyCaCertPathChange}
@@ -1021,7 +1768,18 @@ export function SettingsPage({
                             onAskUserQuestionAutoResolutionEnabledChange={
                               handleAskUserQuestionAutoResolutionEnabledChange
                             }
-                            onOpenOnboardingDialog={() => requestOnboardingDialog()}
+                            onOpenOnboardingDialog={() =>
+                              runUserAction({
+                                input: {
+                                  featureId: "settings.navigation",
+                                  action: "open_onboarding",
+                                  trigger: "button",
+                                },
+                                operation: requestOnboardingDialog,
+                                completed: { resultSource: "local_commit" },
+                                failureStage: "dialog_open",
+                              })
+                            }
                           />
                         ) : activeSection === "appearance" ? (
                           <AppearanceSectionContent
@@ -1030,7 +1788,21 @@ export function SettingsPage({
                             theme={theme}
                             setTheme={(nextTheme) => handleFooterThemeChange(nextTheme)}
                             uiFontSizePx={uiFontSizePx}
-                            setUiFontSizePx={(fontSizePx) => setUiFontSizePx(fontSizePx)}
+                            setUiFontSizePx={(fontSizePx) =>
+                              runUserAction({
+                                input: {
+                                  featureId: "settings.appearance",
+                                  action: "change_ui_font_size",
+                                  trigger: "keyboard",
+                                },
+                                operation: () => setUiFontSizePx(fontSizePx),
+                                completed: {
+                                  resultSource: "local_commit",
+                                  valueAfter: String(fontSizePx),
+                                },
+                                failureStage: "local_commit",
+                              })
+                            }
                           />
                         ) : activeSection === "shortcuts" ? (
                           <ShortcutSettingsSection isDesktop={Boolean(isDesktop)} />
@@ -1111,7 +1883,13 @@ export function SettingsPage({
                             isDesktop={isDesktop}
                           />
                         ) : activeSection === "usage" ? (
-                          <UsageStatsSection />
+                          <UsageStatsSection
+                            activeTab={usageActiveTab}
+                            providerSourcesLoading={usageProviderSettingsLoading}
+                            selectedCodingPlanSource={selectedUsageCodingPlanSource}
+                            workspaceIdentity={activeWorkspaceIdentity}
+                            workspacePath={activeWorkspacePath ?? undefined}
+                          />
                         ) : activeSection === "subagents" ? (
                           <SubagentsSection
                             onManageModels={handleOpenModelProviderSettings}

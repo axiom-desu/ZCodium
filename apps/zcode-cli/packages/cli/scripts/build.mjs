@@ -1,8 +1,5 @@
 import { chmod, readFile, rm } from "node:fs/promises";
-import {
-  readThirdPartyNotices,
-  stageThirdPartyNotices,
-} from "../../../../../scripts/third-party-notices.mjs";
+import { readThirdPartyNotices, stageThirdPartyNotices } from "../../../../../scripts/third-party-notices.mjs";
 import { basename, dirname, relative, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 import { build } from "esbuild";
@@ -199,23 +196,7 @@ export const resolveBuildAliases = ({
     rootDirectory,
     "../../packages/shared/src/zcodeEndpoint.ts",
   ),
-  // 插件 UI（MCP Apps）协议子路径：adapters/core/contracts 的 dist 引用它，同样要先于通用入口声明。
-  "@zcode/shared/mcp-apps": resolve(rootDirectory, "../../packages/shared/src/mcp-apps/index.ts"),
   "@zcode/shared/node": resolve(rootDirectory, "../../packages/shared/src/node.ts"),
-  // esbuild 的通用 shared alias 会吞掉子路径，内置资产合同必须显式解析。
-  "@zcode/shared/builtin-plugin-assets": resolve(
-    rootDirectory,
-    "../../packages/shared/src/builtinPluginAssets.ts",
-  ),
-  // Office seed 使用公开 Node 适配器与纯契约；必须先于通用 alias，否则会拼成 index.ts/<subpath>。
-  "@zcode/shared/office-viewer-assets-contract": resolve(
-    rootDirectory,
-    "../../packages/shared/src/officeViewerAssets.ts",
-  ),
-  "@zcode/shared/office-viewer-assets": resolve(
-    rootDirectory,
-    "../../packages/shared/src/officeViewerAssetsNode.ts",
-  ),
   "@zcode/shared": resolve(rootDirectory, "../../packages/shared/src/index.ts"),
   "@zcode/core": resolve(cliDirectory, "../core/dist/index.js"),
 });

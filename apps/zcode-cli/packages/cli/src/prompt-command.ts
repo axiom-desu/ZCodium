@@ -1,10 +1,10 @@
-import { safeLogArgs, safeDiagnosticFrames } from "@zcode/shared";
 import { extname } from "node:path";
-import { formatJson, PresentationSurface } from "@zcode/core";
+import { formatJson, type PresentationSurface } from "@zcode/core";
 import type { RunContext, GlobalOptions } from "@zcode/shared-types";
 import { loadBootstrapModule } from "./bootstrap-loader.js";
 import {
   buildManualSkillPrompt,
+  createCommandCenter,
   formatSlashCommandHelp,
   parseSlashCommand,
 } from "./command-center.js";
@@ -16,10 +16,7 @@ import {
   readHeadlessRuntimeFacts,
   waitForHeadlessWorkflowSettle,
 } from "./headless-workflow.js";
-import {
-  isRetiredAccountCommand,
-  retiredAccountCommandResponse,
-} from "./retired-account-command.js";
+import { runLoginCommand, runLogoutCommand } from "./login-command.js";
 import { resolveResumeSession } from "./resume.js";
 import { readRuntimeEventSubscriber } from "./runtime-event-subscriber.js";
 import {
@@ -28,25 +25,14 @@ import {
   runCliCleanupWithTimeout,
 } from "./shutdown.js";
 import { runSkillsCommand } from "./skills-command.js";
+import type { CommandCenterApp, SlashCommand } from "./command-center.js";
 import type {
   CliPermissionMode,
   CliResumeRequest,
   ModeCapableApp,
   RunDependencies,
 } from "./cli-types.js";
-import {
-  wantsJsonSummary,
-  wantsEventStream,
-  routesToPromptCommandCenter,
-  runPromptCommandCenterCommand,
-  listCustomCommandsForPrompt,
-} from "./prompt-command-center.js";
 
-const IMAGE_EXTENSIONS = new Set([".gif", ".jpeg", ".jpg", ".png", ".webp"]);
-const VIDEO_EXTENSIONS = new Set([".mp4", ".m4v", ".mov", ".webm", ".mkv", ".avi"]);
-const EMPTY_PROMPT_ERROR = "--prompt requires non-empty text.";
-const MEMORY_BENCH_DISABLED_ERROR =
-  "--memory-bench 目前只在 bootstrap 会话可用；请移除 --memory-bench 或改用受支持的会话。";
 /**
  * Does this run print a JSON summary at the end?
  *
@@ -55,6 +41,22 @@ const MEMORY_BENCH_DISABLED_ERROR =
  * `options.json` here is a trap: `--output-format json` would parse fine and
  * then silently print plain text.
  */
+const wantsJsonSummary = (options: GlobalOptions): boolean =>
+  options.outputFormat === undefined
+    ? options.json
+    : options.outputFormat === "json" || options.outputFormat === "stream-json";
+
+/** Does this run write each session event as it happens? */
+const wantsEventStream = (options: GlobalOptions): boolean =>
+  options.outputFormat === "stream-json";
+
+const IMAGE_EXTENSIONS = new Set([".gif", ".jpeg", ".jpg", ".png", ".webp"]);
+const VIDEO_EXTENSIONS = new Set([".mp4", ".m4v", ".mov", ".webm", ".mkv", ".avi"]);
+const EMPTY_PROMPT_ERROR = "--prompt requires non-empty text.";
+const MEMORY_BENCH_DISABLED_ERROR =
+  "--memory-bench requires Project Memory to be enabled (features.memory=true and memory.use=true).";
+const TARGET_SELECTION_UNAVAILABLE_ERROR =
+  "Headless goal commands cannot open an interactive replacement picker. Re-run with --target-replace or use /goal replace <objective>.";
 
 export const runPrompt = async (
   ctx: RunContext,
@@ -84,9 +86,19 @@ export const runPrompt = async (
   if (slashCommand?.type === "known" && slashCommand.name === "skill" && !slashCommand.skillName) {
     return await runSkillsCommand(ctx, options, deps, []);
   }
-  if (slashCommand && isRetiredAccountCommand(slashCommand.rawName)) {
-    ctx.stderr.write(`${retiredAccountCommandResponse(options.locale)}\n`);
-    return 1;
+  if (slashCommand?.type === "known" && slashCommand.name === "login") {
+    if (slashCommand.args.length > 0) {
+      ctx.stderr.write("Usage: /login\n");
+      return 1;
+    }
+    return await runLoginCommand(ctx, options, deps, false);
+  }
+  if (slashCommand?.type === "known" && slashCommand.name === "logout") {
+    if (slashCommand.args.length > 0) {
+      ctx.stderr.write("Usage: /logout\n");
+      return 1;
+    }
+    return await runLogoutCommand(ctx, options, deps);
   }
 
   const runtimePrompt =
@@ -100,6 +112,7 @@ export const runPrompt = async (
     | undefined;
   let closePromise: Promise<void> | undefined;
   let browserRuntime: ReturnType<typeof createCliHeadlessBrowserRuntime>;
+  let shutdownTelemetry: (() => Promise<void>) | undefined;
   // 常驻事件订阅的摘除句柄。声明在这里而不是 try 内，是为了让 finally 也能收口——
   // 任何早退（command-center 路径、抛错）都不能留下一个还在写 stdout 的 sink。
   let detachEvents: (() => void) | undefined;
@@ -121,6 +134,9 @@ export const runPrompt = async (
       await runCliCleanupWithTimeout(async () => targetApp?.close?.(), cleanupTimeoutMs);
       // Browser process 由 CLI adapter 持有；App close 悬空或失败也必须继续回收 Chromium。
       await runCliCleanupWithTimeout(async () => browserRuntime?.close(), cleanupTimeoutMs);
+      // Bug 根因：App.close 只结束 Session 并 flush，共享 OTLP Owner 过去没有进程级终态。
+      // 单次 prompt 是最外层生命周期，必须与 prepare 对称 shutdown。
+      await runCliCleanupWithTimeout(async () => shutdownTelemetry?.(), cleanupTimeoutMs);
       providerRegistryRuntime?.dispose();
     })();
     await closePromise;
@@ -164,7 +180,17 @@ export const runPrompt = async (
       stderr: ctx.stderr,
       stdout: ctx.stdout,
     });
-    const appEnv = env;
+    const prepareTelemetry =
+      deps.prepareZCodeTelemetryEnv ?? bootstrapModule?.prepareZCodeTelemetryEnv;
+    if (prepareTelemetry) {
+      shutdownTelemetry = deps.shutdownZCodeTelemetry ?? bootstrapModule?.shutdownZCodeTelemetry;
+    }
+    const appEnv = prepareTelemetry
+      ? await prepareTelemetry(env, {
+          cliVersion: version,
+          productVersion: env.ZCODE_APP_VERSION,
+        })
+      : env;
     const startProviderRegistryRuntime =
       deps.startProcessProviderRegistryRuntime ??
       bootstrapModule?.startProcessProviderRegistryRuntime;
@@ -177,14 +203,13 @@ export const runPrompt = async (
         ? {}
         : {
             standalone: {
-              ...createCliProviderCheckReporter(ctx.stderr),
+              ...createCliProviderRefreshReporter(ctx.stderr),
               ...(deps.userConfigPath ? { legacyCliUserConfigFilePath: deps.userConfigPath } : {}),
             },
           },
     );
     browserRuntime = createCliHeadlessBrowserRuntime(options, deps);
     app = await createApp({
-      loggerFactory: deps.loggerFactory,
       browserControlPort: browserRuntime?.browserControlPort,
       env: appEnv,
       // headless 没有交互审批面，core 因此退到 deny broker，于是 CreateWorkflow 的
@@ -194,14 +219,16 @@ export const runPrompt = async (
       permissionBroker: createHeadlessPermissionBroker(),
       providerRegistry: providerRegistryRuntime.runtime.registryService,
       configuredDefaultModelSelection: providerRegistryRuntime.configuredDefaultModelSelection,
+      ...(providerRegistryRuntime.providerRuntimeHeadersPort
+        ? {
+            providerRuntimeHeadersPort: providerRegistryRuntime.providerRuntimeHeadersPort,
+          }
+        : {}),
       resume: sessionId !== undefined,
       runtimeConfig: {
         ...(mode ? { mode } : {}),
         ...(toolDisallowlist ? { toolDisallowlist } : {}),
         ...(forceMcs ? { midConversationSystem: { mode: "force" as const } } : {}),
-        ...(options.toolSearchMode ? { toolSearch: { mode: options.toolSearchMode } } : {}),
-        // headless 按本次调用显式开关；不改 core 缺省值，保持 TUI 与 stdio 的既有策略。
-        dynamicWorkflowEnabled: options.enableWorkflow === true,
         memory: { extractionEnabled: options.memoryBench === true },
         modelStreaming: "on",
         presentationSurface,
@@ -389,14 +416,14 @@ export const runPrompt = async (
     ctx.stdout.write(`${turnResponses.join("\n\n")}\n`);
     return 0;
   } catch (error) {
-    const message = JSON.stringify(safeLogArgs([error]));
-    ctx.stderr.write(`Error: ${message}\n`);
+    const message = error instanceof Error ? error.message : String(error);
+    ctx.stderr.write(`Error: ${message}${traceId ? ` (traceId: ${traceId})` : ""}\n`);
     if (options.verbose) {
       if (error instanceof Error && error.cause) {
-        ctx.stderr.write(`Cause: ${JSON.stringify(safeLogArgs([error.cause]))}\n`);
+        ctx.stderr.write(`Cause: ${error.cause}\n`);
       }
       if (error instanceof Error && error.stack) {
-        ctx.stderr.write(`${safeDiagnosticFrames(error.stack).join("\n")}\n`);
+        ctx.stderr.write(`${error.stack}\n`);
       }
     }
     return 1;
@@ -413,6 +440,139 @@ function inferAttachmentTypeFromPath(path: string): "file" | "image" | "video" |
   if (VIDEO_EXTENSIONS.has(extension)) return "video";
   if (extension === ".pdf") return "pdf";
   return "file";
+}
+
+const customCommandNotFoundPattern = /not found/i;
+
+/** headless 下这条 slash 命令该走 command-center 而不是普通 prompt 路径吗？ */
+async function routesToPromptCommandCenter(
+  slashCommand: SlashCommand,
+  deps: RunDependencies,
+): Promise<boolean> {
+  if (slashCommand.type === "known") {
+    return slashCommand.name === "expert" || slashCommand.name === "goal";
+  }
+  return !(await isResolvableCustomCommand(deps, slashCommand.rawName));
+}
+
+async function isResolvableCustomCommand(deps: RunDependencies, name: string): Promise<boolean> {
+  // 保留名先问，再尝试加载——与 facade 那道 gate 的顺序逐字一致
+  // （`bootstrap/src/custom-command-prompt.ts:31`）。判据必须是同一个：facade 对保留名
+  // 直接返回 undefined、不做展开，所以这里若把一个保留名判成"可解析"，它就会以字面文本
+  // `/compress …` 被当成普通 prompt 提交给模型——静默走错路，没有任何报错。
+  //
+  // 探测刻意用「保留名检查 + load」这一对，而不是直接调 resolveZCodeCustomCommandPrompt：
+  // 后者会执行 `!` shell expansion，拿它探测等于把用户的 shell 片段跑两遍。
+  // 这一对是它的无副作用等价物（load 只读文件）。
+  if (await isReservedSlashCommandName(deps, name)) return false;
+  try {
+    await loadCustomCommandForPrompt(deps, name);
+    return true;
+  } catch (error) {
+    // 只有"不存在"算不可解析（与 buildCustomCommandPrompt 同一判据）。读盘失败、
+    // frontmatter 非法之类必须继续冒泡：把它们当成未知命令会用一句 "Unknown command"
+    // 盖掉真正的失败原因。
+    if (error instanceof Error && customCommandNotFoundPattern.test(error.message)) {
+      return false;
+    }
+    throw error;
+  }
+}
+
+async function isReservedSlashCommandName(deps: RunDependencies, name: string): Promise<boolean> {
+  if (deps.isReservedSlashCommandName) return deps.isReservedSlashCommandName(name);
+  const bootstrap = await loadBootstrapModule();
+  return bootstrap.isReservedZCodeSlashCommandName(name);
+}
+
+async function runPromptCommandCenterCommand(
+  ctx: RunContext,
+  options: GlobalOptions,
+  app: ModeCapableApp,
+  prompt: string,
+  mode: CliPermissionMode | undefined,
+  traceId: string | undefined,
+  abortSignal: AbortSignal,
+  deps: RunDependencies,
+): Promise<number> {
+  const commandCenter = createCommandCenter({
+    getApp: async () => app as unknown as CommandCenterApp,
+    getMode: () => app.getMode?.() ?? mode ?? "build",
+    listCustomCommands: () => listCustomCommandsForPrompt(deps),
+    loadCustomCommand: (name) => loadCustomCommandForPrompt(deps, name),
+    recordInputHistory: async (input, kind) => {
+      await app.recordInputHistory?.(input, kind);
+    },
+    resumeApp: async () => app as unknown as CommandCenterApp,
+    setLocale: async (locale) => {
+      if (!app.setLocale) {
+        throw new Error("Locale switching is not available in this client.");
+      }
+      return await app.setLocale(locale);
+    },
+    setMode: async (nextMode) => {
+      if (app.setMode) {
+        const result = await app.setMode(nextMode);
+        return result.mode;
+      }
+      app.runtime.updateConfig({ mode: nextMode });
+      return nextMode;
+    },
+  });
+  const result = await commandCenter(prompt, {
+    abortSignal,
+  });
+  const nextTraceId = result.traceId ?? traceId;
+  if (result.selection) {
+    ctx.stderr.write(
+      `Error: ${result.response}\n${TARGET_SELECTION_UNAVAILABLE_ERROR}${nextTraceId ? ` (traceId: ${nextTraceId})` : ""}\n`,
+    );
+    return 1;
+  }
+
+  if (options.memoryBench) {
+    await app.runtime.drainMemoryExtractions(null);
+    abortSignal.throwIfAborted();
+  }
+
+  if (wantsJsonSummary(options)) {
+    ctx.stdout.write(
+      formatJson({
+        sessionId: String(app.sessionId),
+        ...(nextTraceId ? { traceId: nextTraceId } : {}),
+        response: result.response,
+      }),
+    );
+    return 0;
+  }
+
+  ctx.stdout.write(`${result.response}\n`);
+  return 0;
+}
+
+async function listCustomCommandsForPrompt(deps: RunDependencies) {
+  const env = deps.env ?? process.env;
+  const workingDirectory = (deps.cwd ?? process.cwd)();
+  if (deps.listCustomCommands) {
+    return await deps.listCustomCommands({ env, logger: deps.logger, workingDirectory });
+  }
+  const bootstrap = await loadBootstrapModule();
+  return await bootstrap.listZCodeCustomCommands({ env, logger: deps.logger, workingDirectory });
+}
+
+async function loadCustomCommandForPrompt(deps: RunDependencies, name: string) {
+  const env = deps.env ?? process.env;
+  const workingDirectory = (deps.cwd ?? process.cwd)();
+  if (deps.loadCustomCommand) {
+    return await deps.loadCustomCommand({ env, logger: deps.logger, name, workingDirectory });
+  }
+  const bootstrap = await loadBootstrapModule();
+  return await bootstrap.loadZCodeCustomCommand({
+    env,
+    logger: deps.logger,
+    name,
+    workingDirectory,
+  });
 }
 
 const HEADLESS_WORKSPACE_HOOK_BLOCK_REASONS = [
@@ -466,9 +626,15 @@ function writeHeadlessWorkspaceHookTrustDiagnostic(
   status: Awaited<ReturnType<NonNullable<RunDependencies["inspectWorkspaceHookTrust"]>>>,
 ): void {
   ctx.stderr.write(
-    [`Workspace Hooks skipped: ${status.reasonCode}`, "Review with: zcode hooks trust review"].join(
-      "\n",
-    ) + "\n",
+    [
+      `Workspace Hooks skipped: ${status.reasonCode}`,
+      `workspace: ${status.workspaceIdentity}`,
+      `bundle: ${status.bundleDigest ?? "none"}`,
+      ...status.items
+        .filter((item) => item.configuredEnabled && item.trustState !== "trusted_persistent")
+        .map((item) => `pending digest: ${item.hookDeclarationDigest}`),
+      `Review with: zcode hooks trust review --workspace ${JSON.stringify(status.workspaceIdentity)}`,
+    ].join("\n") + "\n",
   );
 }
-import { createCliProviderCheckReporter } from "./provider-runtime-env.js";
+import { createCliProviderRefreshReporter } from "./provider-runtime-env.js";

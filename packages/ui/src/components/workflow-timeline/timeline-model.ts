@@ -17,14 +17,6 @@ import {
   type StepRunStatus,
   type WorkflowCausalityGraphData,
 } from "@/components/workflow-graph/types.js";
-import { sharedTimelineModel } from "./timeline-cache.js";
-import {
-  observePhase,
-  phaseEntryFor,
-  siteIdsOf,
-  stationUnlisted,
-  type StationUnlisted,
-} from "./station-observation.js";
 import {
   assignAirLanes,
   bandOf,
@@ -34,15 +26,6 @@ import {
   type RailSpec,
   type TimelineRailKind,
 } from "./timeline-bands.js";
-import {
-  holeTable,
-  phaseAlongsideOfRun,
-  stationFillOf,
-  tailStubOf,
-  type HoleParents,
-  type TimelineFill,
-  type TimelineHole,
-} from "./timeline-holes.js";
 
 /**
  * 时间线模型。
@@ -106,16 +89,10 @@ export interface TimelineStation {
   onLoop: boolean;
   /** 所在的轨道（`timeline-bands.ts`）；带外一律 0，也就是主线。 */
   track: number;
-  /** `settled / observed`；一个节点都没观察到时缺席。表外已结算的实例也在这两个数里。 */
+  /** `settled / observed`；一个节点都没观察到时缺席。 */
   fraction?: { settled: number; observed: number };
-  /** 界在这一站花掉的表外条目（`station-observation.ts`）；一条都没少时缺席。 */
-  unlisted?: StationUnlisted;
   /** 流式草稿里尚未闭合的最后一站。 */
   typing?: true;
-  /** 这一站是一处留白（`timeline-holes.ts`）：开放时画虚线灯。 */
-  hole?: TimelineHole;
-  /** 这一站是某次补全写进来的（display 阶段上的 `fill`）。 */
-  fill?: string;
 }
 
 /** 一条轨道上前后相接的两站之间的一段轨道；下标指向 `stations`。 */
@@ -172,15 +149,36 @@ export interface WorkflowTimelineModel {
   live: boolean;
   /** 流式草稿：站由笔逐字写出，子代理只计数不画（`draft-scan.ts`）。分析器的模型没有它。 */
   draft?: { agents: number };
-  /** 有阶段的补全的头（`timeline-holes.ts`），按 `from` 升序；没有补全时为空。 */
-  fills?: TimelineFill[];
-  /** 留白 id → 包着它的留白 id。 */
-  holeParents?: HoleParents;
-  /** 末站是尾巴留白：`open` 画淡出的虚线残段，`filled` 只留余地。 */
-  tailStub?: "open" | "filled";
 }
 
-/** `currentPhase` 与一站的关联，与 `phaseEntryFor` 同一条名字规则。 */
+interface ObservedPhase {
+  visited: boolean;
+  rounds: number;
+  settled: number;
+  observed: number;
+  /** 控制流进入过这一站（`run.phases` 里有它的进入记录）。 */
+  entered: boolean;
+}
+
+type WorkflowRunPhaseEntry = NonNullable<WorkflowRunState["phases"]>[number];
+
+/**
+ * 一站的进入记录：按名字关联（`phaseNameMatches`，规则抽到 phase-name.ts，与实例绑定共用一条）。同一个 128 字
+ * 前缀下可能有两条记录，精确的那条优先。
+ */
+function phaseEntryFor(
+  run: WorkflowRunState | undefined,
+  name: string | undefined,
+): WorkflowRunPhaseEntry | undefined {
+  const entries = run?.phases;
+  if (entries === undefined || name === undefined) return undefined;
+  return (
+    entries.find((entry) => entry.name === name) ??
+    entries.find((entry) => phaseNameMatches(name, entry.name))
+  );
+}
+
+/** `currentPhase` 与一站的关联，与 {@link phaseEntryFor} 同一条名字规则。 */
 function isCurrentPhase(run: WorkflowRunState | undefined, name: string | undefined): boolean {
   return phaseNameMatches(name, run?.currentPhase);
 }
@@ -210,30 +208,56 @@ function stationStatus(
 }
 
 /**
- * 一个模型，三处消费（不变式 1）：卡、详情页与侧栏清单在同一帧里拿到**同一个**模型对象，
- * 按 (graph, run) 的对象身份记忆——为什么身份是正确的键见 `timeline-cache.ts`。模型是只读的，
- * 没有消费者改它，所以共享顺带也是引用稳定性的来源。
+ * 一站观察到的节点：站点相同还不够——同一个站点被 k 个阶段再入时 k 张卡共享站点 id，节点还要
+ * 按实例的出生戳落到这一站，否则 visited / rounds /
+ * fraction 一起虚高 k 倍。
  */
-export function buildWorkflowTimeline(
-  input: WorkflowCausalityGraphData,
+function observePhase(
   run: WorkflowRunState | undefined,
-): WorkflowTimelineModel {
-  return sharedTimelineModel(input, run, () => computeWorkflowTimeline(input, run));
+  siteIds: ReadonlySet<string>,
+  entry: WorkflowRunPhaseEntry | undefined,
+  belongs: (node: WorkflowRunState["nodes"][number]) => boolean,
+): ObservedPhase {
+  const result: ObservedPhase = {
+    entered: false,
+    observed: 0,
+    rounds: 0,
+    settled: 0,
+    visited: false,
+  };
+  if (run === undefined) return result;
+  for (const node of run.nodes) {
+    if (!siteIds.has(node.siteId) || !belongs(node)) continue;
+    result.visited = true;
+    result.observed += 1;
+    if (node.ordinal > result.rounds) result.rounds = node.ordinal;
+    if (node.phase === "settled") result.settled += 1;
+  }
+  // 进入记录：到过 = 有节点落在这站 ∨ 控制流进入过；轮次取两者之大（单阶段循环体的第二轮
+  // 由节点数出来，零成员站的第二轮只有进入记录知道）。
+  if (entry !== undefined) {
+    result.entered = true;
+    result.visited = true;
+    if (entry.rounds > result.rounds) result.rounds = entry.rounds;
+  }
+  return result;
 }
 
-function computeWorkflowTimeline(
+/**
+ * 站点集合：成员 step 的 `source ?? id`——may-set 拷贝报的是站点 id，与 run-status.ts 的
+ * 关联键同源；漏掉 `source` 会让拷贝站永远「未到」。
+ */
+function siteIdsOf(steps: readonly WorkflowCausalityGraphData["steps"][number][]): Set<string> {
+  return new Set(steps.map((step) => step.source ?? step.id));
+}
+
+export function buildWorkflowTimeline(
   input: WorkflowCausalityGraphData,
   run: WorkflowRunState | undefined,
 ): WorkflowTimelineModel {
   const graph = withImplicitPhase(input);
   const phases = graph.phases ?? [];
   const index = new Map(phases.map((phase, i) => [phase.id, i]));
-  // 留白：开放 / 等待 / 已补。状态读 v4 归约（`run.holes` / `run.phaseHoles`）与 display 的
-  // `graph.holes` / `phases[].fill`，展示不自算。
-  const holes = holeTable(graph, phases, run, undefined);
-  // 补全后阶段表按插入位置右移：归约把 `phaseAlongside` 的 `> h` 下标一律 `+k`，这里只搬运
-  // （名字空间 → 阶段 id）；缺席时沿用 display 的 `phase.alongside`。
-  const alongsides = phaseAlongsideOfRun(run, phases);
   const members = phaseMembers(graph);
   const overlay = workflowRunOverlay(run, graph);
   const live = liveParticipantView(graph, run);
@@ -263,12 +287,10 @@ function computeWorkflowTimeline(
     seen.add(key);
     edges.push({ from, to });
   }
-  const alongsideIds = (phase: (typeof phases)[number]): readonly string[] =>
-    alongsides?.get(phase.id) ?? phase.alongside ?? [];
   const folded = foldPhaseBands(
     phases.length,
     phases.map((phase) =>
-      alongsideIds(phase).flatMap((id) => {
+      (phase.alongside ?? []).flatMap((id) => {
         const at = index.get(id);
         return at === undefined ? [] : [at];
       }),
@@ -293,13 +315,11 @@ function computeWorkflowTimeline(
   const avatarIndexes = new Map<string, number>();
   const stations: TimelineStation[] = phases.map((phase, i) => {
     const memberSteps = members.get(phase.id) ?? [];
-    const unlisted = stationUnlisted(run, binder, phase.id);
     const observed = observePhase(
       run,
       siteIdsOf(memberSteps),
       phaseEntryFor(run, phase.name),
       (node) => binder.has(phase.id, node.phaseName),
-      unlisted,
     );
     const pills: TimelinePill[] = participantsOfPhase(live.graph, phase.id).map((participant) => {
       const instance = live.instances[participant.id];
@@ -355,34 +375,26 @@ function computeWorkflowTimeline(
           : {}),
       };
     });
-    // 停在留白上的 run：那一站就是当前站，灯的画法由 `hole` 说（虚线 + 等待色）。
-    const hole = holes.byPhase.get(phase.id);
-    const waiting = hole?.state === "waiting";
     return {
       id: phase.id,
       naming: { id: phase.id, ...(phase.name === undefined ? {} : { name: phase.name }) },
       pills,
-      status: waiting
-        ? "running"
-        : stationStatus(
-            run,
-            collapseStatuses(
-              memberSteps.map((step) => step.id),
-              overlay.statuses,
-            ),
-            isCurrentPhase(run, phase.name),
-            observed.entered,
-          ),
-      visited: observed.visited || waiting,
+      status: stationStatus(
+        run,
+        collapseStatuses(
+          memberSteps.map((step) => step.id),
+          overlay.statuses,
+        ),
+        isCurrentPhase(run, phase.name),
+        observed.entered,
+      ),
+      visited: observed.visited,
       rounds: observed.rounds,
-      ...(hole === undefined ? {} : { hole }),
-      ...stationFillOf(phase, hole),
       onLoop: onLoop.has(i),
       track: trackOf(folded, i),
       ...(observed.observed === 0
         ? {}
         : { fraction: { observed: observed.observed, settled: observed.settled } }),
-      ...(unlisted === undefined ? {} : { unlisted }),
     };
   });
 
@@ -467,18 +479,7 @@ function computeWorkflowTimeline(
     }),
   }));
 
-  const tailStub = tailStubOf(stations);
-  return {
-    arcs,
-    bands,
-    ...(holes.fills.length === 0 ? {} : { fills: holes.fills }),
-    ...(Object.keys(holes.parents).length === 0 ? {} : { holeParents: holes.parents }),
-    live: run !== undefined,
-    rails,
-    runningIndex,
-    stations,
-    ...(tailStub === undefined ? {} : { tailStub }),
-  };
+  return { arcs, bands, live: run !== undefined, rails, runningIndex, stations };
 }
 
 /** 一枚药丸「正在做什么」：优先正在跑的 step 的 label，其次最后一个已结算的，再次第一个。 */

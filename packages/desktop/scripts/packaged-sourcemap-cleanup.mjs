@@ -1,19 +1,21 @@
 import {
-  lstat,
-  mkdir,
-  mkdtemp,
-  readFile,
-  readdir,
-  rm,
-  stat,
-  unlink,
-  writeFile,
-} from "node:fs/promises";
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readdirSync,
+  readFileSync,
+  rmSync,
+  statSync,
+  unlinkSync,
+  writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { extname, resolve } from "node:path";
 
 const SOURCEMAP_REFERENCE_EXTENSIONS = new Set([".js", ".cjs", ".mjs", ".css"]);
-// 只清理位于行首的 sourceMappingURL 注释，避免误删压缩代码中的字符串内容。
+// 只清理位于行首的 sourceMappingURL 注释。压缩后的 bundle 可能在模板字符串里内嵌
+// 这段文本（例如内嵌 TypeScript 编译器的 emitter 源码），行中匹配会把该行剩余内容整段
+// 吞掉，直接产出语法损坏的产物；真实的 sourcemap 注释总是由构建工具单独成行输出。
 const SOURCE_MAPPING_URL_LINE_RE = /(?:^|\r?\n)[ \t]*\/\/[#@][ \t]*sourceMappingURL=[^\r\n]*/g;
 const SOURCE_MAPPING_URL_BLOCK_RE =
   /(?:^|\r?\n)[ \t]*\/\*[#@][ \t]*sourceMappingURL=[\s\S]*?\*\/[ \t]*/g;
@@ -22,96 +24,93 @@ export function stripSourceMappingUrlComments(source) {
   return source.replace(SOURCE_MAPPING_URL_LINE_RE, "").replace(SOURCE_MAPPING_URL_BLOCK_RE, "");
 }
 
-async function walkFiles(rootDir, visitor) {
-  let entries;
-  try {
-    entries = await readdir(rootDir, { withFileTypes: true });
-  } catch (error) {
-    if (error.code === "ENOENT") return;
-    throw error;
+function walkFiles(rootDir, visitor) {
+  if (!existsSync(rootDir)) {
+    return;
   }
-  for (const entry of entries) {
-    const entryPath = resolve(rootDir, entry.name);
-    // 与原 statSync walker 保持一致：资源中的链接也要清理，不能因异步化遗漏 sourcemap。
-    const info = entry.isSymbolicLink() ? await stat(entryPath) : entry;
-    if (info.isDirectory()) await walkFiles(entryPath, visitor);
-    else if (info.isFile()) await visitor(entryPath);
+
+  for (const entry of readdirSync(rootDir)) {
+    const entryPath = resolve(rootDir, entry);
+    const stat = statSync(entryPath);
+    if (stat.isDirectory()) {
+      walkFiles(entryPath, visitor);
+      continue;
+    }
+    if (stat.isFile()) {
+      visitor(entryPath);
+    }
   }
 }
 
-export async function stripSourceMappingUrlCommentsInDirectory(rootDir) {
+export function stripSourceMappingUrlCommentsInDirectory(rootDir) {
   const summary = { filesChanged: 0, referencesRemoved: 0 };
-  await walkFiles(rootDir, async (filePath) => {
-    if (!SOURCEMAP_REFERENCE_EXTENSIONS.has(extname(filePath))) return;
-    const source = await readFile(filePath, "utf8");
-    const referencesRemoved =
-      (source.match(SOURCE_MAPPING_URL_LINE_RE)?.length ?? 0) +
-      (source.match(SOURCE_MAPPING_URL_BLOCK_RE)?.length ?? 0);
-    if (referencesRemoved === 0) return;
-    await writeFile(filePath, stripSourceMappingUrlComments(source));
-    summary.filesChanged++;
+  walkFiles(rootDir, (filePath) => {
+    if (!SOURCEMAP_REFERENCE_EXTENSIONS.has(extname(filePath))) {
+      return;
+    }
+    const source = readFileSync(filePath, "utf8");
+    const lineReferenceCount = source.match(SOURCE_MAPPING_URL_LINE_RE)?.length ?? 0;
+    const blockReferenceCount = source.match(SOURCE_MAPPING_URL_BLOCK_RE)?.length ?? 0;
+    const referencesRemoved = lineReferenceCount + blockReferenceCount;
+    if (referencesRemoved === 0) {
+      return;
+    }
+
+    writeFileSync(filePath, stripSourceMappingUrlComments(source));
+    summary.filesChanged += 1;
     summary.referencesRemoved += referencesRemoved;
   });
   return summary;
 }
 
-export async function removeSourceMapFilesInDirectory(rootDir) {
+export function removeSourceMapFilesInDirectory(rootDir) {
   const summary = { filesRemoved: 0 };
-  await walkFiles(rootDir, async (filePath) => {
-    if (extname(filePath) !== ".map") return;
-    await unlink(filePath);
-    summary.filesRemoved++;
+  walkFiles(rootDir, (filePath) => {
+    if (extname(filePath) !== ".map") {
+      return;
+    }
+
+    unlinkSync(filePath);
+    summary.filesRemoved += 1;
   });
   return summary;
-}
-
-async function pathExists(path) {
-  try {
-    await lstat(path);
-    return true;
-  } catch (error) {
-    if (error.code === "ENOENT") return false;
-    throw error;
-  }
 }
 
 export async function cleanupPackagedSourcemaps({
   appAsarPath,
   resourcesDir,
   runAsarCommand,
+  runTimedSync,
   runTimedAsync,
   replaceAppAsarFromStaging,
-  prepareStaging = async () => false,
   logger = console,
 }) {
-  if (await pathExists(appAsarPath)) {
-    await mkdir(tmpdir(), { recursive: true });
-    const stagingDir = await mkdtemp(resolve(tmpdir(), "zcode-app-asar-finalize-"));
+  if (existsSync(appAsarPath)) {
+    mkdirSync(tmpdir(), { recursive: true });
+    const stagingDir = mkdtempSync(resolve(tmpdir(), "zcode-app-asar-sourcemap-"));
     try {
-      await runTimedAsync("afterPack:asar-finalize:extract", () =>
+      runTimedSync("afterPack:sourcemap-cleanup:asar-extract", () =>
         runAsarCommand(["extract", appAsarPath, stagingDir]),
       );
-      // Runtime 依赖注入与 sourcemap 清理此前各自 extract/repack 一遍，重复遍历和重写整个归档；
-      // 同一 staging 事务串行完成两者，仅任一实际改变时提交一次候选归档。
-      const prepared = await prepareStaging(stagingDir);
-      const stripSummary = await stripSourceMappingUrlCommentsInDirectory(stagingDir);
-      const mapSummary = await removeSourceMapFilesInDirectory(stagingDir);
-      const changed = prepared || stripSummary.referencesRemoved > 0 || mapSummary.filesRemoved > 0;
-      if (changed) {
+      const stripSummary = stripSourceMappingUrlCommentsInDirectory(stagingDir);
+      const mapSummary = removeSourceMapFilesInDirectory(stagingDir);
+      if (stripSummary.referencesRemoved > 0 || mapSummary.filesRemoved > 0) {
         logger.log(
           `[afterPack] stripped sourceMappingURL references=${stripSummary.referencesRemoved} files=${stripSummary.filesChanged} maps=${mapSummary.filesRemoved}`,
         );
-        await runTimedAsync("afterPack:asar-finalize:pack", () =>
+        await runTimedAsync("afterPack:sourcemap-cleanup:asar-pack", () =>
           replaceAppAsarFromStaging({ sourceDir: stagingDir, appAsarPath }),
         );
-      } else logger.log("[afterPack] app.asar finalization found no changes");
+      } else {
+        logger.log("[afterPack] app.asar sourcemap cleanup found no references");
+      }
     } finally {
-      await rm(stagingDir, { force: true, recursive: true });
+      rmSync(stagingDir, { force: true, recursive: true });
     }
   }
 
-  const stripSummary = await stripSourceMappingUrlCommentsInDirectory(resourcesDir);
-  const mapSummary = await removeSourceMapFilesInDirectory(resourcesDir);
+  const stripSummary = stripSourceMappingUrlCommentsInDirectory(resourcesDir);
+  const mapSummary = removeSourceMapFilesInDirectory(resourcesDir);
   logger.log(
     `[afterPack] resources sourcemap cleanup references=${stripSummary.referencesRemoved} files=${stripSummary.filesChanged} maps=${mapSummary.filesRemoved}`,
   );

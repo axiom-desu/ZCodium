@@ -27,13 +27,9 @@ import type {
   WorkflowErrorJson,
 } from "@zcode/dynamic-workflow";
 import { artifactsOf } from "./dynamic-workflow-run-artifact-projection.js";
-import { runHolesOf, type CompiledHole } from "./dynamic-workflow-run-holes.js";
-import { runLineageActiveMs } from "./dynamic-workflow-run-elapsed.js";
 import { readRunScriptPath, readRunSubagentModel } from "./dynamic-workflow-run-launch-anchor.js";
 import { resolveDynamicWorkflowRunLabel } from "./dynamic-workflow-run-label.js";
 import { lineageFields, supersededByOf } from "./dynamic-workflow-run-lineage.js";
-import type { ActorSessionQuiescence } from "./workflow-driver-quiescence.js";
-import type { WorkflowRunControl } from "./workflow-run-control.js";
 
 /**
  * 产物归并住在 dynamic-workflow-run-artifact-projection.ts（本文件顶到 oxlint 的 400 行上限）。
@@ -57,31 +53,10 @@ export interface RunRegistryEntry {
   name?: string;
   scriptText: string;
   /**
-   * **此刻有效脚本**的留白事实表（execution-engine.md「Holes」）：快照的 `type` / `line` 与
-   * 进度载荷的 `type` 读它。三条建条目的路都从编译产物落值；一次补全把它换成有效脚本的表——
-   * 嵌套在函数体里的新留白由此出现。与 `scriptText` 同步换，两者描述的必须是同一份脚本。
-   */
-  holes?: readonly CompiledHole[];
-  /**
-   * 此刻生效的阶段表（留白按名字占位）：submit / amend 抄提交方给的声明表，resume 从事件读回，
-   * 补全后换成有效脚本的表（引擎在 `hole-filled` 上记的同一张）。快照的 before / after 读它。
-   */
-  phaseNames?: readonly string[];
-  /**
    * 本 run 实际生效的并发上界（`dwf_run.caps_max_concurrency` 的内存副本，同一条间隙论证）。
    * submit / amend 落值，**resume 不落**——那条路沿用 journal 记录里的 caps，而它的行早就在了。
    */
   maxConcurrency?: number;
-  /**
-   * 本 run 的活体控制面。与
-   * {@link controller} 并列而非合并：那个是「停下这个 run」的唯一通道，这个是「改这个 run 的一项
-   * 设置」的唯一通道，两者的收件人（harness 的 signal / 引擎与座位闸门）也不是同一个。
-   *
-   * 三条建条目的路都造一个（submit / amend / resume），launch 把它的两端接上。条目在、句柄的
-   * `setMaxConcurrency` 却回 false，就是「run 在这两步之间结算了」——`retuneConcurrency` 据此
-   * 回 `not_live`。
-   */
-  control?: WorkflowRunControl;
   /**
    * 本 run 的子代理模型（`run-launched` 事件上那个规范 picker 串
    * `providerId/modelId[$reasoningLevel]` 的内存副本）。
@@ -107,15 +82,6 @@ export interface RunRegistryEntry {
    * resume 的行早就在了。
    */
   inheritedTokens?: number;
-  /**
-   * 本 run 的 driver 交出来的**会话静默探针**（workflow-driver-quiescence.ts）。driver 构造时
-   * 回填，所以刚建好的条目上还没有——那个间隙里这个 run 连一个 actor 会话都还没建，问它也无话可说。
-   *
-   * 唯一的读者是 amend：取代一个在飞前驱之后，它要先确认那些会话已经写完，才谈得上接续那条
-   * 未完的 ask（`inFlight`）。探针的所有权就在这个条目上——一个 run 一份，随 driver 生灭，
-   * 不另立进程级注册表。
-   */
-  quiescence?: ActorSessionQuiescence;
   /** 结算 promise；waitForTask 等它。fire-and-forget 的那条链就挂在这里。 */
   settlement: Promise<RunSettlement>;
   /** 已结算时的终态（产物/错误只在这里，journal 不存脚本返回值）。 */
@@ -170,10 +136,6 @@ export function snapshotOf(
   // 分别 listNodes 就是把一个 256 节点 run 的全表解码做两遍。
   const nodes = status === "running" ? undefined : journal.listNodes(taskId);
 
-  // lineage 的活动时长：
-  // 与 nodes 同一道终态闸门、同一条论证——它的唯一消费者是终态通知，而快照被后台追踪器反复轮询。
-  const activeDurationMs = status === "running" ? undefined : runLineageActiveMs(journal, taskId);
-
   // 真实终态词 + 停止原因 + 结构化失败：快照基类的
   // `status` 是后台任务追踪器的通用词汇（stopped 折成 cancelled、errored 折成 failed），通知
   // 要说真话只能读这三个字段。终态之前不带（还没有可说的终局）。
@@ -214,17 +176,10 @@ export function snapshotOf(
       entry === undefined ? readRunScriptPath(journal, taskId) : entry.scriptPath,
     ),
     ...(failure === undefined ? {} : { failure }),
-    ...(activeDurationMs === undefined ? {} : { activeDurationMs }),
     ...(entry?.completedAt === undefined ? {} : { completedAt: entry.completedAt }),
     ...(error === undefined ? {} : { error }),
-    // 零条时整字段缺席（与 reports / pendingQuestions 同规）：读侧据此让整块 pending 区消失。
+    // 零条时整字段缺席（与 reports 同规）：读侧据此让整块 pending 区消失，不渲染空节。
     ...(pendingQuestions.length === 0 ? {} : { pendingQuestions }),
-    // 留白（execution-engine.md「The run snapshot」）：与 pendingQuestions 同规，零条整字段
-    // 缺席；`waiting` 从引擎的停驻表投影而不是单靠事件重放。
-    ...(() => {
-      const holes = runHolesOf(taskId, entry, journal);
-      return holes.length === 0 ? {} : { holes };
-    })(),
     ...reportsOf(nodes),
     // 用户面产物。⚠ 与紧邻的 `output`
     // （`entry.terminal.artifact` = 脚本顶层返回值，引擎内部也叫 artifact）是**两件不同的东西**：

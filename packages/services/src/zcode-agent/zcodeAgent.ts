@@ -1,12 +1,9 @@
-import type { SessionActivity } from "@zcode/shared/zcode-protocol-v4";
-import type { PluginUiToolResultNotification } from "@zcode/shared/mcp-apps";
 import type { BackgroundBashOutputResult, SessionDebugSnapshot } from "@zcode/shared";
 /* eslint-disable max-lines -- ZCode agent service 接口集中声明 protocol/session/workspace 方法，拆分会增加 service descriptor 迁移成本。 */
 import type { Event, IDisposable } from "@zcode/rpc";
 import { ServiceChannels } from "@zcode/shared";
 import type { AppUsageRange, AppUsageSnapshot, ZCodeTaskTokenUsageResult } from "@zcode/shared";
 import type { ZCodeAutomation, ZCodeAutomationRun } from "@zcode/shared";
-import type { DynamicWorkflowMode } from "@zcode/shared";
 import type {
   ZCodeStorageStartupState,
   ZCodeDeliveryKind,
@@ -32,16 +29,6 @@ import type {
   ZCodePluginsInstallResult,
   ZCodePluginsReferenceCatalogResult,
   ZCodeSkillsReferenceCatalogResult,
-  ZCodeMcpReadResourceResult,
-  ZCodeMcpUiCallToolResult,
-  ZCodeMcpUiCancelCallResult,
-  ZCodeMcpUiReadResourceResult,
-  ZCodeMcpUiListResourcesResult,
-  ZCodeMcpUiAppToolAcceptedResult,
-  ZCodeMcpUiRegisterAppToolsResult,
-  ZCodeMcpUiUnregisterAppToolsResult,
-  ZCodeMcpUiListResourceTemplatesResult,
-  ZCodePluginsListUiSurfacesResult,
   ZCodeWorkflowsDeleteResult,
   ZCodeWorkflowsGetResult,
   ZCodeWorkflowsListResult,
@@ -76,7 +63,6 @@ import type {
   ZCodeWorkspaceGenerateTextResult,
   ZCodeWorkspaceGenerateTextParams,
   ZCodeWorkspaceHookTrustGrantResult,
-  ZCodeAutomationBotDeliveryTarget,
 } from "@zcode/shared";
 import type {
   ClientHello,
@@ -133,16 +119,6 @@ import type {
   ZCodeAgentPluginViewParams,
   ZCodeAgentPluginReferenceCatalogParams,
   ZCodeAgentSkillReferenceCatalogParams,
-  ZCodeAgentReadMcpResourceParams,
-  ZCodeAgentReadMcpResourceForUiParams,
-  ZCodeAgentListMcpResourcesForUiParams,
-  ZCodeAgentAppToolCallForUiParams,
-  ZCodeAgentAppToolInstanceForUiParams,
-  ZCodeAgentRegisterAppToolsForUiParams,
-  ZCodeAgentResolveAppToolCallForUiParams,
-  ZCodeAgentMcpResourceSubscriptionForUiParams,
-  ZCodeAgentCallMcpToolForUiParams,
-  ZCodeAgentCancelMcpToolCallForUiParams,
   ZCodeAgentResolveSuggestedPluginReferenceParams,
   ZCodeAgentRemovePluginMarketplaceParams,
   ZCodeAgentRestoreBuiltinPluginParams,
@@ -169,8 +145,6 @@ export interface ZCodeAgentSessionTarget extends ZCodeAgentWorkspaceTarget {
 }
 
 export interface ZCodeAgentResumeSessionParams extends ZCodeAgentSessionTarget {
-  /** 冷恢复按 Host 当前项目合同冻结附加目录；热恢复忽略，不改既有 cwd。 */
-  additionalDirectories?: string[];
   model?: ModelSelection;
   thoughtLevel?: string;
   mcpServers?: ZCodeAgentMcpServer[];
@@ -201,13 +175,6 @@ export interface ZCodeAgentWorkspaceRuntimeIdentity {
   workspaceKey: string;
 }
 
-/** Host-only opaque admission. Never accepted from an RPC payload. */
-export interface ExistingRuntimeAdmission {
-  readonly runtimeIdentity: ZCodeAgentWorkspaceRuntimeIdentity;
-  assertCurrent(target?: ZCodeAgentWorkspaceTarget): void;
-  createSession(params: ZCodeAgentCreateSessionParams): Promise<ZCodeSessionStateSnapshot>;
-}
-
 export const ZCODE_AGENT_RUNTIME_UNAVAILABLE_CODE = "ZCODE_AGENT_RUNTIME_UNAVAILABLE";
 
 export type ZCodeAgentRuntimePolicy = "start-if-needed" | "existing-only";
@@ -235,16 +202,11 @@ export interface ZCodeAgentCreateSessionParams extends ZCodeAgentWorkspaceTarget
   toolAllowlist?: string[];
   toolDenylist?: string[];
   importedHistory?: ZCodeSessionImportHistory;
-  /** Host 项目组织态 id；由项目服务/UI 显式给出，不由 cwd 推断。 */
-  projectId?: string | null;
-  /** prepareSession/reserve 冻结的附加目录；S8-C runtime 消费，Host 不改 cwd。 */
-  additionalDirectories?: string[];
 }
 
 export interface ZCodeAgentListSessionsParams extends ZCodeAgentWorkspaceTarget {
   sessionIds?: string[];
   runtimePolicy?: ZCodeAgentRuntimePolicy;
-  /** @deprecated 协议侧已接收即忽略；仓库调用端停发，仅保留旧调用签名兼容。 */
   includeArchived?: boolean;
   limit?: number;
 }
@@ -304,8 +266,6 @@ export interface ZCodeAgentSendPromptParamsBase extends ZCodeAgentSessionTarget 
   expectedProviderRevision?: string;
   runtimeProviderHeaders?: Record<string, string>;
   toolDenylist?: string[];
-  /** Bot 来源 turn 的稳定回推地址；只在当前 turn 内供 CronCreate 读取。 */
-  botDeliveryTarget?: ZCodeAutomationBotDeliveryTarget;
 }
 
 export type ZCodeAgentSendPromptParams = ZCodeAgentSendPromptParamsBase &
@@ -485,11 +445,6 @@ export interface ZCodeAgentConversationFileRewindPreviewParams extends ZCodeAgen
 }
 
 export interface ZCodeAgentConversationCommandParams extends ZCodeAgentWorkspaceTarget {
-  /**
-   * 仅 Host 消费的项目归属（不进入 CLI v4 wire envelope）：显式 null 表示全局任务。
-   * createSession 时由 Host 通过既有 prepareSessionCreation 预占并冻结执行目录。
-   */
-  projectId?: string | null;
   envelope: CommandEnvelope;
   /** 仅 host 内部用于 Browser Use runtime 边界，不进入 v4 wire envelope。 */
   clientMode?: ZCodeTaskClientMode;
@@ -592,6 +547,7 @@ export type ZCodeAgentServiceEvent =
 
 export interface ZCodeAgentAppRuntimePreferences {
   askUserQuestionAutoResolutionEnabled: boolean;
+  modelIoFullRetentionEnabled?: boolean;
 }
 
 export interface ZCodeAgentLocalRuntimeChildProcesses {
@@ -621,23 +577,10 @@ export interface IZCodeAgentService {
    * 同步 App 全局运行时偏好到所有已活动 workspace；不得为此启动空闲 Agent。
    */
   syncAppRuntimePreferences(preferences: ZCodeAgentAppRuntimePreferences): Promise<void>;
-  /**
-   * 用户改了动态工作流选择（docs/dynamic-workflow/launch.md「The user's choice」）：
-   * 重算生效模式并把策略重发给已活跃 workspace，再转发给在线远端 Host；不得为此启动 Agent。
-   */
-  syncDynamicWorkflowUserMode(params: { mode?: DynamicWorkflowMode }): Promise<void>;
-  /** Host-only: must be hidden by RPC attachment adapters. */
-  acquireExistingRuntime(
-    params: ZCodeAgentWorkspaceTarget,
-    assertAttachment?: () => void,
-  ): Promise<ExistingRuntimeAdmission>;
   getWorkspaceRuntimeIdentity(
     params: ZCodeAgentWorkspaceTarget,
   ): Promise<ZCodeAgentWorkspaceRuntimeIdentity>;
-  createSession(
-    params: ZCodeAgentCreateSessionParams,
-    admission?: ExistingRuntimeAdmission,
-  ): Promise<ZCodeSessionStateSnapshot>;
+  createSession(params: ZCodeAgentCreateSessionParams): Promise<ZCodeSessionStateSnapshot>;
   resumeSession(params: ZCodeAgentResumeSessionParams): Promise<ZCodeSessionStateSnapshot>;
   listSessions(params: ZCodeAgentListSessionsParams): Promise<ZCodeSessionInfo[]>;
   listSessionSubagents(
@@ -671,64 +614,6 @@ export interface IZCodeAgentService {
   getSkillReferenceCatalog(
     params: ZCodeAgentSkillReferenceCatalogParams,
   ): Promise<ZCodeSkillsReferenceCatalogResult>;
-  /** 插件 UI：读取插件 MCP 的 `ui://` 资源；走 session 所在 workspace agent 进程。 */
-  openMcpUiInstance(
-    params: import("../plugin-ui-bridge/contract.js").PluginUiPrepareSandboxParams & {
-      accountContext?: string;
-    },
-  ): Promise<import("@zcode/shared/mcp-apps").McpAppInstance>;
-  validateMcpUiInstance(
-    params: import("../plugin-ui-bridge/contract.js").PluginUiPluginScope,
-  ): Promise<void>;
-  recycleMcpUiInstance(
-    params: import("../plugin-ui-bridge/contract.js").PluginUiPluginScope,
-  ): Promise<boolean>;
-  closeMcpUiInstance(
-    params: import("../plugin-ui-bridge/contract.js").PluginUiPluginScope,
-  ): Promise<void>;
-  readMcpResource(params: ZCodeAgentReadMcpResourceParams): Promise<ZCodeMcpReadResourceResult>;
-  /** 插件 UI：UI 发起的工具调用；复用既有权限审批，不产生 transcript row。 */
-  sampleMcpApp(
-    params: import("../plugin-ui-bridge/samplingContract.js").PluginUiSamplingParams,
-  ): Promise<import("@zcode/shared/mcp-apps").McpAppsSamplingResult>;
-  cancelMcpAppSampling(
-    params: import("../plugin-ui-bridge/samplingContract.js").PluginUiCancelSamplingParams,
-  ): Promise<{ cancelled: boolean }>;
-  callMcpToolForUi(params: ZCodeAgentCallMcpToolForUiParams): Promise<ZCodeMcpUiCallToolResult>;
-  /** 插件 UI 取消带 callId 的进行中 UI 工具调用；agent 侧 abort 到 MCP client。 */
-  cancelMcpToolCallForUi(
-    params: ZCodeAgentCancelMcpToolCallForUiParams,
-  ): Promise<ZCodeMcpUiCancelCallResult>;
-  /** 插件 UI 页面发起的 `resources/read`，agent 侧限同插件服务器、8 MiB、mimeType 白名单。 */
-  readMcpResourceForUi(
-    params: ZCodeAgentReadMcpResourceForUiParams,
-  ): Promise<ZCodeMcpUiReadResourceResult>;
-  /** 插件 UI 页面发起的 resources/list、resources/templates/list、subscribe、unsubscribe 代理。 */
-  listMcpResourcesForUi(
-    params: ZCodeAgentListMcpResourcesForUiParams,
-  ): Promise<ZCodeMcpUiListResourcesResult>;
-  listMcpResourceTemplatesForUi(
-    params: ZCodeAgentListMcpResourcesForUiParams,
-  ): Promise<ZCodeMcpUiListResourceTemplatesResult>;
-  subscribeMcpResourceForUi(params: ZCodeAgentMcpResourceSubscriptionForUiParams): Promise<void>;
-  unsubscribeMcpResourceForUi(params: ZCodeAgentMcpResourceSubscriptionForUiParams): Promise<void>;
-  /** App-Provided Tools：页面工具登记 / 注销与模型调用的认领 / 回传（信箱投递走 v4 live 增量）。 */
-  registerAppToolsForUi(
-    params: ZCodeAgentRegisterAppToolsForUiParams,
-  ): Promise<ZCodeMcpUiRegisterAppToolsResult>;
-  unregisterAppToolsForUi(
-    params: ZCodeAgentAppToolInstanceForUiParams,
-  ): Promise<ZCodeMcpUiUnregisterAppToolsResult>;
-  claimAppToolCallForUi(
-    params: ZCodeAgentAppToolCallForUiParams,
-  ): Promise<ZCodeMcpUiAppToolAcceptedResult>;
-  resolveAppToolCallForUi(
-    params: ZCodeAgentResolveAppToolCallForUiParams,
-  ): Promise<ZCodeMcpUiAppToolAcceptedResult>;
-  /** 插件 UI 工作区级面板入口（已启用插件清单 `ui.surfaces[]`）。 */
-  listPluginUiSurfaces(
-    params: ZCodeAgentWorkspaceTarget,
-  ): Promise<ZCodePluginsListUiSurfacesResult>;
   // 已保存工作流的 GUI 中枢：workspace 级、无会话，每次调用现扫 `<cwd>/.zcode/workflows/`。
   // 全局档传 `scope: "global"`：带 workspace 就用它当载体，不带则由 services 层自选本机载体运行时。
   listSavedWorkflows(params: ZCodeAgentListSavedWorkflowsParams): Promise<ZCodeWorkflowsListResult>;
@@ -922,9 +807,6 @@ export interface IZCodeAgentService {
     params: ZCodeAgentWorkspaceTarget,
   ): Event<ConversationTopicWireCandidate>;
   /** workspace 级 live telemetry 事实；connection facade 仅向可信 desktop-continuous 下游暴露。 */
-  /** workspace 级运行活动；不携带对话内容。 */
-  onDynamicDiagnostic(): Event<import("@zcode/shared").DiagnosticRecord>;
-  onDynamicSessionActivity(params: ZCodeAgentWorkspaceTarget): Event<SessionActivity>;
   onDynamicLocalTtftFacts(
     params: ZCodeAgentWorkspaceTarget,
   ): Event<import("@zcode/shared").LocalTtftFacts>;
@@ -933,15 +815,7 @@ export interface IZCodeAgentService {
   ): Event<ConversationTelemetryFact>;
   /** 当前窗口全部本地 live task 的 CUA 权限观察；历史、远程与 replayable 不在此事件面。 */
   onDynamicCuaPermissionObservation(): Event<ZCodeAgentCuaPermissionObservation>;
-  /** 本地桌面窗口创建插件页面，不依赖 conversation 订阅。 */
-  onDynamicPluginUiToolResult(): Event<
-    PluginUiToolResultNotification & { workspacePath: string; workspaceIdentity?: string }
-  >;
   // ── sessions-index 通道（列表活性）──
-  /** 只读 CLI 持久事实；旧远端可以不提供此能力，调用方不得据此删除行。 */
-  reconcileSessionsIndexV4?(
-    params: ZCodeAgentWorkspaceTarget & { sessionIds: string[] },
-  ): Promise<import("@zcode/shared/zcode-protocol-v4").SessionsIndexReconcileResult>;
   subscribeSessionsIndexV4(
     params: ZCodeAgentSessionsIndexSubscribeParams,
   ): Promise<V4SessionsIndexSubscribeResult>;

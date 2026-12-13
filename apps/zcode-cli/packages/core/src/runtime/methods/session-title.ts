@@ -7,6 +7,7 @@ import type {
   SessionTitleSource,
   TraceContext,
 } from "../deps.js";
+import type { AgentTelemetryCausation } from "@zcode/contracts";
 import type { AgentRuntimeInternal } from "../internal.js";
 import {
   persistFallbackGoalSummaryTitle,
@@ -31,11 +32,25 @@ export function maybeStartSessionTitleGeneration(
   messageID: MessageId,
   traceContext: TraceContext,
   options?: {
+    deferIfProviderRuntimeHeadersRefresh?: boolean;
     goalSummaryTargetID?: string;
   },
 ): boolean {
   return maybeStartSessionTitleGenerationFromSeed.call(this, input, {
+    deferIfProviderRuntimeHeadersRefresh: options?.deferIfProviderRuntimeHeadersRefresh,
     goalSummaryTargetID: options?.goalSummaryTargetID,
+    messageID,
+    traceContext,
+  });
+}
+
+export function maybeStartDeferredSessionTitleGeneration(
+  this: AgentRuntimeInternal,
+  input: string,
+  messageID: MessageId,
+  traceContext: TraceContext,
+): boolean {
+  return maybeStartSessionTitleGenerationFromSeed.call(this, input, {
     messageID,
     traceContext,
   });
@@ -59,6 +74,7 @@ function maybeStartSessionTitleGenerationFromSeed(
   this: AgentRuntimeInternal,
   input: string,
   options: {
+    deferIfProviderRuntimeHeadersRefresh?: boolean;
     goalSummaryTargetID?: string;
     messageID?: MessageId;
     traceContext: TraceContext;
@@ -72,10 +88,22 @@ function maybeStartSessionTitleGenerationFromSeed(
   ) {
     return false;
   }
+  if (
+    options.deferIfProviderRuntimeHeadersRefresh &&
+    shouldDeferSessionTitleForRuntimeHeaders(this)
+  ) {
+    // 首条消息的 title generation 和主消息会共享同一个 runtimeModel。
+    // 需要刷新 runtime headers 的 provider 先让主 turn 发出去，再异步补标题。
+    return false;
+  }
   this.sessionTitleGenerationAttempted = true;
+  // 标题任务会越过当前 Turn 的生命周期。入队时冻结 causation，避免后续 await、
+  // 调度器或实现重构使后台 Trace 静默丢失指向触发 Span 的 Link。
+  const causation = this.agentTelemetry.captureCausation();
 
   const generation = generateAndPersistSessionTitle
     .call(this, input, options.messageID, options.traceContext, {
+      causation,
       goalSummaryTargetID: options.goalSummaryTargetID,
     })
     .catch(async (error) => {
@@ -129,12 +157,27 @@ function shouldAttemptSessionTitleGeneration(
   );
 }
 
+function shouldDeferSessionTitleForRuntimeHeaders(runtime: AgentRuntimeInternal): boolean {
+  const runtimeHeadersPort = runtime.providerRuntimeHeadersPort;
+  if (!runtimeHeadersPort) return false;
+  const selection =
+    runtime.config.titleGeneration?.modelSelection ?? runtime.getSessionModelSelection();
+  if (!selection) return true;
+  return (
+    runtimeHeadersPort.shouldRefreshBeforeModelRequest?.({
+      providerId: selection.providerId,
+      modelId: selection.modelId,
+    }) ?? true
+  );
+}
+
 async function generateAndPersistSessionTitle(
   this: AgentRuntimeInternal,
   input: string,
   messageID: MessageId | undefined,
   traceContext: TraceContext,
   options: {
+    causation?: AgentTelemetryCausation;
     goalSummaryTargetID?: string;
   } = {},
 ): Promise<void> {
@@ -176,6 +219,7 @@ async function generateAndPersistSessionTitle(
   }
 
   const generated = await generateTitleCandidate.call(this, input, {
+    causation: options.causation,
     messageID,
     querySource: SESSION_TITLE_QUERY_SOURCE,
     traceContext,

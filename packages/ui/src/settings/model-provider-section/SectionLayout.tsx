@@ -50,9 +50,6 @@ export function ModelProviderSectionLayout({
     customLoading,
   });
 
-  const hasNavigation =
-    presetLoading || customLoading || navigationGroups.some((group) => group.items.length > 0);
-
   return (
     <div className="space-y-4">
       <div className="flex items-start justify-between gap-3">
@@ -69,29 +66,23 @@ export function ModelProviderSectionLayout({
 
       <div className="overflow-clip rounded-xl border border-border bg-card">
         <div
-          className={
-            hasNavigation
-              ? "grid min-h-[36rem] grid-cols-[56px_minmax(0,1fr)] gap-0 md:grid-cols-[224px_minmax(0,1fr)]"
-              : "min-h-[36rem]"
-          }
+          className="grid min-h-[36rem] grid-cols-[56px_minmax(0,1fr)] gap-0 md:grid-cols-[224px_minmax(0,1fr)]"
           data-model-provider-split-panel="true"
         >
-          {hasNavigation ? (
-            <div
-              className="min-w-0 border-r border-border"
-              data-model-provider-navigation-scroll="true"
-            >
-              <ModelProviderSectionNavigation
-                navigationGroups={navigationGroups}
-                selectedNodeKey={selectedNodeKey}
-                presetLoading={presetLoading}
-                customLoading={customLoading}
-                onSelectNavItem={onSelectNavItem}
-                onReorderProviderIds={onReorderProviderIds}
-                reorderableProviderIds={reorderableProviderIds}
-              />
-            </div>
-          ) : null}
+          <div
+            className="min-w-0 border-r border-border"
+            data-model-provider-navigation-scroll="true"
+          >
+            <ModelProviderSectionNavigation
+              navigationGroups={navigationGroups}
+              selectedNodeKey={selectedNodeKey}
+              presetLoading={presetLoading}
+              customLoading={customLoading}
+              onSelectNavItem={onSelectNavItem}
+              onReorderProviderIds={onReorderProviderIds}
+              reorderableProviderIds={reorderableProviderIds}
+            />
+          </div>
           <div
             className="relative min-w-0 p-4 pb-20 sm:p-6 sm:pb-24"
             data-model-provider-detail-scroll="true"

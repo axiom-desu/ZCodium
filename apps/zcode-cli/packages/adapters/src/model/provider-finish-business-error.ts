@@ -64,10 +64,7 @@ export function detectProviderBusinessFinishError(
 }
 
 function normalizeProviderKind(value: AiSdkProviderKind | string | undefined): AiSdkProviderKind {
-  return value === "openai" ||
-    value === "anthropic" ||
-    value === "openai-compatible" ||
-    value === "google"
+  return value === "openai" || value === "anthropic" || value === "openai-compatible"
     ? value
     : "openai-compatible";
 }

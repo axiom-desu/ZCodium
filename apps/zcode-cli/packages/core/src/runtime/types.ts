@@ -1,17 +1,17 @@
-import type {
-  RuntimeInputPresentation,
-  ToolSearchExecutionContext,
-  ToolSearchMode,
-} from "@zcode/contracts";
+import type { RuntimeInputPresentation } from "@zcode/contracts";
 /* eslint-disable max-lines -- Runtime 类型集中承载 core/runtime 对外结构，拆分需要单独迁移。 */
 import { PermissionService, ToolScheduler } from "./deps.js";
 import type {
   JsonSchema,
+  AgentExecutionTelemetryPort,
+  AgentTelemetryCausation,
   BackgroundResultOriginMeta,
   ContextUsageBreakdownItem,
   CoordinatorResponsePort,
   ForkCommitBundle,
   ForkChildSessionMetadata,
+  ModelRequestAuth,
+  ModelRequestDependencies,
   ModelSelection,
   PluginReferenceCatalog,
   ResolvedUserInstructions,
@@ -20,6 +20,7 @@ import type {
   WorkspaceHookBundleSnapshot,
   WorkspaceId,
 } from "@zcode/contracts";
+import type { ZCodeProviderAccountAccess } from "@zcode/shared";
 import type { EffectiveModelSelectionResult } from "@zcode/shared/model-selection";
 import type { RuntimeMessageEntry } from "../agent/message-history.js";
 import type {
@@ -50,6 +51,7 @@ import type {
   TurnSteerResult,
   PartId,
   PermissionBrokerPort,
+  PermissionUpdate,
   QueryId,
   RewindScope,
   RewindStrategy,
@@ -69,6 +71,7 @@ import type {
   BrowserControlPort,
   ExecutionShellSelection,
   AutomationPort,
+  OffPeakPort,
   FileSystemPort,
   HttpClientPort,
   ImageProcessorPort,
@@ -113,16 +116,12 @@ import type { WorkspaceHookRuntimeAdmissionPort } from "../hooks/workspace-hook-
 // -----------------------------------------------
 
 export interface AgentRuntimeConfig {
-  /** 启动时确定的搜索模式；运行期不变，子 Agent 继承，不写入 session。 */
-  toolSearch?: { mode?: ToolSearchMode };
   /** shared-host CUA request routing metadata; desktop is the safe default. */
   clientMode?: "desktop-continuous" | "web-remote-replayable";
   deliveryKind?: "desktop-continuous" | "web-remote-replayable";
   remoteSessionId?: string;
   bashTimeoutPolicy?: BashTimeoutPolicy;
   presentationSurface?: PresentationSurface;
-  /** Execution Host's output root, independent of the working repository. */
-  genUiOutputRoot?: string;
   mode?: CollaborationMode;
   planEnabled?: boolean;
   modelStreaming?: "off" | "on";
@@ -206,19 +205,12 @@ export interface AgentRuntimeConfig {
   parentSessionId?: SessionId;
   taskType?: SessionTaskType;
   /**
-   * 动态工作流灰度门（docs/dynamic-workflow/launch.md「Gray release」）：Host 判定后经
-   * ZCode Protocol 下发，runtime 只消费。**缺席即开启**（进程内嵌入方靠这个极性）；
-   * 独立 CLI 的 TUI 与 headless 按 --enable-workflow 显式传 true/false（默认 false），
-   * workflow_child 继承父配置。false 会关闭十个工作流工具，不改变其他工具的注册策略。
+   * 动态工作流灰度门：Host 判定后经
+   * ZCode Protocol 下发，runtime 只消费。**缺席即开启**——TUI、headless `-p` 与
+   * workflow_child 都不会设置它，它们必须保留完整工具面；只有受信 Host
+   * 创建的 protocol session 才会显式写 false 把十个工作流工具关掉。
    */
   dynamicWorkflowEnabled?: boolean;
-  /**
-   * 灰度 mode `onDemand`（docs/dynamic-workflow/launch.md「On demand: activation」）：十个工作流
-   * 工具推迟到会话首次 `/workflow`（或 GUI 对本会话 run 的 Resume / 配置 / 直接启动、冷恢复时记录里
-   * 已有工作流）才注册。**缺席即立刻注册**，与 dynamicWorkflowEnabled 同极性；只有协议服务端在
-   * Host 下发的 mode 为 onDemand 时写 true。激活状态归 runtime（dynamicWorkflowToolsActivated）。
-   */
-  dynamicWorkflowToolsOnDemand?: boolean;
 
   // Context Builder config
   systemPrompt?: string;
@@ -242,8 +234,6 @@ export interface AgentRuntimeConfig {
   outputStyle?: OutputStylePromptConfig;
   agentName?: string; // Default: "zcode-agent"
   workingDirectory?: string; // Required for context builder
-  /** 本次运行冻结的附加执行目录；只影响发现与模型可见环境，不改 cwd/identity。 */
-  additionalDirectories?: readonly string[];
   /**
    * 调用方传入的实际工作区路径表示，用于 session 持久化与本地身份恢复。
    * 文件和命令执行仍只使用规范化后的 workingDirectory。
@@ -317,6 +307,9 @@ export interface MemoryRuntimeConfig {
 }
 
 export interface AgentRuntimeDeps {
+  agentTelemetry?: AgentExecutionTelemetryPort;
+  agentTelemetryCausation?: AgentTelemetryCausation;
+  agentTelemetryCausationMode?: "child" | "linked_root";
   appVersion?: string;
   eventStore: SessionEventStorePort;
   sessionStore?: SessionStorePort;
@@ -324,6 +317,8 @@ export interface AgentRuntimeDeps {
   modelFactory: RuntimeModelFactory;
   /** 可选宿主能力：解析未来执行的显式意图；不用于修改已冻结 Model。 */
   resolveEffectiveModelSelection?: (selection: ModelSelection) => EffectiveModelSelectionResult;
+  modelIoDir?: string;
+  providerRuntimeHeadersPort?: ProviderRuntimeHeadersPort;
   permissionService?: PermissionService;
   permissionBroker?: PermissionBrokerPort;
   toolScheduler?: ToolScheduler;
@@ -371,6 +366,7 @@ export interface AgentRuntimeDeps {
   runtimeTaskRegistry?: RuntimeTaskRegistry;
   artifactStore?: ToolArtifactStorePort;
   automationPort?: AutomationPort;
+  offPeakPort?: OffPeakPort;
   contextSourcePort?: ContextSourcePort;
   eventSink?: SessionEventSink;
   logger?: Logger;
@@ -383,9 +379,35 @@ export interface AgentRuntimeDeps {
 
 export interface RuntimeModelFactoryInput {
   selection: ModelSelection;
+  /** 只绑定到本次创建的 Model，不进入公共 ModelRequest 或 Session 持久化。 */
+  requestDependencies?: ModelRequestDependencies;
 }
 
 export type RuntimeModelFactory = (input: RuntimeModelFactoryInput) => Model;
+
+/**
+ * 面向协议客户端的 provider runtime headers 端口。
+ *
+ * 入参的 sessionId 必须能路由到客户端持有的会话。child runtime 的账本身份不能
+ * 直接用于客户端请求，否则客户端无法找到会话并返回响应，首个模型请求会一直等待。
+ * 子 runtime 通过 deriveChildClientPorts 派生端口，将请求路由到父端口绑定的客户端会话。
+ */
+export interface ProviderRuntimeHeadersPort {
+  shouldRefreshBeforeModelRequest?(input: { providerId: string; modelId: string }): boolean;
+  refreshBeforeModelRequest(input: {
+    accountAccess?: ZCodeProviderAccountAccess;
+    abortSignal?: AbortSignal;
+    modelId: string;
+    providerId: string;
+    reason: "model-request";
+    sessionId: SessionId;
+    traceContext: TraceContext;
+    turnId?: TurnId;
+  }): Promise<{
+    headersApplied: boolean;
+    requestAuth?: ModelRequestAuth;
+  }>;
+}
 
 export interface TurnResult {
   response: string;
@@ -404,6 +426,7 @@ export interface ModelExecutionContext {
   /** 仅当前 Turn 跳过自动 Project Memory Extraction；不修改 Session Memory 配置。 */
   memoryExtraction?: "skip";
   selectionScope: "execution";
+  requestDependencies?: ModelRequestDependencies;
   subagents?: {
     foregroundModel: "submission";
     background: "deny";
@@ -695,15 +718,21 @@ export interface ResumeSessionResult extends SessionHistoryHydrationResult {
   traceId: TraceId;
 }
 
+export interface PermissionDecisionResult {
+  allowed: boolean;
+  reason?: string;
+  modifiedInput?: unknown;
+  permissionUpdates?: PermissionUpdate[];
+}
+
 export interface ExecuteToolsOptions {
   automationTurn?: boolean;
+  offPeakTurn?: boolean;
   signal?: AbortSignal;
   traceContext?: TraceContext;
   /** 仅透传给当前 turn 同步等待的 Agent child。 */
   subagentModelOverride?: import("@zcode/contracts").SubagentRunOptions["modelOverride"];
   model?: Model;
-  /** 本次请求的搜索上下文：包装准入、handler 搜索与未加载纠错共用。 */
-  toolSearch?: ToolSearchExecutionContext;
   onBatchStart?: (toolCallIds: string[]) => Promise<void>;
 }
 
@@ -800,8 +829,6 @@ export interface RunModelTextRequestOptions {
   onModelNetworkStatus?: (event: ModelNetworkStatusEvent) => void;
   streamRecovery?: ModelStreamRecoveryStatus;
   tools: ModelToolContract[];
-  /** 本次请求的搜索上下文；只影响请求编码与工具准入，不写持久状态。 */
-  toolSearch?: ToolSearchExecutionContext;
   traceContext: TraceContext;
 }
 

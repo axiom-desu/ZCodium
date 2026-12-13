@@ -1,10 +1,12 @@
+/* eslint-disable max-lines -- 远端资源安装策略同时承载本地上传和远端下载，后续稳定后再拆分。 */
 import { createHash, randomUUID } from "node:crypto";
-import { createReadStream } from "node:fs";
-import { rm } from "node:fs/promises";
+import { readFileSync, unlinkSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { basename, join, posix } from "node:path";
-import type { IRemoteBackend } from "@zcode/server/remote/backend.js";
+import type { RemoteAssetInstallMode } from "@zcode/shared";
+import type { IRemoteBackend, StdioStream } from "@zcode/server/remote/backend.js";
 import {
+  REMOTE_BASE,
   buildRemoteExecutableReplaceCommand,
   buildRemoteMoveCommand,
   createRemoteAssetPlaceholderError,
@@ -14,15 +16,37 @@ import {
   waitForClose,
 } from "@zcode/server/remote/deployShared.js";
 import { quotePosixPathArg, quotePosixShellArg } from "@zcode/server/remote/posixShell.js";
-import { createTarGzArchive } from "@zcode/server/remote/localTarGz.js";
 import {
-  detectRemoteAssetTools,
-  type RemoteAssetTools,
-  type RemoteSha256Tool,
+  buildComponentArtifactUrlCandidates,
+  buildReleaseAssetUrlCandidates,
+  buildReleaseBaseCandidates,
+  resolveRemoteCdnBaseUrls,
+} from "@zcode/server/remote/remoteAssetCdn.js";
+import {
+  ensureRemoteReleaseDirFromCdn,
+  buildRemoteAssetManifestFileCandidates,
+  createRemoteAssetManifestRequestSignal,
+  parseRemoteAssetManifestFromResponse,
+  resolveRemoteAssetComponentCacheVersion,
+  selectRemoteAssetManifestComponents,
+  usesRemoteAssetContentAddressedCacheIdentity,
+  type RemoteAssetManifest,
+  type RemoteAssetManifestComponent,
+  type RemoteAssetManifestRef,
+} from "@zcode/server/remote/remoteAssetCache.js";
+import { createTarGzArchive } from "@zcode/server/remote/localTarGz.js";
+import type {
+  RemoteAssetTools,
+  RemoteDownloadTool,
+  RemoteSha256Tool,
 } from "@zcode/server/remote/remoteAssetPreflight.js";
+import {
+  resolveRemoteAssetFetch,
+  type RemoteAssetNetworkPort,
+} from "@zcode/server/remote/remoteAssetNetwork.js";
 
 export interface RemoteAssetInstaller {
-  readonly mode: "bundled-upload";
+  readonly mode: RemoteAssetInstallMode;
   resolveComponentVersion?(componentId: string): Promise<string | null>;
   resolveComponentSha256?(componentId: string): Promise<string | null>;
   installFile(params: {
@@ -69,6 +93,108 @@ function buildStaleRemoteStagingCleanupCommand(parentDir: string, patterns: stri
   ].join("\n");
 }
 
+export function buildRemoteArtifactDownloadCommand(params: {
+  tool: RemoteDownloadTool;
+  urls: string[];
+  outputPath: string;
+  progressLabel: string;
+  totalBytes?: number | null;
+  expectedSha256?: string;
+  sha256Tool?: RemoteSha256Tool;
+}): string {
+  const shouldVerifyChecksum =
+    typeof params.expectedSha256 === "string" &&
+    params.expectedSha256.length > 0 &&
+    typeof params.sha256Tool === "string";
+  const attempts = params.urls.map((url) => {
+    const quotedOutputPath = quotePosixPathArg(params.outputPath);
+    if (params.tool === "curl") {
+      return buildRemoteArtifactDownloadAttempt({
+        downloadCommand: `curl -fL --retry 2 --connect-timeout 20 -o ${quotedOutputPath} ${quotePosixPathArg(url)}`,
+        outputPath: params.outputPath,
+        progressLabel: params.progressLabel,
+        expectedSha256: shouldVerifyChecksum ? params.expectedSha256 : undefined,
+        sha256Tool: shouldVerifyChecksum ? params.sha256Tool : undefined,
+      });
+    }
+    return buildRemoteArtifactDownloadAttempt({
+      downloadCommand: `wget --tries=3 --timeout=20 -O ${quotedOutputPath} ${quotePosixPathArg(url)}`,
+      outputPath: params.outputPath,
+      progressLabel: params.progressLabel,
+      expectedSha256: shouldVerifyChecksum ? params.expectedSha256 : undefined,
+      sha256Tool: shouldVerifyChecksum ? params.sha256Tool : undefined,
+    });
+  });
+  return buildRemoteDownloadWithProgressCommand({
+    attemptCommand: attempts.map((attempt) => `(${attempt})`).join(" || "),
+    outputPath: params.outputPath,
+    progressLabel: params.progressLabel,
+    totalBytes: params.totalBytes,
+  });
+}
+
+function buildRemoteArtifactDownloadAttempt(params: {
+  downloadCommand: string;
+  outputPath: string;
+  progressLabel: string;
+  expectedSha256?: string;
+  sha256Tool?: RemoteSha256Tool;
+}): string {
+  if (!params.expectedSha256 || !params.sha256Tool) {
+    return params.downloadCommand;
+  }
+
+  const checksumCommand = buildRemoteChecksumCommand({
+    tool: params.sha256Tool,
+    filePath: params.outputPath,
+  });
+  const quotedOutputPath = quotePosixPathArg(params.outputPath);
+  const quotedExpectedSha256 = quotePosixShellArg(params.expectedSha256);
+  const mismatchPrefix = quotePosixShellArg(
+    `[remote-assets] sha256 mismatch for ${params.progressLabel}: expected=${params.expectedSha256}, actual=`,
+  );
+
+  // 多 CDN 发布存在短暂不一致时，首个 URL 可能能下载但 sha 指向旧对象。
+  // 把校验放进每个候选 URL 的尝试块里，才能在 mismatch 后继续尝试备用 CDN。
+  return [
+    `rm -f ${quotedOutputPath}`,
+    params.downloadCommand,
+    `actual_sha=$(${checksumCommand})`,
+    `if [ "$actual_sha" = ${quotedExpectedSha256} ]; then true; else echo ${mismatchPrefix}"$actual_sha" >&2; false; fi`,
+  ].join(" && ");
+}
+
+function buildRemoteDownloadWithProgressCommand(params: {
+  attemptCommand: string;
+  outputPath: string;
+  progressLabel: string;
+  totalBytes?: number | null;
+}): string {
+  const quotedOutputPath = quotePosixPathArg(params.outputPath);
+  const quotedProgressLabel = quotePosixShellArg(params.progressLabel);
+  const totalBytes = normalizeTotalBytes(params.totalBytes);
+  const progressPrinter =
+    totalBytes != null
+      ? `awk -v label=${quotedProgressLabel} -v bytes="$progress_size" -v total=${totalBytes} -v elapsed="$progress_elapsed" 'BEGIN { transferred = bytes / 1048576; total_mb = total / 1048576; speed = transferred / elapsed; percent = bytes / total * 100; if (percent > 100) percent = 100; printf "download progress: [%s] %.1f%% (%.1f/%.1f MB, %.2f MB/s)\\n", label, percent, transferred, total_mb, speed; fflush(); }'`
+      : `awk -v label=${quotedProgressLabel} -v bytes="$progress_size" -v elapsed="$progress_elapsed" 'BEGIN { transferred = bytes / 1048576; speed = transferred / elapsed; printf "download progress: [%s] %.1f MB (total unknown, %.2f MB/s)\\n", label, transferred, speed; fflush(); }'`;
+  const updateProgressVars = `if [ -f ${quotedOutputPath} ]; then progress_size=$(wc -c < ${quotedOutputPath} 2>/dev/null || printf 0); else progress_size=0; fi; progress_now=$(date +%s); progress_elapsed=$((progress_now - progress_started_at)); if [ "$progress_elapsed" -le 0 ]; then progress_elapsed=1; fi`;
+  const progressLoop = `progress_started_at=$(date +%s); progress_pid=; (last_progress_size=-1; while :; do ${updateProgressVars}; if [ "$progress_size" != "$last_progress_size" ]; then ${progressPrinter}; last_progress_size="$progress_size"; fi; sleep 1; done) & progress_pid=$!`;
+  const stopProgressLoop = `if [ -n "$progress_pid" ]; then kill "$progress_pid" >/dev/null 2>&1 || true; wait "$progress_pid" 2>/dev/null || true; fi; if [ -f ${quotedOutputPath} ]; then ${updateProgressVars}; ${progressPrinter}; fi`;
+
+  // 远端服务器下载以前只等 wget/curl 结束，连接窗口没有速度和进度反馈。
+  // 这里不依赖 wget/curl 各自不稳定的进度条，而是在远端按目标文件大小节流输出统一格式，
+  // 连接窗口可以复用现有 download progress 合并逻辑展示最新速度。
+  return `set +e; ${progressLoop}; ${params.attemptCommand}; download_status=$?; set -e; ${stopProgressLoop}; test "$download_status" -eq 0`;
+}
+
+function normalizeTotalBytes(totalBytes: number | null | undefined): number | null {
+  if (typeof totalBytes !== "number" || !Number.isFinite(totalBytes)) {
+    return null;
+  }
+  const normalized = Math.floor(totalBytes);
+  return normalized > 0 ? normalized : null;
+}
+
 export function buildRemoteChecksumCommand(params: {
   tool: RemoteSha256Tool;
   filePath: string;
@@ -84,25 +210,7 @@ export function buildRemoteChecksumCommand(params: {
 }
 
 export class LocalUploadAssetInstaller implements RemoteAssetInstaller {
-  readonly mode = "bundled-upload" as const;
-  private toolsPromise: Promise<RemoteAssetTools> | undefined;
-
-  private async verifyUploadedFile(localPath: string, remotePath: string): Promise<void> {
-    throwIfRemoteAssetInstallAborted(this.options.signal);
-    this.toolsPromise ??= detectRemoteAssetTools(this.backend, this.loggers);
-    const tools = await this.toolsPromise;
-    const hash = createHash("sha256");
-    for await (const bytes of createReadStream(localPath)) hash.update(bytes);
-    const expected = hash.digest("hex");
-    throwIfRemoteAssetInstallAborted(this.options.signal);
-    // SFTP/WSL 上传完成不等于落盘字节正确；校验必须早于正式文件替换。
-    const command = buildRemoteChecksumCommand({ tool: tools.sha256, filePath: remotePath });
-    const stream = await this.backend.exec(
-      `test "$( ${command} )" = ${quotePosixShellArg(expected)}`,
-    );
-    await waitForClose(stream);
-    throwIfRemoteAssetInstallAborted(this.options.signal);
-  }
+  readonly mode = "local-download-upload" as const;
 
   constructor(
     private readonly backend: IRemoteBackend,
@@ -114,11 +222,36 @@ export class LocalUploadAssetInstaller implements RemoteAssetInstaller {
   ) {}
 
   async resolveComponentVersion(componentId: string): Promise<string | null> {
-    return (await this.options.resolveComponentVersion?.(componentId)) ?? null;
+    return (await this.resolveManifestComponent(componentId))?.version ?? null;
   }
 
   async resolveComponentSha256(componentId: string): Promise<string | null> {
-    return (await this.options.resolveComponentSha256?.(componentId)) ?? null;
+    const resolvedSha256 = await this.options.resolveComponentSha256?.(componentId);
+    if (resolvedSha256) {
+      return resolvedSha256;
+    }
+    return (await this.resolveManifestComponent(componentId))?.sha256 ?? null;
+  }
+
+  private async resolveManifestComponent(
+    componentId: string,
+  ): Promise<RemoteAssetManifestComponent | null> {
+    const platformArch = this.options.platformArch?.trim();
+    const releaseDir =
+      this.options.releaseDir?.trim() ??
+      (await this.options.resolveReleaseDir?.([componentId]))?.trim();
+    if (!platformArch || !releaseDir) {
+      return null;
+    }
+
+    try {
+      const manifest = JSON.parse(
+        readFileSync(join(releaseDir, `manifest-${platformArch}.json`), "utf8"),
+      ) as RemoteAssetManifest;
+      return selectRemoteAssetManifestComponents(manifest, [componentId])[0] ?? null;
+    } catch {
+      return null;
+    }
   }
 
   async tryResolveLocalPath(
@@ -146,14 +279,36 @@ export class LocalUploadAssetInstaller implements RemoteAssetInstaller {
       if (missingRequiredPaths.length === 0) {
         return localPath;
       }
-      // 解包目录可能已经有 packages 父目录，但缺少本次部署要求的 plugin.json。
+      // 旧 cache 可能已经有 packages 父目录，但缺少本次部署要求的 plugin.json。
       // 这里不能只看父目录存在，否则会继续上传残缺官方插件资源。
       this.loggers.logWarn(
-        `[remote-assets] local release asset incomplete: source=${localPath} missing=${missingRequiredPaths.join(",")}`,
+        `[remote-assets] local release asset incomplete: source=${localPath} missing=${missingRequiredPaths.join(",")}; trying CDN cache fallback`,
       );
     }
 
-    return null;
+    const cdnReleaseDir = await this.tryResolveCdnReleaseDir(
+      componentIds,
+      requiredReleasePaths,
+      forceRefresh,
+    );
+    if (!cdnReleaseDir) {
+      return null;
+    }
+    const cdnLocalPath = join(cdnReleaseDir, sourceRelativePath);
+    if (!(await fileExists(cdnLocalPath))) {
+      return null;
+    }
+    const missingCdnRequiredPaths = await findMissingLocalRequiredReleasePaths(
+      cdnReleaseDir,
+      requiredReleasePaths,
+    );
+    if (missingCdnRequiredPaths.length > 0) {
+      this.loggers.logWarn(
+        `[remote-assets] CDN release asset incomplete: source=${cdnLocalPath} missing=${missingCdnRequiredPaths.join(",")}`,
+      );
+      return null;
+    }
+    return cdnLocalPath;
   }
 
   async resolveLocalPath(
@@ -204,7 +359,7 @@ export class LocalUploadAssetInstaller implements RemoteAssetInstaller {
       undefined,
       Boolean(params.forceRefresh),
     );
-    // 本地解包完成后仍需检查取消，不得让迟到 continuation 再写远端 staging。
+    // 共享本地 cache 可以在取消后完成，但不得让迟到 continuation 再写远端 staging。
     throwIfRemoteAssetInstallAborted(this.options.signal);
     // 多个 Desktop 实例或跨窗口连接可能同时部署到同一 distro/user。
     // 固定 `.new` 会互相覆盖 staging 文件，唯一 owner 路径保证失败清理和最终 rename 不串写。
@@ -241,7 +396,6 @@ export class LocalUploadAssetInstaller implements RemoteAssetInstaller {
         signal: this.options.signal,
       });
       throwIfRemoteAssetInstallAborted(this.options.signal);
-      await this.verifyUploadedFile(localPath, tempRemotePath);
       const stream = await this.backend.exec(
         params.executable
           ? buildRemoteExecutableReplaceCommand(tempRemotePath, params.remotePath)
@@ -286,7 +440,6 @@ export class LocalUploadAssetInstaller implements RemoteAssetInstaller {
     // 甚至把半写文件解压到最终目录。archive/extract 都带 owner，失败时也只清理自己的 staging。
     const remoteTarPath = `${params.remoteDir}.tar.gz-${ownerSuffix}`;
     const remoteExtractDir = `${params.remoteDir}.extract-${ownerSuffix}`;
-    const remoteBackupDir = `${params.remoteDir}.backup-${ownerSuffix}`;
     const extractedSourceDir = `${remoteExtractDir}/${basename(localPath)}`;
     const cleanupRemoteStaging = async (): Promise<void> => {
       try {
@@ -326,31 +479,17 @@ export class LocalUploadAssetInstaller implements RemoteAssetInstaller {
         signal: this.options.signal,
       });
       throwIfRemoteAssetInstallAborted(this.options.signal);
-      await this.verifyUploadedFile(localTarPath, remoteTarPath);
       const stream = await this.backend.exec(
         [
           "set -eu",
-          "promoted=0",
-          // 先删旧目录再 mv 会在 promotion 失败时丢失可工作的插件；保留本 owner 备份并由 trap 回滚。
-          "cleanup_staging() {",
-          `  if [ "$promoted" = 0 ] && [ -e ${quotePosixPathArg(remoteBackupDir)} ] && [ ! -e ${quotePosixPathArg(params.remoteDir)} ]; then`,
-          `    ${buildRemoteMoveCommand(remoteBackupDir, params.remoteDir)} || echo 'Remote plugin rollback failed; backup retained' >&2`,
-          "  fi",
-          `  rm -f ${quotePosixPathArg(remoteTarPath)}`,
-          `  rm -rf ${quotePosixPathArg(remoteExtractDir)}`,
-          `  if [ "$promoted" = 1 ]; then rm -rf ${quotePosixPathArg(remoteBackupDir)}; fi`,
-          "}",
-          "trap cleanup_staging EXIT",
-          "trap 'exit 129' HUP",
-          "trap 'exit 130' INT",
-          "trap 'exit 143' TERM",
+          `cleanup_staging() { rm -f ${quotePosixPathArg(remoteTarPath)}; rm -rf ${quotePosixPathArg(remoteExtractDir)}; }`,
+          "trap cleanup_staging EXIT HUP INT TERM",
           `rm -rf ${quotePosixPathArg(remoteExtractDir)}`,
           `mkdir -p ${quotePosixPathArg(remoteExtractDir)} ${quotePosixPathArg(posix.dirname(params.remoteDir))}`,
           `tar -xzf ${quotePosixPathArg(remoteTarPath)} -C ${quotePosixPathArg(remoteExtractDir)}`,
           `test -d ${quotePosixPathArg(extractedSourceDir)}`,
-          `if [ -e ${quotePosixPathArg(params.remoteDir)} ] || [ -L ${quotePosixPathArg(params.remoteDir)} ]; then ${buildRemoteMoveCommand(params.remoteDir, remoteBackupDir)}; fi`,
+          `rm -rf ${quotePosixPathArg(params.remoteDir)}`,
           buildRemoteMoveCommand(extractedSourceDir, params.remoteDir),
-          "promoted=1",
           "cleanup_staging",
           "trap - EXIT HUP INT TERM",
         ].join("\n"),
@@ -365,10 +504,60 @@ export class LocalUploadAssetInstaller implements RemoteAssetInstaller {
       throw error;
     } finally {
       try {
-        await rm(localTarPath, { force: true });
+        unlinkSync(localTarPath);
       } catch {
         // 忽略临时文件清理失败，部署结果不应受本地清理影响。
       }
+    }
+  }
+
+  private async tryResolveCdnReleaseDir(
+    componentIds: string[],
+    requiredReleasePaths?: string[],
+    forceRefresh = false,
+  ): Promise<string | null> {
+    const platformArch = this.options.platformArch?.trim();
+    const version = this.options.version?.trim();
+    if (!platformArch || !version || !this.options.remoteCacheDir) {
+      return null;
+    }
+
+    const hasRemoteCdnBase =
+      Boolean(this.options.remoteCdnBaseUrl?.trim()) ||
+      (this.options.remoteCdnBaseUrls?.some((url) => url.trim().length > 0) ?? false);
+    if (!hasRemoteCdnBase) {
+      return null;
+    }
+
+    try {
+      // 开发态默认优先 mock-cdn；但用户可先用远端下载再切回本地上传，
+      // 此时 mock-cdn 可能没有对应平台/provider 资源。本地上传语义是“本地拿到资源后上传”，
+      // 因此缺本地伪 CDN 文件时应回落到真实 CDN 的本地缓存，而不是直接报缺包。
+      return await ensureRemoteReleaseDirFromCdn(
+        {
+          remoteCdnBaseUrl: this.options.remoteCdnBaseUrl,
+          remoteCdnBaseUrls: this.options.remoteCdnBaseUrls,
+          remoteCacheDir: this.options.remoteCacheDir,
+          version,
+          platformArch,
+          componentIds,
+          requiredReleasePaths,
+          manifestRequestTimeoutMs: this.options.manifestRequestTimeoutMs,
+          remoteAssetNetwork: this.options.remoteAssetNetwork,
+          forceRefresh,
+        },
+        this.loggers,
+      );
+    } catch (error) {
+      this.loggers.logWarn(
+        `[remote-assets] local upload CDN fallback failed for ${componentIds.join(",")}: ${String(error)}`,
+      );
+      // App 版本变化时必须重新获取当前 manifest 对应的 GLM 制品。
+      // 强制刷新失败后若继续回退旧 cache，会让上传和部署表面成功但远端仍运行旧资源。
+      if (forceRefresh) {
+        throw error;
+      }
+      return null;
     }
   }
 }
@@ -404,4 +593,495 @@ async function findMissingLocalRequiredReleasePaths(
     }
   }
   return missingPaths;
+}
+
+export type RemoteManifestRef = RemoteAssetManifestRef;
+
+const remoteDownloadManifestLocks = new Map<string, Promise<RemoteManifestRef>>();
+
+export type RemoteDownloadAssetInstallerOptions = RemoteAssetDeployOptions & {
+  version: string;
+  platformArch: string;
+  remoteCdnBaseUrl?: string;
+  remoteCdnBaseUrls?: string[];
+  remoteAssetNetwork?: RemoteAssetNetworkPort;
+};
+
+interface RemoteComponentRef {
+  component: RemoteAssetManifestComponent;
+  componentDir: string;
+  fromCache: boolean;
+}
+
+export class RemoteDownloadAssetInstaller implements RemoteAssetInstaller {
+  readonly mode = "remote-download" as const;
+  private readonly manifestPromise: Promise<RemoteManifestRef>;
+  private readonly componentCache = new Map<string, Promise<RemoteComponentRef>>();
+  private readonly forceRefreshComponentTasks = new Map<string, Promise<RemoteComponentRef>>();
+
+  constructor(
+    private readonly backend: IRemoteBackend,
+    private readonly options: RemoteDownloadAssetInstallerOptions,
+    private readonly tools: RemoteAssetTools,
+    private readonly loggers: DeployLoggers,
+    manifestPromise?: Promise<RemoteManifestRef>,
+  ) {
+    this.manifestPromise = manifestPromise ?? fetchRemoteDownloadManifest(options, loggers);
+  }
+
+  async installFile(params: {
+    componentId: string;
+    sourceRelativePath: string;
+    remotePath: string;
+    executable?: boolean;
+    forceRefresh?: boolean;
+  }): Promise<void> {
+    throwIfRemoteAssetInstallAborted(this.options.signal);
+    const componentRef = await this.ensureComponent(
+      params.componentId,
+      [],
+      Boolean(params.forceRefresh),
+    );
+    throwIfRemoteAssetInstallAborted(this.options.signal);
+    const sourcePath = buildRemoteComponentSourcePath(componentRef, params.sourceRelativePath);
+    const tempPath = `${params.remotePath}.new-${Date.now()}-${randomUUID()}`;
+    const stream = await this.backend.exec(
+      [
+        `mkdir -p ${quotePosixPathArg(posix.dirname(params.remotePath))}`,
+        `cp -f ${quotePosixPathArg(sourcePath)} ${quotePosixPathArg(tempPath)}`,
+        params.executable
+          ? buildRemoteExecutableReplaceCommand(tempPath, params.remotePath)
+          : buildRemoteMoveCommand(tempPath, params.remotePath),
+      ].join(" && "),
+    );
+    await waitForClose(stream);
+  }
+
+  async installDirectory(params: {
+    componentId: string;
+    sourceRelativePath: string;
+    remoteDir: string;
+    requiredRelativePaths?: string[];
+    forceRefresh?: boolean;
+  }): Promise<void> {
+    throwIfRemoteAssetInstallAborted(this.options.signal);
+    const componentRef = await this.ensureComponent(
+      params.componentId,
+      params.requiredRelativePaths,
+      Boolean(params.forceRefresh),
+    );
+    throwIfRemoteAssetInstallAborted(this.options.signal);
+    const sourcePath = buildRemoteComponentSourcePath(componentRef, params.sourceRelativePath);
+    const stagingDir = `${params.remoteDir}.new-${Date.now()}-${randomUUID()}`;
+    // 最终目录的 remove + move 由 deployServer 的 install-root transaction lock 串行化；
+    // 这里的 UUID staging 负责隔离 owner，并让异常清理保持局部。
+    const requiredPathChecks = (params.requiredRelativePaths ?? []).map(
+      (relativePath) =>
+        `test -e ${quotePosixPathArg(`${params.remoteDir}/${relativePath.replace(/^\/+/u, "")}`)}`,
+    );
+    const stream = await this.backend.exec(
+      [
+        "set -eu",
+        // 复制或最终替换失败时，原实现会永久遗留 `.new-*` 目录。
+        // trap 仅删除本次 owner staging，不触碰其他并发部署者。
+        `cleanup_staging() { rm -rf ${quotePosixPathArg(stagingDir)}; }`,
+        "trap cleanup_staging EXIT HUP INT TERM",
+        `rm -rf ${quotePosixPathArg(stagingDir)}`,
+        `mkdir -p ${quotePosixPathArg(stagingDir)} ${quotePosixPathArg(posix.dirname(params.remoteDir))}`,
+        `cp -R ${quotePosixPathArg(`${sourcePath}/.`)} ${quotePosixPathArg(stagingDir)}`,
+        `rm -rf ${quotePosixPathArg(params.remoteDir)}`,
+        buildRemoteMoveCommand(stagingDir, params.remoteDir),
+        ...requiredPathChecks,
+        "cleanup_staging",
+        "trap - EXIT HUP INT TERM",
+      ].join("\n"),
+    );
+    await waitForClose(stream);
+  }
+
+  async resolveComponentVersion(componentId: string): Promise<string | null> {
+    const manifestRef = await this.manifestPromise;
+    return (
+      selectRemoteAssetManifestComponents(manifestRef.manifest, [componentId])[0]?.version ?? null
+    );
+  }
+
+  async resolveComponentSha256(componentId: string): Promise<string | null> {
+    const manifestRef = await this.manifestPromise;
+    return (
+      selectRemoteAssetManifestComponents(manifestRef.manifest, [componentId])[0]?.sha256 ?? null
+    );
+  }
+
+  private async ensureComponent(
+    componentId: string,
+    requiredRelativePaths: readonly string[] = [],
+    forceRefresh = false,
+  ): Promise<RemoteComponentRef> {
+    // GLM bundle 与官方插件来自同一个 component，但会依次调用两次安装。
+    // 强制刷新若每次都绕过进程内 task，会连续删除并下载两次同一制品；同一次 installer
+    // 生命周期内只强刷一次，并让后续 mount 复用这份已校验组件。
+    const existing = forceRefresh
+      ? this.forceRefreshComponentTasks.get(componentId)
+      : this.componentCache.get(componentId);
+    if (existing) {
+      const componentRef = await existing;
+      return this.ensureComponentHasRequiredPaths(componentRef, requiredRelativePaths);
+    }
+    const task = this.ensureComponentInternal(componentId, forceRefresh);
+    this.componentCache.set(componentId, task);
+    if (forceRefresh) {
+      this.forceRefreshComponentTasks.set(componentId, task);
+    }
+    try {
+      const componentRef = await task;
+      return this.ensureComponentHasRequiredPaths(componentRef, requiredRelativePaths);
+    } catch (error) {
+      if (this.componentCache.get(componentId) === task) {
+        this.componentCache.delete(componentId);
+      }
+      if (this.forceRefreshComponentTasks.get(componentId) === task) {
+        this.forceRefreshComponentTasks.delete(componentId);
+      }
+      throw error;
+    }
+  }
+
+  private async ensureComponentHasRequiredPaths(
+    componentRef: RemoteComponentRef,
+    requiredRelativePaths: readonly string[],
+  ): Promise<RemoteComponentRef> {
+    if (requiredRelativePaths.length === 0) {
+      return componentRef;
+    }
+
+    const missingPaths = await this.findMissingComponentPaths(
+      componentRef.componentDir,
+      requiredRelativePaths,
+    );
+    if (missingPaths.length === 0 || !componentRef.fromCache) {
+      return componentRef;
+    }
+
+    // 远端 component cache 的 key 只按语义版本命中；如果历史组件缓存缺少关键文件，
+    // 部署层会反复把残缺 cache 复制回运行目录。
+    // 这里在 cache hit 后按调用方声明的关键文件做完整性检查，缺失时清掉旧 ready/cache 并强制重下组件。
+    this.loggers.logWarn(
+      `[remote-assets] remote component cache incomplete: component=${componentRef.component.id} missing=${missingPaths.join(",")}; redownloading`,
+    );
+    await this.removeRemoteComponentCache(componentRef.componentDir);
+    const task = this.ensureComponentInternal(componentRef.component.id);
+    this.componentCache.set(componentRef.component.id, task);
+    return await task;
+  }
+
+  private async findMissingComponentPaths(
+    componentDir: string,
+    requiredRelativePaths: readonly string[],
+  ): Promise<string[]> {
+    const missingPaths: string[] = [];
+    for (const relativePath of requiredRelativePaths) {
+      const remotePath = `${componentDir}/${relativePath.replace(/^\/+/u, "")}`;
+      if (!(await this.backend.exists(remotePath))) {
+        missingPaths.push(remotePath);
+      }
+    }
+    return missingPaths;
+  }
+
+  private async removeRemoteComponentCache(componentDir: string): Promise<void> {
+    const stream = await this.backend.exec(`rm -rf ${quotePosixPathArg(componentDir)}`);
+    await waitForClose(stream);
+  }
+
+  private async ensureComponentInternal(
+    componentId: string,
+    forceRefresh = false,
+  ): Promise<RemoteComponentRef> {
+    const manifestRef = await this.manifestPromise;
+    const component = selectRemoteAssetManifestComponents(manifestRef.manifest, [componentId])[0];
+    if (!component) {
+      throw new Error(`[remote-assets] manifest is missing requested component: ${componentId}`);
+    }
+
+    // server-bundle 和 GLM 都允许语义版本不变但制品内容更新，cache
+    // 必须直接按 manifest SHA 隔离；其它资源包继续沿用原有语义版本 key。
+    const componentCacheSegment = usesRemoteAssetContentAddressedCacheIdentity(component.id)
+      ? component.sha256
+      : hashRemoteCacheSegment(resolveRemoteAssetComponentCacheVersion(component.version));
+    const componentDir = `${REMOTE_BASE}/asset-cache/components/${quoteSafeSegment(this.options.platformArch)}/${quoteSafeSegment(component.id)}/${componentCacheSegment}`;
+    const readyPath = `${componentDir}/.ready`;
+    if (await this.backend.exists(readyPath)) {
+      if (forceRefresh) {
+        // 强制部署要求真的重新下载制品：即使 cache 目录已按 manifest SHA 隔离，
+        // 命中 ready 时也必须先清掉，否则会提前返回，把既有缓存当作本次部署结果。
+        this.loggers.logWarn(
+          `[remote-assets] download required: component=${component.id} reason=force refresh path=${readyPath}`,
+        );
+        await this.removeRemoteComponentCache(componentDir);
+      } else {
+        this.loggers.log(
+          `[remote-assets] remote component cache hit: ${component.id}@${component.version}`,
+        );
+        return { component, componentDir, fromCache: true };
+      }
+    }
+
+    if (!forceRefresh) {
+      this.loggers.logWarn(
+        `[remote-assets] download required: component=${component.id} reason=remote component cache missing path=${readyPath}`,
+      );
+    }
+    const artifactUrls = buildComponentArtifactUrlCandidates(
+      manifestRef.releaseBaseCandidatesForComponents,
+      component.artifactPath,
+      this.options.version,
+    );
+    const totalBytes = await resolveRemoteArtifactContentLength(
+      artifactUrls,
+      this.options.remoteAssetNetwork,
+    );
+    // HEAD 只服务进度统计，允许其独立收尾；完成后必须重新检查连接生命周期，
+    // 禁止取消后的迟到 continuation 使用旧 backend 创建远端下载与 staging。
+    throwIfRemoteAssetInstallAborted(this.options.signal);
+    const stagingDir = `${REMOTE_BASE}/asset-cache/staging/${quoteSafeSegment(component.id)}-${Date.now()}-${randomUUID()}`;
+    const archivePath = `${stagingDir}/component.tar.gz`;
+    const extractDir = `${stagingDir}/extract`;
+    const componentNewDir = `${componentDir}.new-${Date.now()}-${randomUUID()}`;
+    const lockDir = `${componentDir}.lock`;
+    const quotedLockDir = quotePosixPathArg(lockDir);
+    const cleanupCommand = `if [ -n "\${lock_heartbeat_pid:-}" ]; then kill "$lock_heartbeat_pid" >/dev/null 2>&1 || true; wait "$lock_heartbeat_pid" 2>/dev/null || true; fi; rm -rf ${quotedLockDir} ${quotePosixPathArg(stagingDir)} ${quotePosixPathArg(componentNewDir)}`;
+    const downloadCommand = buildRemoteArtifactDownloadCommand({
+      tool: this.tools.download,
+      urls: artifactUrls,
+      outputPath: archivePath,
+      progressLabel: `${component.id}@${component.version}`,
+      totalBytes,
+      expectedSha256: component.sha256,
+      sha256Tool: this.tools.sha256,
+    });
+    const checksumCommand = buildRemoteChecksumCommand({
+      tool: this.tools.sha256,
+      filePath: archivePath,
+    });
+    const checksumMismatchMessage = `[remote-assets] sha256 mismatch for ${component.id}@${component.version}`;
+    const command = [
+      "set -eu",
+      `rm -rf ${quotePosixPathArg(stagingDir)}`,
+      `mkdir -p ${quotePosixPathArg(stagingDir)} ${quotePosixPathArg(posix.dirname(componentDir))}`,
+      // 远端下载中断可能留下 .lock 目录。持锁进程定期刷新 mtime，等待方只清理超过 10 分钟没有心跳的锁，
+      // 避免用户断开后再次选择远端下载时一直等待，同时不误伤仍在慢速下载的正常进程。
+      `while ! mkdir ${quotedLockDir} 2>/dev/null; do if [ -e ${quotePosixPathArg(readyPath)} ]; then rm -rf ${quotePosixPathArg(stagingDir)}; exit 0; fi; lock_mtime=$({ stat -c %Y ${quotedLockDir} || stat -f %m ${quotedLockDir}; } 2>/dev/null || printf 0); lock_now=$(date +%s); if [ "$lock_mtime" -gt 0 ] && [ $((lock_now - lock_mtime)) -ge 600 ]; then echo ${quotePosixShellArg(`[remote-assets] stale lock for ${component.id}@${component.version}, retrying`)} >&2; rm -rf ${quotedLockDir}; continue; fi; sleep 1; done`,
+      `lock_heartbeat_pid=; (while :; do touch ${quotedLockDir} 2>/dev/null || exit 0; sleep 30; done) & lock_heartbeat_pid=$!`,
+      `trap ${quotePosixShellArg(cleanupCommand)} EXIT`,
+      `if [ -e ${quotePosixPathArg(readyPath)} ]; then exit 0; fi`,
+      downloadCommand,
+      `actual_sha=$(${checksumCommand})`,
+      `if [ "$actual_sha" != ${quotePosixShellArg(component.sha256)} ]; then echo ${quotePosixShellArg(checksumMismatchMessage)} >&2; exit 1; fi`,
+      `mkdir -p ${quotePosixPathArg(extractDir)}`,
+      `${this.tools.tar} -xzf ${quotePosixPathArg(archivePath)} -C ${quotePosixPathArg(extractDir)}`,
+      `test "$(find ${quotePosixPathArg(extractDir)} -mindepth 1 -maxdepth 1 | head -n 1)"`,
+      `printf ready > ${quotePosixPathArg(`${extractDir}/.ready`)}`,
+      `rm -rf ${quotePosixPathArg(componentNewDir)}`,
+      buildRemoteMoveCommand(extractDir, componentNewDir),
+      `rm -rf ${quotePosixPathArg(componentDir)}`,
+      buildRemoteMoveCommand(componentNewDir, componentDir),
+      cleanupCommand,
+      "trap - EXIT",
+    ].join(" && ");
+
+    this.loggers.log(`[remote-assets] remote downloading ${component.id}@${component.version}`);
+    const stream = await this.backend.exec(command);
+    forwardRemoteDownloadProgressLogs(stream, this.loggers);
+    await waitForClose(stream);
+    return { component, componentDir, fromCache: false };
+  }
+}
+
+export async function fetchRemoteDownloadManifest(
+  options: RemoteDownloadAssetInstallerOptions,
+  loggers: DeployLoggers,
+): Promise<RemoteManifestRef> {
+  const remoteCdnBaseUrls = resolveRemoteCdnBaseUrls({
+    remoteCdnBaseUrl: options.remoteCdnBaseUrl,
+    remoteCdnBaseUrls: options.remoteCdnBaseUrls,
+  });
+  const lockKey = [
+    options.version,
+    options.platformArch,
+    String(options.manifestRequestTimeoutMs ?? "default"),
+    ...remoteCdnBaseUrls,
+  ].join("::");
+  const lockedTask = remoteDownloadManifestLocks.get(lockKey);
+  if (lockedTask) {
+    return lockedTask;
+  }
+
+  let task: Promise<RemoteManifestRef>;
+  task = fetchRemoteDownloadManifestInternal(options, remoteCdnBaseUrls, loggers).finally(() => {
+    if (remoteDownloadManifestLocks.get(lockKey) === task) {
+      remoteDownloadManifestLocks.delete(lockKey);
+    }
+  });
+  remoteDownloadManifestLocks.set(lockKey, task);
+  return task;
+}
+
+async function fetchRemoteDownloadManifestInternal(
+  options: RemoteDownloadAssetInstallerOptions,
+  remoteCdnBaseUrls: string[],
+  loggers: DeployLoggers,
+): Promise<RemoteManifestRef> {
+  const releaseBaseCandidates = buildReleaseBaseCandidates(remoteCdnBaseUrls, options.version);
+  const manifestUrls = buildReleaseAssetUrlCandidates(
+    releaseBaseCandidates,
+    buildRemoteAssetManifestFileCandidates(options.platformArch),
+  );
+  const candidateErrors: string[] = [];
+
+  for (const url of manifestUrls) {
+    loggers.log(`[remote-assets] downloading manifest ${url}`);
+    const signal = createRemoteAssetManifestRequestSignal(options.manifestRequestTimeoutMs);
+    let response: Response;
+    try {
+      response = await resolveRemoteAssetFetch(options.remoteAssetNetwork)(url, {
+        signal,
+      });
+    } catch (error) {
+      candidateErrors.push(`${url} -> ${String(error)}`);
+      loggers.logWarn(`[remote-assets] manifest candidate failed ${url}: ${String(error)}`);
+      continue;
+    }
+    if (!response.ok) {
+      if (response.status !== 404) {
+        candidateErrors.push(`${url} -> HTTP ${response.status}`);
+      }
+      continue;
+    }
+
+    let manifest: RemoteAssetManifest;
+    try {
+      manifest = await parseRemoteAssetManifestFromResponse(
+        response,
+        url,
+        options.version,
+        options.platformArch,
+      );
+    } catch (error) {
+      if (!signal.aborted) {
+        throw error;
+      }
+      // manifest 响应头成功不代表响应体会结束；body 超时后必须
+      // 取消当前请求并尝试下一个 CDN，避免 remote-download 初始化永久挂起。
+      loggers.logWarn(`[remote-assets] manifest candidate failed ${url}: ${String(error)}`);
+      candidateErrors.push(`${url} -> ${String(error)}`);
+      continue;
+    }
+    const manifestReleaseBase = resolveReleaseBaseByAssetUrl(url, releaseBaseCandidates);
+    return {
+      manifest,
+      releaseBaseCandidatesForComponents: manifestReleaseBase
+        ? [
+            manifestReleaseBase,
+            ...releaseBaseCandidates.filter((candidate) => candidate !== manifestReleaseBase),
+          ]
+        : releaseBaseCandidates,
+    };
+  }
+
+  if (candidateErrors.length > 0) {
+    // remote-download 过去丢弃每个 CDN 候选的 timeout/HTTP 诊断，
+    // 最终只报 manifest not found，无法区分资源未发布与响应体半开。
+    throw new Error(
+      `[remote-assets] failed to fetch manifest for ${options.platformArch}: ${candidateErrors.join("; ")}`,
+    );
+  }
+  throw new Error(`[remote-assets] manifest not found for ${options.platformArch}`);
+}
+
+function buildRemoteComponentSourcePath(
+  ref: RemoteComponentRef,
+  releaseRelativePath: string,
+): string {
+  const mount = ref.component.mount.replace(/\/+$/u, "");
+  const normalizedSource = releaseRelativePath.replace(/^\/+|\/+$/gu, "");
+  const relativeInsideComponent =
+    normalizedSource === mount
+      ? "."
+      : normalizedSource.startsWith(`${mount}/`)
+        ? normalizedSource.slice(mount.length + 1)
+        : normalizedSource;
+  return relativeInsideComponent === "."
+    ? `${ref.componentDir}/.`
+    : `${ref.componentDir}/${relativeInsideComponent}`;
+}
+
+function resolveReleaseBaseByAssetUrl(
+  assetUrl: string,
+  releaseBaseCandidates: string[],
+): string | null {
+  const matchedReleaseBases = releaseBaseCandidates
+    .map((releaseBase) => releaseBase.replace(/\/+$/u, ""))
+    .filter((releaseBase) => releaseBase.length > 0 && assetUrl.startsWith(`${releaseBase}/`))
+    .sort((left, right) => right.length - left.length);
+  return matchedReleaseBases[0] ?? null;
+}
+
+async function resolveRemoteArtifactContentLength(
+  urls: string[],
+  network?: RemoteAssetNetworkPort,
+): Promise<number | null> {
+  const fetchImpl = resolveRemoteAssetFetch(network);
+  for (const url of urls) {
+    try {
+      const response = await fetchImpl(url, { method: "HEAD" });
+      if (!response.ok) {
+        continue;
+      }
+      const contentLength = parseContentLength(response.headers.get("content-length"));
+      if (contentLength != null) {
+        return contentLength;
+      }
+    } catch {
+      // HEAD 只用于连接日志进度总量；失败时下载本身仍按 curl/wget 候选继续执行。
+    }
+  }
+  return null;
+}
+
+function parseContentLength(contentLengthHeader: string | null): number | null {
+  if (!contentLengthHeader) {
+    return null;
+  }
+  const parsed = Number.parseInt(contentLengthHeader, 10);
+  return Number.isFinite(parsed) && parsed > 0 ? parsed : null;
+}
+
+function quoteSafeSegment(value: string): string {
+  return value.replace(/[^A-Za-z0-9._+-]/gu, "_");
+}
+
+function hashRemoteCacheSegment(value: string): string {
+  return createHash("sha256").update(value).digest("hex").slice(0, 16);
+}
+
+function forwardRemoteDownloadProgressLogs(stream: StdioStream, loggers: DeployLoggers): void {
+  let bufferedStdout = "";
+  stream.stdout.on("data", (chunk: Buffer | string) => {
+    bufferedStdout += chunk.toString();
+    const lines = bufferedStdout.split(/\r?\n/u);
+    bufferedStdout = lines.pop() ?? "";
+    for (const line of lines) {
+      const trimmed = line.trim();
+      if (/^download progress:/iu.test(trimmed)) {
+        loggers.log(trimmed);
+      }
+    }
+  });
+  stream.onClose(() => {
+    const trimmed = bufferedStdout.trim();
+    if (/^download progress:/iu.test(trimmed)) {
+      loggers.log(trimmed);
+    }
+  });
 }

@@ -17,13 +17,17 @@ import { decodeSessionRow } from "../codecs.js";
 import { encodeJson } from "../json.js";
 import type { SessionRow } from "../rows.js";
 
-export function createSession(db: DatabaseSync, input: CreateSessionInput): SessionInfo {
+export function createSession(
+  db: DatabaseSync,
+  input: CreateSessionInput,
+): SessionInfo {
   const now = Date.now();
   const timeCreated = input.time?.created ?? now;
   const timeUpdated = input.time?.updated ?? timeCreated;
 
-  db.prepare(
-    `
+  db
+    .prepare(
+      `
       insert into session (
         id, project_id, workspace_id, parent_id, trace_id, task_type, slug, directory, path,
         title, title_source, title_message_id, version,
@@ -49,26 +53,27 @@ export function createSession(db: DatabaseSync, input: CreateSessionInput): Sess
         time_title_updated = excluded.time_title_updated,
         time_updated = excluded.time_updated
       `,
-  ).run(
-    input.id,
-    input.projectID,
-    input.workspaceID ?? null,
-    input.parentID ?? null,
-    input.traceID ?? null,
-    input.taskType ?? "interactive",
-    input.slug,
-    input.directory,
-    input.path ?? null,
-    input.title,
-    input.titleSource ?? "first_input",
-    input.titleMessageID ?? null,
-    input.version,
-    input.shareURL ?? null,
-    encodeJson(input.permission),
-    timeCreated,
-    timeUpdated,
-    input.titleSource || input.titleMessageID ? timeUpdated : null,
-  );
+    )
+    .run(
+      input.id,
+      input.projectID,
+      input.workspaceID ?? null,
+      input.parentID ?? null,
+      input.traceID ?? null,
+      input.taskType ?? "interactive",
+      input.slug,
+      input.directory,
+      input.path ?? null,
+      input.title,
+      input.titleSource ?? "first_input",
+      input.titleMessageID ?? null,
+      input.version,
+      input.shareURL ?? null,
+      encodeJson(input.permission),
+      timeCreated,
+      timeUpdated,
+      input.titleSource || input.titleMessageID ? timeUpdated : null,
+    );
 
   return mustGetSession(db, input.id);
 }
@@ -77,70 +82,87 @@ export async function updateSession(
   db: DatabaseSync,
   input: UpdateSessionInput,
 ): Promise<SessionInfo> {
-  const fields: string[] = [];
-  const values: SQLInputValue[] = [];
-  const set = (column: string, value: SQLInputValue | undefined) => {
-    if (value === undefined) return;
-    fields.push(`${column} = ?`);
-    values.push(value);
-  };
-  // Bug 根因：先读整行再整行写，会把并发标题、权限、lastOutcome 覆盖成旧快照
-  // （终态 lastOutcome 与标题 sidecar 会并发写同一行）。这里只更新本次输入拥有的列。
-  set("directory", input.directory);
-  set("path", input.path);
-  set("title", input.title);
-  set("title_source", input.titleSource);
-  set("title_message_id", input.titleMessageID);
-  set("share_url", input.shareURL);
-  set("last_outcome", input.lastOutcome);
-  if (input.summary !== undefined) {
-    set("summary_additions", input.summary?.additions ?? null);
-    set("summary_deletions", input.summary?.deletions ?? null);
-    set("summary_files", input.summary?.files ?? null);
-    set("summary_diffs", encodeJson(input.summary?.diffs));
+  const current = await getSession(db, input.id);
+  if (!current) {
+    throw new Error(`Session not found: ${input.id}`);
   }
-  if (input.revert !== undefined) set("revert", encodeJson(input.revert));
-  if (input.permission !== undefined) set("permission", encodeJson(input.permission));
-  set("time_compacting", input.timeCompacting);
+
+  const summary =
+    input.summary === undefined
+      ? {
+          additions: current.summaryAdditions,
+          deletions: current.summaryDeletions,
+          files: current.summaryFiles,
+          diffs: current.summaryDiffs,
+        }
+      : input.summary;
+  const now = Date.now();
   if (
-    input.title !== undefined ||
-    input.titleSource !== undefined ||
-    input.titleMessageID !== undefined
+    input.title !== undefined &&
+    input.expectedTitleSources &&
+    input.expectedTitleSources.length > 0 &&
+    !input.expectedTitleSources.includes(current.titleSource ?? "first_input")
   ) {
-    set("time_title_updated", Date.now());
+    return current;
   }
-  // 路径自愈、标题与组织态不代表会话活动；活动时间只由明确提交的 timeUpdated 推进，且禁止回退。
-  if (input.timeUpdated !== undefined) {
-    fields.push("time_updated = max(time_updated, ?)");
-    values.push(input.timeUpdated);
-  }
-  if (fields.length === 0) return mustGetSession(db, input.id);
-  values.push(input.id);
-  const sources = input.title !== undefined ? input.expectedTitleSources : undefined;
-  const guard = sources?.length
-    ? ` and coalesce(title_source, 'first_input') in (${sources.map(() => "?").join(",")})`
-    : "";
-  if (sources?.length) values.push(...sources);
-  db.prepare(`update session set ${fields.join(",")} where id=?${guard}`).run(...values);
+  const titleChanged = input.title !== undefined && input.title !== current.title;
+  const nextTitleSource = input.titleSource ?? current.titleSource ?? "first_input";
+
+  db
+    .prepare(
+      `
+      update session set
+        directory = ?,
+        path = ?,
+        title = ?,
+        title_source = ?,
+        title_message_id = ?,
+        share_url = ?,
+        summary_additions = ?,
+        summary_deletions = ?,
+        summary_files = ?,
+        summary_diffs = ?,
+        revert = ?,
+        permission = ?,
+        time_title_updated = ?,
+        time_compacting = ?,
+        time_archived = ?,
+        -- 路径自愈可能携带并发读取前的旧时间，不能回退真实活动时间。
+        time_updated = max(time_updated, ?)
+      where id = ?
+      `,
+    )
+    .run(
+      input.directory ?? current.directory,
+      input.path === undefined ? (current.path ?? null) : input.path,
+      input.title ?? current.title,
+      nextTitleSource,
+      input.titleMessageID === undefined
+        ? (current.titleMessageID ?? null)
+        : input.titleMessageID,
+      input.shareURL === undefined ? (current.shareURL ?? null) : input.shareURL,
+      summary === null ? null : (summary.additions ?? null),
+      summary === null ? null : (summary.deletions ?? null),
+      summary === null ? null : (summary.files ?? null),
+      summary === null ? null : encodeJson(summary.diffs),
+      input.revert === undefined ? encodeJson(current.revert) : encodeJson(input.revert),
+      input.permission === undefined ? encodeJson(current.permission) : encodeJson(input.permission),
+      titleChanged || input.titleSource !== undefined || input.titleMessageID !== undefined
+        ? now
+        : (current.time.titleUpdated ?? null),
+      input.timeCompacting === undefined ? (current.time.compacting ?? null) : input.timeCompacting,
+      input.timeArchived === undefined ? (current.time.archived ?? null) : input.timeArchived,
+      input.timeUpdated ?? now,
+      input.id,
+    );
+
   return mustGetSession(db, input.id);
 }
 
-/**
- * 软删除：`coalesce(time_deleted, ?)` 保留首次删除时间，重复调用幂等。
- * 只写这一列；message/part/entry 正文与活动时间保持。create 的 upsert 不碰该列，删除行不会复活。
- */
-export function softDeleteSession(
+export function getSession(
   db: DatabaseSync,
   sessionID: SessionId,
-  timeDeleted: number,
-): void {
-  db.prepare("update session set time_deleted = coalesce(time_deleted, ?) where id = ?").run(
-    timeDeleted,
-    sessionID,
-  );
-}
-
-export function getSession(db: DatabaseSync, sessionID: SessionId): SessionInfo | null {
+): SessionInfo | null {
   const row = db.prepare("select * from session where id = ?").get(sessionID) as
     | SessionRow
     | undefined;
@@ -151,7 +173,7 @@ export async function listSessions(
   db: DatabaseSync,
   input: ListSessionsInput = {},
 ): Promise<SessionInfo[]> {
-  const clauses: string[] = ["time_deleted is null"];
+  const clauses: string[] = [];
   const values: SQLInputValue[] = [];
 
   if (input.projectID) {
@@ -192,8 +214,10 @@ export async function listSessions(
     values.push(...taskTypes);
   }
 
-  // 普通列表永不返回软删除行。`includeArchived` 已退役为「接收即忽略」：历史 time_archived
-  // 不再参与排除，也不回填成删除时间（与上游 3.16 一致）。
+  if (!input.includeArchived) {
+    clauses.push("time_archived is null");
+  }
+
   const where = clauses.length > 0 ? `where ${clauses.join(" and ")}` : "";
   const limitValue = input.limit && input.limit > 0 ? input.limit : undefined;
   const limit = limitValue === undefined ? "" : " limit ?";
@@ -313,10 +337,9 @@ export async function clearRevert(db: DatabaseSync, sessionID: SessionId): Promi
 }
 
 export function touchSession(db: DatabaseSync, sessionID: SessionId, timeUpdated: number): void {
-  db.prepare("update session set time_updated = max(time_updated, ?) where id = ?").run(
-    timeUpdated,
-    sessionID,
-  );
+  db
+    .prepare("update session set time_updated = max(time_updated, ?) where id = ?")
+    .run(timeUpdated, sessionID);
 }
 
 function normalizeSessionTaskTypes(taskTypes: readonly SessionTaskType[] | undefined): string[] {

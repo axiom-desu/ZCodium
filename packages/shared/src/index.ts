@@ -27,21 +27,11 @@ export type {
   PersistedWorkspaceSessionEntry,
 } from "./protocol.js";
 export type { WorkspacePurpose } from "./workspacePurpose.js";
-export {
-  LEGACY_ZCODE_USER_DATA_DIR_NAME,
-  ZCODE_APP_CONFIG_SUBDIR_NAME,
-  ZCODE_PLUGIN_MANIFEST_DIR_NAME,
-  ZCODE_PLUGIN_MANIFEST_FILE_NAME,
-  ZCODE_USER_DATA_DIR_NAME,
-  ZCODE_USER_DATA_MIGRATION_MARKER_FILE_NAME,
-  ZCODE_WORKSPACE_CONFIG_DIR_NAME,
-  ZCODE_WORKSPACE_CONFIG_FILE_NAME,
-  ZCODE_WORKSPACE_IGNORE_FILE_NAME,
-} from "./appDirNames.js";
 export { DEFAULT_LOCALE } from "./protocol.js";
 export { ZCODE_VERSION, ZCODE_COMMIT, ZCODE_BUILD_TIME } from "./version.js";
 export type { HelloMessage, HelloAckMessage } from "./handshake.js";
-export type { ZCodeEnv, ZCodeProductFlavor } from "./env.js";
+export type { ArmsRumEnv, ZCodeEnv, ZCodeProductFlavor } from "./env.js";
+export type { RemoteAssetInstallMode } from "./remoteAssetInstallMode.js";
 export type {
   RemoteResourcePackageId,
   RemoteResourcePackageSelection,
@@ -50,10 +40,8 @@ export type {
   DockerConnectOptions,
   RemoteTarget,
   SSHConnectOptions,
-  ServerConnectOptions,
   WSLConnectOptions,
 } from "./remoteTarget.js";
-export type { RemoteWorkspaceConnectTrigger } from "./remoteTarget.js";
 export { stripRemoteTargetSecrets } from "./remoteTarget.js";
 export { buildSshRemoteHostKey } from "./remoteSshHostKey.js";
 export { buildRemoteEnvironmentKey } from "./remoteEnvironmentKey.js";
@@ -74,16 +62,20 @@ export {
 export {
   ZCODE_ENV,
   ZCODE_PRODUCT_FLAVOR,
-  ZCODIUM_UPDATE_ORIGIN,
   ZCODE_APP_VERSION_ENV,
   ZCODE_BUILD_COMMIT_ID_ENV,
   RUNTIME_ZCODE_DEBUG,
+  ZCODE_TELEMETRY_REPORT_ENDPOINT,
+  ZCODE_ARMS_RUM_ENDPOINT,
+  ZCODE_TELEMETRY_ENABLED,
+  mapZCodeEnvToArmsRumEnv,
   normalizeZCodeEnv,
   normalizeZCodeProductFlavor,
 } from "./env.js";
 export * from "./errors.js";
 export type { SessionCreateSource } from "./sessionCreateSource.js";
 export { resolveSafeEndpointHostname } from "./endpointHostname.js";
+export * from "./rendererActionTrace.js";
 export * from "./validation.js";
 export * from "./api.js";
 export * from "./zcode-protocol/index.js";
@@ -92,26 +84,20 @@ export * from "./account-provider-state.js";
 export * from "./zcode-protocol-legacy-types.js";
 export * from "./zcode-task-types-core.js";
 export * from "./task-realtime-core.js";
-export * from "./bots/bridge.js";
 export * from "./remote-workspace-identity.js";
 export * from "./zcode-api-retry-status.js";
 export * from "./zcode-network-debug-status.js";
 export * from "./zcode-session-visible-content.js";
+export * from "./official-mcp-auth.js";
 export * from "./official-mcp-tool-error.js";
 export * from "./conversation-message-projection-policy.js";
 export * from "./conversation-share.js";
-export * from "./conversation-share-content.js";
-export * from "./conversation-share-preview.js";
-export * from "./conversation-share-artifact.js";
-export * from "./bounded-response-body.js";
-export * from "./conversation-archive.js";
-export * from "./webRemoteControl/index.js";
 export * from "./conversation-preview-artifacts.js";
-export * from "./conversation-share-tool-presentation.js";
 export * from "./zcode-session-task-status.js";
 export * from "./zcode-tool-projection-memory.js";
 export * from "./zcode-slash-command-help.js";
 export * from "./zcodeEndpoint.js";
+export * from "./zcode-source-headers.js";
 export * from "./zcode-agent-policy.js";
 export * from "./zcode-media-policy.js";
 export * from "./media-preview.js";
@@ -122,8 +108,6 @@ export * from "./dynamic-workflow-feature.js";
 export * from "./markdown-artifact-images.js";
 export * from "./serviceAuthority.js";
 export * from "./server-remote.js";
-export * from "./source-server/index.js";
-export * from "./remoteAssetInstallMode.js";
 
 export interface ICredentialStore {
   get(key: string): Promise<string | null>;
@@ -137,9 +121,11 @@ export * from "./channels.js";
 export * from "./storage.js";
 export * from "./oauth.js";
 export * from "./desktopMenu.js";
+export * from "./feedback.js";
 export * from "./e2e-test-bridge.js";
 export * from "./remoteAppConfig.js";
 export * from "./helpAppConfig.js";
+export * from "./remoteAssetInstallMode.js";
 export * from "./onboardingRecord.js";
 export * from "./remoteResourcePackages.js";
 export * from "./plan-identity.js";
@@ -151,13 +137,42 @@ export {
   buildLocalMediaPreviewUrl,
   createOpenInEditorRemoteTarget,
 } from "./platform.js";
-
+export type {
+  ArmsCustomEventPayload,
+  ConfigureFinalArmsCustomEventE2ERequest,
+  FinalArmsCustomEventE2EEntry,
+  FinalArmsCustomEventPayload,
+  RendererTelemetryEventPayload,
+  TelemetryEventPayload,
+  TelemetryRendererContext,
+} from "./telemetry.js";
+export {
+  collectTelemetryRendererContext,
+  resolveSafeTelemetryHostname,
+  sanitizeTelemetryErrorMessage,
+  sanitizeTelemetryEventDetail,
+} from "./telemetry.js";
+export type {
+  RedactTelemetryTextOptions,
+  TelemetryProviderIdentity,
+  TelemetryProviderScope,
+} from "./telemetryRedaction.js";
+export {
+  TELEMETRY_SAFE_BUILTIN_MODEL_IDS,
+  TELEMETRY_TEXT_MAX_LENGTH,
+  redactTelemetryText,
+  redactTelemetryUrl,
+  resolveTelemetryModelId,
+  resolveTelemetryProviderScope,
+  sanitizeTelemetryModelValue,
+} from "./telemetryRedaction.js";
+export * from "./remoteUsageTelemetry.js";
+export * from "./sessionCreateTelemetry.js";
 export type { LaunchMarks } from "./launchMarks.js";
 export { LAUNCH_MARKS_QUERY_KEY, parseLaunchMarks, serializeLaunchMarks } from "./launchMarks.js";
 export type {
   CancelPendingRemoteConnectionRequest,
   BindRemoteWorkspaceSessionContextRequest,
-  BotRemoteWorkspaceReconnectedEvent,
   BrowserTabResidencyState,
   BrowserViewCloseTabNotification,
   BrowserViewCloseTabRequest,
@@ -176,7 +191,6 @@ export type {
   ConnectRemoteRequest,
   CreateTempTextAttachmentRequest,
   CreateTempTextAttachmentResult,
-  SelectedFileData,
   SaveFileRequest,
   SaveFileResult,
   PrintPageToPdfResult,
@@ -202,7 +216,6 @@ export type {
   RemoteServiceSession,
   SSHConfigAliasOption,
   TaskNotificationPayload,
-  BuiltinProviderConfigFileInfo,
   UpdateCheckResultPayload,
   UpdateStatePayload,
   WSLDistro,
@@ -211,7 +224,6 @@ export type {
 export type {
   CuaAccessibilitySettingsResult,
   CuaPermissionKind,
-  CuaPermissionRequestResult,
   OpenCuaPermissionOnboardingOptions,
   PrepareCuaHelperPermissionDragResult,
 } from "./cuaAccessibilitySettings.js";
@@ -253,7 +265,6 @@ export * from "./process-names.js";
 export * from "./mcp.js";
 export * from "./runtime-tool-runtime.js";
 export * from "./git.js";
-export * from "./bots.js";
 export * from "./assistant-message-parts.js";
 export * from "./zcodePersistedMessageMerge.js";
 export * from "./assistant-presentation.js";
@@ -265,6 +276,7 @@ export * from "./permission-request-preview.js";
 export * from "./settings-sync.js";
 export * from "./uuid.js";
 export * from "./usage-stats.js";
+export * from "./coding-plan-subscription.js";
 export * from "./forceUpdate.js";
 export * from "./intranetProbe.js";
 export * from "./intranetDefaults.js";
@@ -281,6 +293,7 @@ export {
 } from "./subagent-markdown-selection.js";
 export * from "./memoryDiagnostics.js";
 export * from "./database-startup.js";
+export * from "./processResourceTelemetry.js";
 export * from "./execution-state.js";
 
 export { bashOutputDisplaySchema } from "./bash-output-display.js";
@@ -290,10 +303,4 @@ export * from "./pluginStoreOrder.js";
 export * from "./clientConfig.js";
 export * from "./pluginStoreOrdering.js";
 export * from "./session-debug.js";
-
-export * from "./processResourceTelemetry.js";
-export * from "./longTaskAttributionSummary.js";
-export * from "./diagnostics.js";
-export * from "./diagnosticPrivacy.js";
-
-export { memorySampleToDiagnosticRecord } from "./memoryDiagnostics.js";
+export { redactFeedbackText } from "./feedbackPrivacy.js";

@@ -15,22 +15,14 @@ export const WORKFLOW_RUNS_LIMITS = {
   /** 最近若干个 run；超出按最旧淘汰。 */
   maxRuns: 8,
   /**
-   * actors 与 nodes 使用相同的容量上限，避免节点可展示而所属子代理提前被截断。
-   * 键级增量使每个事件只传输改动部分；容量上限用于限制单条 run 的投影大小，
-   * 并限制异常脚本持续创建条目带来的资源消耗。跨 run 的总量由 {@link maxTotalEntries} 控制。
-   * 这是展示状态的容量限制，不限制引擎实际运行的子代理数量。
+   * actors 与 nodes **同界**。每个节点都属于某个 actor，所以 nodes 的界已经隐含了 actor
+   * 数的量级；把 actors 压得更低（曾是 32）只会让一个平常的 50 路 fan-out 在检视器里
+   * 静默少掉 18 个子代理，而节点表、引擎、图三层都装得下。这条界的唯一职责是挡住
+   * 「疯掉的脚本在循环里 `agent()`」——状态键按事件整体重发，无界会是 O(N²) 字节——
+   * 不是产品意义上的子代理上限。
    */
-  maxActors: 1_024,
-  maxNodes: 1_024,
-  /**
-   * 整个状态键的条目预算：所有 run 的 `nodes.length + actors.length` 之和。
-   *
-   * 单条 run 的界乘以 {@link maxRuns} 是 16384 条，按每条约 150 字节算就是 ~2.5 MB ——
-   * 离 16 MiB 的快照上限不远，而快照是要整份序列化的。预算把最坏情形压回 ~1 MB，
-   * 代价是**最旧的终态 run** 会提前离场（它的完整事实仍在 journal 里，详情页照样查得到）。
-   * 归约在超预算时只淘汰终态 run，绝不动在跑的 run，也绝不动事件所属的那条。
-   */
-  maxTotalEntries: 6_144,
+  maxActors: 256,
+  maxNodes: 256,
   /**
    * 详情页 Results 区的**展示**预算，刻意远小于引擎的 run 级 report 上限（256 条）：
    * 协议线上的界是展示预算，引擎的界才是契约，两者不必相等。超出这个界的条目仍在
@@ -81,16 +73,6 @@ export const WORKFLOW_RUNS_LIMITS = {
   /** 阶段名的线上上界，与 display 的 `CREATE_WORKFLOW_GRAPH_MAX_NAME_CHARS` 同值（UI 按名字关联两边）。 */
   maxPhaseNameLength: 128,
   /**
-   * 一条 run 记得的留白条数（docs/dynamic-workflow/presentation.md「Holes on the timeline」）。与 display
-   * 载荷的 `holes` 同界：时间线上画不出的留白，投影里也不必记。一个留白就是一个阶段，所以它天然
-   * 不会多过 `maxPhases`。
-   */
-  maxHoles: 32,
-  /** 留白类型原文（`Plan`）的线上上界，与 display 的同名字段同值。 */
-  maxHoleTypeLength: 128,
-  /** 留白的提示语在 run 状态里的上限（侧板等待体要画它）；超长时截到 499 字加 `…`。 */
-  maxHolePromptLength: 500,
-  /**
    * 一次 ask 的**任务摘要**上界（`node-queued` 的 `instructionsHead`）。与引擎侧的
    * `INSTRUCTIONS_HEAD_MAX_CHARS` 同值：那一头已经按这条界切好，这里是线上的第二道闸。
    * 240 是「一眼看出这个子代理被派去干什么」所需的长度——再长就是在协议线上搬运指令全文，
@@ -108,20 +90,6 @@ export const WORKFLOW_RUNS_LIMITS = {
 } as const;
 
 /**
- * **旧消费者**（没有 `workflowRunDeltas` 能力的那一代）编译进去的 actors / nodes 界。
- *
- * ⚠ 这两个数**永远不能改**：它们不是我们的界，是别人二进制里的校验界。超界的载荷不会被
- * 剥掉一个键——它会让整个 `state.updated` patch 解析失败、整帧被丢，那条订阅从此静默。所以给这类订阅者
- * 发帧前必须先过 `clampWorkflowRunsForLegacy`。
- *
- * 「前 256 条」不是随手取的：旧归约触界时是**拒新**，它产出的恰好就是最早的那 256 条。
- */
-export const WORKFLOW_RUNS_LEGACY_LIMITS = {
-  maxActors: 256,
-  maxNodes: 256,
-} as const;
-
-/**
  * 一个被控制流进入过的阶段（`phase("…")` 标记）。`name` 是作者原词（时间线按它关联 display 的 `phases[].name`）；`rounds` 是进入
  * 次数——单调（reducer 取 max），所以 resume 重放的前缀不会把它加倍。
  */
@@ -132,28 +100,6 @@ export const workflowRunPhaseSchema = z.object({
 export type WorkflowRunPhase = z.infer<typeof workflowRunPhaseSchema>;
 
 /**
- * 界在某个**出生阶段**上花掉了多少。
- *
- * 两个计数器（{@link workflowRunUsageSchema} 的 `nodesUnlisted` / `nodesUnlistedSettled`）说得出
- * 一条 run 总共少列了多少，说不出少在**哪一站**——而读面是按站画的：一个站点的花名册、计数环和
- * 「N more」都得把自己那格的表外条目加回去，否则宽 fan-out 的站点会显示成一个小数字。
- *
- * `phaseName` 缺席 = 无阶段那一格（出生在任何 `phase()` 标记之前，或旧 CLI 没打戳）。`actors` 是
- * 这个阶段**此刻不在 actor 表上**的子代理数（被拒的、被淘汰的、按孤儿规则摘掉的都算），
- * `actorsSettled` 是其中已知已经结束的、`actorsFailed` 又是其中失败的，`settled` 是记在这一格上的
- * 表外已结算节点数。`actors` 可加可减：一个被淘汰的子代理在下次被派活时会回到表上。
- * 零值的可选子键缺席，四个数全零的格子整个不在（与本文件其余「无则缺席」同规）。
- */
-export const workflowRunUnlistedPhaseSchema = z.object({
-  phaseName: z.string().min(1).max(WORKFLOW_RUNS_LIMITS.maxPhaseNameLength).optional(),
-  actors: z.number().int().nonnegative(),
-  actorsSettled: z.number().int().nonnegative().optional(),
-  actorsFailed: z.number().int().nonnegative().optional(),
-  settled: z.number().int().nonnegative(),
-});
-export type WorkflowRunUnlistedPhase = z.infer<typeof workflowRunUnlistedPhaseSchema>;
-
-/**
  * run 级用量：观察面，不是控制面。`spentTokens` 直接取
  * 引擎 `usage-updated` 事件携带的已花总量（与 `dwf_run.spent_tokens` 同一同步步骤写入，
  * 二者永远相等）；`nodesUsed` 是本 run 已派发（dispatched）的节点数，由节点事件计数——
@@ -162,16 +108,6 @@ export type WorkflowRunUnlistedPhase = z.infer<typeof workflowRunUnlistedPhaseSc
 export const workflowRunUsageSchema = z.object({
   spentTokens: z.number().int().nonnegative(),
   nodesUsed: z.number().int().nonnegative(),
-  /**
-   * 撞上 {@link WORKFLOW_RUNS_LIMITS.maxNodes} 被**拒之表外**的实例数，以及其中已结算的条数。`truncated` 只说得出「有东西没进来」，说不出
-   * 有多少——于是一个 3000 路 fan-out 的 run 在读面上会显示成「1024 步」，那是一句假话。
-   *
-   * 两条都是**加出来**的计数（被拒实例根本不在表里，没有可去重的身份），所以归约只在事件
-   * **抬过水位**时才计，重传的队尾事件不会把它们越推越高。`run-started` 连同整个 usage 一起
-   * 清零：resume 会把脚本前缀重发一遍，不清零等于把两世的步数加在一起。零时整个键缺席。
-   */
-  nodesUnlisted: z.number().int().nonnegative().optional(),
-  nodesUnlistedSettled: z.number().int().nonnegative().optional(),
 });
 export type WorkflowRunUsage = z.infer<typeof workflowRunUsageSchema>;
 
@@ -225,8 +161,7 @@ export type WorkflowRunNodeLastTool = z.infer<typeof workflowRunNodeLastToolSche
  * `node-executing` = 该 ask 的模型请求真的发出去了；`node-waiting` = 它在等进程级槽位或在退避。
  * `dispatched` 因此是「会话就绪、首个请求尚未准入」的短暂相位，读面把它与 queued / waiting 同归「等待」。
  *
- * `kind` 可缺省：resume 的完结命中短路直接发 `node-settled`（ask 走 scheduler.ts 的
- * releaseCachedAsk / tryImportedSettle，world-read 走 engine-world.ts 的重放与导入命中），
+ * `kind` 可缺省：resume 的完结命中短路直接发 `node-settled`（engine.ts），
  * 不经 `node-queued`，而 kind 只在 queued 上携带。
  */
 export const workflowRunNodeSchema = z.object({
@@ -368,31 +303,6 @@ export const workflowRunPendingQuestionSchema = z.object({
 });
 export type WorkflowRunPendingQuestion = z.infer<typeof workflowRunPendingQuestionSchema>;
 
-/**
- * 一个留白（docs/dynamic-workflow/authoring.md「Holes」；投影侧见 docs/dynamic-workflow/presentation.md
- * 「Holes on the timeline」）：脚本里一处 `hole<T>("名字")`，run 走到它就停驻那条分支、等主代理用
- * `FillWorkflowHole` 补上代码。身份是**站点 id**（名字键 `hole#<8 位十六进制>`）：同一站点在循环里可以停驻多个 ordinal，
- * 表里只留最新的那一个——补全是按站点一次性的，读面要说的也只是「这个留白等着 / 补上了」。
- *
- * `state`：`waiting` = 引擎里有停驻的 deferred（真相在 CLI 进程内，与 pendingQuestions 同族，所以新的
- * 一世与终态都把它剥掉）；`filled` = 补全已接进 run（事实在 journal 的 `hole-filled` 事件里，跨世保留）。
- * `type` 是作者写的类型原文；载荷不带它时缺席，读面退回 display 载荷的 `holes[].type` 按站点 id 取。
- * `since` 是到达时刻（epoch 毫秒，由事件携带——本模块无时钟），`filledAt` / `filledBy` 随 `hole-filled` 到达。
- */
-export const workflowRunHoleSchema = z.object({
-  siteId: z.string().min(1).max(64),
-  ordinal: z.number().int().nonnegative(),
-  name: z.string().min(1).max(WORKFLOW_RUNS_LIMITS.maxPhaseNameLength),
-  type: z.string().min(1).max(WORKFLOW_RUNS_LIMITS.maxHoleTypeLength).optional(),
-  /** 主代理收到的提示语（`hole-reached` 载荷的 `prompt`），已按 {@link WORKFLOW_RUNS_LIMITS.maxHolePromptLength} 截断。 */
-  prompt: z.string().min(1).max(WORKFLOW_RUNS_LIMITS.maxHolePromptLength).optional(),
-  state: z.enum(["waiting", "filled"]),
-  since: z.number().int().nonnegative().optional(),
-  filledAt: z.number().int().nonnegative().optional(),
-  filledBy: z.string().min(1).max(128).optional(),
-});
-export type WorkflowRunHole = z.infer<typeof workflowRunHoleSchema>;
-
 export const workflowRunSchema = z.object({
   runId: z.string().min(1).max(128),
   /** 发起该 run 的 CreateWorkflow 工具调用（工具卡 → 详情页的关联键）。 */
@@ -519,37 +429,8 @@ export const workflowRunSchema = z.object({
     .max(WORKFLOW_RUNS_LIMITS.maxPhases)
     .optional(),
   /**
-   * `phaseNames` 里哪几站是**还开着的留白**（下标表，`run-launched.holes` / `hole-filled.holes`；
-   * docs/dynamic-workflow/presentation.md「Holes on the timeline」的「The model」）。侧栏只从 `phaseNames`
-   * 画迷你轨道，没有 display 载荷可查，所以这张表是它把留白画成虚线灯的唯一依据。补全之后那一站
-   * 不再是留白，表随 `hole-filled` 整张换新。依附 `phaseNames`：后者不在场时它一定不在场；一个都没有
-   * 时同样缺席。
-   */
-  phaseHoles: z
-    .array(z.number().int().nonnegative())
-    .max(WORKFLOW_RUNS_LIMITS.maxPhases)
-    .optional(),
-  /**
-   * 这条 run 的留白（见 {@link workflowRunHoleSchema}），按首次到达顺序。**零条时整个键缺席**，与
-   * `pendingQuestions` 同规。optional 的理由与 `reports` 逐字相同：往已有状态键追加字段，旧 CLI 不发它
-   * 时少一个键是退化，不是整帧被丢。
-   */
-  holes: z.array(workflowRunHoleSchema).max(WORKFLOW_RUNS_LIMITS.maxHoles).optional(),
-  /**
-   * 界在各个出生阶段上花掉了多少（见 {@link workflowRunUnlistedPhaseSchema}）。**一格都没有时
-   * 整个键缺席**。表长比 `maxPhases` 多一格：那一格是「无阶段」，它与具名阶段共用同一张表。
-   *
-   * 表满之后新阶段的归属**丢掉**，run 级两个计数器照旧准——一个站点可以少一个它本来就没有的
-   * 数字，run 的总数不可以说假话。
-   */
-  unlistedByPhase: z
-    .array(workflowRunUnlistedPhaseSchema)
-    .max(WORKFLOW_RUNS_LIMITS.maxPhases + 1)
-    .optional(),
-  /**
    * actors / nodes / reports / pendingQuestions / artifacts / phases 触到上限后置位；
-   * 原始事实仍在 journal。淘汰（给活的新人腾位）同样置位：这条 run 的条目表已经装不下它
-   * 自己的事实了，而 `run-started` 正是按这一位决定新一世要不要从空表重开。
+   * 原始事实仍在 journal。
    */
   truncated: z.boolean().optional(),
   /** 最后一条已归约事件的 journal sequence；抬升即事件日志重取的触发条件。 */

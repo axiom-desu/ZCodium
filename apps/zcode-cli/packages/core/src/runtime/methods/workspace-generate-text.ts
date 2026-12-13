@@ -1,4 +1,3 @@
-import { observeLocalOperation } from "../helpers/local-operation-diagnostics.js";
 import {
   SessionEventType,
   createChildTraceContext,
@@ -16,6 +15,7 @@ import type {
   TraceContext,
 } from "../deps.js";
 import type { AgentRuntimeInternal } from "../internal.js";
+import { createRefreshRuntimeHeadersBeforeModelAttempt } from "./model-runtime-headers.js";
 import { recordModelUsageFact } from "./usage-observability.js";
 import { createRuntimeModel } from "./runtime-model.js";
 import { normalizeStreamError } from "../helpers/index.js";
@@ -85,6 +85,11 @@ export async function testModelConnectivity(
       modelCall: { operation: "workspace_generate_text" },
       statusSink: this.createModelStatusSink(traceContext, []),
       traceContext,
+      refreshRuntimeHeadersBeforeAttempt: createRefreshRuntimeHeadersBeforeModelAttempt(this, {
+        abortSignal,
+        model,
+        traceContext,
+      }),
     },
     async () => {
       for await (const event of model.streamText(request)) {
@@ -101,12 +106,34 @@ export async function generateWorkspaceText(
   input: WorkspaceGenerateTextInput,
   options?: { abortSignal?: AbortSignal; traceContext?: TraceContext },
 ): Promise<WorkspaceGenerateTextResult> {
-  return observeLocalOperation(
-    this.logger,
-    "workspace_generate_text",
-    () => generateWorkspaceTextImpl.call(this, input, options),
-    options?.abortSignal,
-  );
+  assertWorkspaceModelInput(input);
+  const querySource = input.querySource.trim() || "workspace_generate_text";
+  const traceContext = options?.traceContext ?? this.rootTraceContext;
+  const operationTelemetry = this.agentTelemetry.detached({
+    executionKind: "foreground",
+    operation:
+      querySource === GIT_COMMIT_MESSAGE_QUERY_SOURCE
+        ? "workspace_git_commit_message"
+        : "workspace_generate_text",
+    targetKind: "workspace",
+    trigger: "user",
+    traceContext,
+  });
+  return operationTelemetry.run(async () => {
+    try {
+      const result = await generateWorkspaceTextImpl.call(this, input, options);
+      operationTelemetry.setResultType("text");
+      operationTelemetry.finishCompleted();
+      return result;
+    } catch (error) {
+      if (options?.abortSignal?.aborted) {
+        operationTelemetry.finishCancelled("abort_signal");
+      } else {
+        operationTelemetry.finishFailed("execute", "unknown", error);
+      }
+      throw error;
+    }
+  });
 }
 
 async function generateWorkspaceTextImpl(
@@ -183,6 +210,11 @@ async function generateWorkspaceTextImpl(
       },
       statusSink: this.createModelStatusSink(modelTraceContext, events),
       traceContext: modelTraceContext,
+      refreshRuntimeHeadersBeforeAttempt: createRefreshRuntimeHeadersBeforeModelAttempt(this, {
+        abortSignal,
+        model,
+        traceContext: modelTraceContext,
+      }),
     },
     () => model.generateText(modelRequest),
   ).catch(async (error: unknown) => {

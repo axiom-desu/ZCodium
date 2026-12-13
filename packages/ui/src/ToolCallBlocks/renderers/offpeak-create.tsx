@@ -1,9 +1,11 @@
 import { MoonIcon } from "lucide-react";
-import { TID_OFFPEAK_CREATE_CARD } from "@zcode/shared";
+import { TID_OFFPEAK_CREATE_CARD, TID_OFFPEAK_CREATE_OPEN } from "@zcode/shared";
+import { Button } from "@/components/ui/button.js";
+import { cn } from "@/components/lib/utils.js";
 import { useZCodeIntl, type IntlInstance } from "@/i18n/IntlProvider.js";
 import type { ToolCallBlockRenderContext } from "@/ToolCallBlocks/shared.js";
 
-// 历史 OffPeakCreate 的只读轮尾卡；管理功能退休后不再提供失效跳转。
+// OffPeakCreate 的静态轮尾卡（cron-create 兄弟实现，样式契约一致）。
 // 位次是创建时快照（取自取号返回），不订阅后续状态——历史回看不产生过期活数据。
 
 export interface OffPeakCreateTaskSummary {
@@ -114,13 +116,20 @@ function describeOffPeakCardStatus(task: OffPeakCreateTaskSummary, intl: IntlIns
   return intl.formatMessage({ id: "offPeak.chatCreated.queued" });
 }
 
-export function OffPeakCreateTaskCard({ task }: { task: OffPeakCreateTaskSummary }) {
+export function OffPeakCreateTaskCard({
+  task,
+  onOpenAutomationsMain,
+}: {
+  task: OffPeakCreateTaskSummary;
+  onOpenAutomationsMain?: (automationId?: string, automationTab?: "scheduled" | "idle") => void;
+}) {
   const { intl } = useZCodeIntl();
   const title = task.title ?? intl.formatMessage({ id: "offPeak.chatCreated.defaultTitle" });
   // 会话内创建的任务绑定并运行在当前会话；位次快照后追加一句提示。
   const statusLine = `${describeOffPeakCardStatus(task, intl)} · ${intl.formatMessage({
     id: "offPeak.chatCreated.boundHint",
   })}`;
+  const canOpenAutomations = Boolean(onOpenAutomationsMain);
 
   return (
     <div
@@ -135,6 +144,20 @@ export function OffPeakCreateTaskCard({ task }: { task: OffPeakCreateTaskSummary
           <div className="truncate text-ui-base font-medium text-foreground">{title}</div>
           <div className="mt-0.5 truncate text-ui-base text-foreground-subtle">{statusLine}</div>
         </div>
+        <Button
+          type="button"
+          variant="outline"
+          size="sm"
+          data-testid={TID_OFFPEAK_CREATE_OPEN}
+          className={cn(
+            "h-auto rounded-lg border-border/70 bg-transparent px-3 py-1.5 text-ui-base text-foreground hover:bg-hover hover:text-foreground",
+            !canOpenAutomations && "opacity-50",
+          )}
+          disabled={!canOpenAutomations}
+          onClick={() => onOpenAutomationsMain?.(task.offPeakTaskId, "idle")}
+        >
+          <span>{intl.formatMessage({ id: "offPeak.chatCreated.open" })}</span>
+        </Button>
       </div>
     </div>
   );

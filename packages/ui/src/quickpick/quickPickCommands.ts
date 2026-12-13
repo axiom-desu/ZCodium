@@ -5,6 +5,8 @@ export type QuickPickCommandIcon =
   | "diff"
   | "feedback"
   | "folder"
+  | "login"
+  | "logout"
   | "message"
   | "mcp"
   | "settings"
@@ -53,6 +55,8 @@ interface QuickPickCommandHandlers {
   openFeedback: () => void | Promise<void>;
   openCommunity: () => void | Promise<void>;
   openProductDocs: () => void | Promise<void>;
+  login?: () => void | Promise<void>;
+  logout?: () => void | Promise<void>;
   toggleSidebar: () => void;
   toggleTerminal: () => void;
   togglePreview: () => void;
@@ -65,6 +69,7 @@ interface CreateQuickPickCommandsOptions {
   allowOpenWorkspace: boolean;
   canOpenCommunity: boolean;
   isSidebarVisible: boolean;
+  isLoggedIn: boolean;
   supportsEmbeddedBrowser?: boolean;
   supportsTerminal?: boolean;
   supportsReview?: boolean;
@@ -82,6 +87,7 @@ export function createQuickPickCommands({
   allowOpenWorkspace,
   canOpenCommunity,
   isSidebarVisible,
+  isLoggedIn,
   supportsEmbeddedBrowser = true,
   supportsTerminal = true,
   supportsReview = true,
@@ -228,7 +234,17 @@ export function createQuickPickCommands({
     sectionId: "app",
     titleId: "quickPick.command.feedback",
     icon: "feedback",
-    keywords: ["feedback", "issue", "support", "问题上报", "问题反馈", "反馈"],
+    keywords: [
+      "feedback",
+      "issue",
+      "support",
+      "tickets",
+      "问题上报",
+      "问题反馈",
+      "反馈",
+      "我的反馈",
+      "工单",
+    ],
     run: handlers.openFeedback,
   });
 
@@ -251,6 +267,27 @@ export function createQuickPickCommands({
     keywords: ["docs", "documentation", "product docs", "文档", "产品文档"],
     run: handlers.openProductDocs,
   });
+
+  if (isLoggedIn && handlers.logout) {
+    commands.push({
+      id: "logout",
+      sectionId: "app",
+      titleId: "quickPick.command.logout",
+      icon: "logout",
+      keywords: ["disconnect", "logout", "sign out", "断开连接", "登出"],
+      run: handlers.logout,
+    });
+  } else if (!isLoggedIn && handlers.login) {
+    commands.push({
+      id: "login",
+      sectionId: "app",
+      titleId: "quickPick.command.login",
+      icon: "login",
+      // 命令面板的账号动作对用户表达为“连接/断开连接”，搜索词也要同步。
+      keywords: ["connect", "login", "sign in", "连接", "登录"],
+      run: handlers.login,
+    });
+  }
 
   return commands.filter(
     (command) =>

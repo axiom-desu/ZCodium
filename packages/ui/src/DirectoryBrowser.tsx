@@ -6,7 +6,13 @@ import { Button } from "./components/ui/button.js";
 import { Input } from "./components/ui/input.js";
 import { useZCodeIntl } from "./i18n/IntlProvider.js";
 import { logger } from "./logger.js";
-import { readProjectDirectoryEntries } from "./lib/projectDirectoryRead.js";
+
+function createDirectoryBrowserReadParams(
+  path: string,
+  showHiddenDirectories: boolean,
+): { path: string; includeHidden?: boolean } {
+  return showHiddenDirectories ? { path, includeHidden: true } : { path };
+}
 
 function filterDirectoryBrowserEntries(entries: FileEntry[]): FileEntry[] {
   return entries.filter((e) => e.type === "directory");
@@ -86,14 +92,13 @@ export function DirectoryBrowser({
     setLoading(true);
     setError("");
     try {
-      const entries = await readProjectDirectoryEntries(services, {
-        path,
-        ...(nextShowHiddenDirectories ? { includeHidden: true } : {}),
-      });
+      const result = await services.fileService.readdir(
+        createDirectoryBrowserReadParams(path, nextShowHiddenDirectories),
+      );
       if (!requestGuardRef.current.isCurrent(requestId)) {
         return;
       }
-      const dirs = filterDirectoryBrowserEntries(entries);
+      const dirs = filterDirectoryBrowserEntries(result);
       setEntries(dirs);
       setCurrentPath(path);
       setInputPath(path);

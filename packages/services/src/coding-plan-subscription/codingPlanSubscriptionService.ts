@@ -1,108 +1,75 @@
-import type { ApiClient, DynamicWorkflowClientConfig, DynamicWorkflowMode } from "@zcode/shared";
-import {
-  buildRuntimeZCodeApiUrl,
-  ZCODE_VERSION,
-  normalizeDynamicWorkflowMode,
-  resolveDynamicWorkflowClientConfig,
-  ZCODE_DYNAMIC_WORKFLOW_MODE_ENV,
-} from "@zcode/shared";
-import { readApiJson } from "../providers/api/apiJson.js";
-import { createServiceLogger } from "../logger/serviceLogger.js";
+import type { ApiClient } from "@zcode/shared";
+import type { ICredentialService } from "../credential/credential.js";
 import type { ICodingPlanSubscriptionService } from "./codingPlanSubscription.js";
+import { BigModelCodingPlanSubscriptionProvider } from "./bigmodelCodingPlanSubscriptionProvider.js";
+import type { ModelSelectionView } from "@zcode/provider";
+import { ZaiCodingPlanSubscriptionProvider } from "./zaiCodingPlanSubscriptionProvider.js";
 
-const CLIENT_CONFIG_CACHE_TTL_MS = 60 * 60 * 1000;
-const log = createServiceLogger("codingPlanSubscription");
-
-interface ClientConfigEnvelope {
-  data?: {
-    configs?: {
-      dynamicWorkflow?: { mode?: unknown } | null;
-    } | null;
-  } | null;
+interface CodingPlanSubscriptionServiceDependencies {
+  apiClient: ApiClient;
+  credentialService: Pick<ICredentialService, "load">;
+  resolveOffPeakModelSelectionView?: () => Promise<ModelSelectionView>;
 }
 
-export function createCodingPlanSubscriptionService(dependencies: {
-  apiClient: ApiClient;
-  /**
-   * 用户选择（launch.md「The user's choice」）的读取方，每次调用现读：
-   *   - 本机设置权威：读 setting.json 的 `dynamicWorkflowMode`；
-   *   - desktop-attached remote Host：读 desktop 推来的值（没有本机设置权威）。
-   * 缺失 = 没有用户选择，生效值只由「提供」决定。
-   */
-  resolveDynamicWorkflowUserMode?: () => Promise<unknown>;
-  /** 执行端 DWF 引擎能力；缺失按 supported，见 resolveDynamicWorkflowEngineSupport。 */
-  resolveDynamicWorkflowEngineSupport?: () => "supported" | "unsupported";
-}): ICodingPlanSubscriptionService {
-  let snapshot: ClientConfigEnvelope | null = null;
-  let expiresAt = 0;
-  let request: Promise<ClientConfigEnvelope> | null = null;
+/**
+ * 原 service 把所有调用直接绑定到单一 BigModelCodingPlanSubscriptionProvider，
+ * zai family 没有独立的 Team Plan 定价来源（死代码）。
+ *
+ * zai 与 bigmodel Team Plan 全链路对称化：
+ * 同时持有 bigmodel 和 zai 两个 provider 实例；enterprise 读路径（getEnterprisePricing）按
+ * request.family 路由到对应实例；缺省 family 时保持 bigmodel，向后兼容既有调用点。
+ *
+ * 其余方法（购买/staticConfigs/preview 等）语义与 family 无关或已在 provider 内部按
+ * request.providerId 动态路由，统一委托给 bigmodel provider 即可：
+ *   - 企业购买闭环（balance/order/pending/cancel/continue/status）按产品决策仍只走 bigmodel 域。
+ *   - staticConfigs 是平台级 client/configs，与 family 无关。
+ *   - 购买类（Stripe/PayPal/preview/createSign 等）已通过 request.providerId 在 provider 内路由。
+ */
+export function createCodingPlanSubscriptionService(
+  dependencies: CodingPlanSubscriptionServiceDependencies,
+): ICodingPlanSubscriptionService {
+  const bigmodelProvider = new BigModelCodingPlanSubscriptionProvider(dependencies);
+  const zaiProvider = new ZaiCodingPlanSubscriptionProvider(dependencies);
 
-  async function resolveUserMode(): Promise<DynamicWorkflowMode | undefined> {
-    const read = dependencies.resolveDynamicWorkflowUserMode;
-    if (!read) return undefined;
-    try {
-      return normalizeDynamicWorkflowMode(await read());
-    } catch (error) {
-      // 设置读失败不能把功能关掉，也不能让快照读取抛错：按「跟随服务端」处理。
-      log.warn(undefined, "动态工作流用户选择读取失败，按跟随服务端处理", {
-        errorMessage: error instanceof Error ? error.message : String(error),
-      });
-      return undefined;
-    }
-  }
-
-  async function resolveConfig(remote: unknown): Promise<DynamicWorkflowClientConfig> {
-    const userMode = await resolveUserMode();
-    return resolveDynamicWorkflowClientConfig({
-      remote,
-      env: process.env,
-      ...(userMode ? { userMode } : {}),
-      ...(dependencies.resolveDynamicWorkflowEngineSupport
-        ? { engine: dependencies.resolveDynamicWorkflowEngineSupport() }
-        : {}),
-    });
-  }
-
-  async function getClientConfigs(): Promise<ClientConfigEnvelope> {
-    if (snapshot && expiresAt > Date.now()) return snapshot;
-    if (request) return request;
-    const url = new URL(buildRuntimeZCodeApiUrl(process.env, "/api/v1/client/configs"));
-    url.searchParams.set("app_version", ZCODE_VERSION);
-    url.searchParams.set("platform", `${process.platform}-${process.arch}`);
-    request = readApiJson<ClientConfigEnvelope>(dependencies.apiClient, url, {
-      method: "GET",
-      timeoutMs: 15_000,
-    });
-    try {
-      snapshot = await request;
-      expiresAt = Date.now() + CLIENT_CONFIG_CACHE_TTL_MS;
-      return snapshot;
-    } finally {
-      request = null;
-    }
-  }
+  // 按 family 选择 enterprise 读路径 provider；缺省（含未指定 family 的历史调用）走 bigmodel。
+  const resolveEnterprisePricingProvider = (
+    family?: "bigmodel" | "zai",
+  ): BigModelCodingPlanSubscriptionProvider => (family === "zai" ? zaiProvider : bigmodelProvider);
 
   return {
-    async getDynamicWorkflowClientConfig(options?: {
-      forceRefresh?: boolean;
-    }): Promise<DynamicWorkflowClientConfig> {
-      if (normalizeDynamicWorkflowMode(process.env[ZCODE_DYNAMIC_WORKFLOW_MODE_ENV])) {
-        return await resolveConfig(undefined);
-      }
-      if (options?.forceRefresh) {
-        snapshot = null;
-        expiresAt = 0;
-      }
-      try {
-        const payload = await getClientConfigs();
-        return await resolveConfig(payload.data?.configs?.dynamicWorkflow);
-      } catch (error) {
-        log.warn(undefined, "动态工作流灰度配置读取失败，按关闭处理", {
-          errorMessage: error instanceof Error ? error.message : String(error),
-        });
-        // 远端失败仍要套用户选择：离线启动的 Host 不能连用户明确打开的功能一起关掉。
-        return await resolveConfig(undefined);
-      }
-    },
+    batchPreview: (request) => bigmodelProvider.batchPreview(request),
+    getStaticProducts: () => bigmodelProvider.getStaticProducts(),
+    getStaticTeamProducts: () => bigmodelProvider.getStaticTeamProducts(),
+    getStartPlanPreview: () => bigmodelProvider.getStartPlanPreview(),
+    getOffPeakClientConfig: (options) => bigmodelProvider.getOffPeakClientConfig(options),
+    // 动态工作流灰度：与 client/configs 同源，
+    // 因此和其它平台级配置一样固定走 bigmodel provider，与 family 无关。
+    getDynamicWorkflowClientConfig: (options) =>
+      bigmodelProvider.getDynamicWorkflowClientConfig(options),
+    getModelContextBudgetStrategy: () => bigmodelProvider.getModelContextBudgetStrategy(),
+    getForceUpdateConfig: () => bigmodelProvider.getForceUpdateConfig(),
+    productInfo: (request) => bigmodelProvider.productInfo(request),
+    preview: (request) => bigmodelProvider.preview(request),
+    createSign: (request) => bigmodelProvider.createSign(request),
+    updateSign: (request) => bigmodelProvider.updateSign(request),
+    checkPayment: (request) => bigmodelProvider.checkPayment(request),
+    checkPendingOrders: (request) => bigmodelProvider.checkPendingOrders(request),
+    queryStripeCards: (request) => bigmodelProvider.queryStripeCards(request),
+    bindStripeCard: (request) => bigmodelProvider.bindStripeCard(request),
+    unbindStripeCard: (request) => bigmodelProvider.unbindStripeCard(request),
+    payStripe: (request) => bigmodelProvider.payStripe(request),
+    checkPaypalSupport: (request) => bigmodelProvider.checkPaypalSupport(request),
+    createPaypalSetupToken: (request) => bigmodelProvider.createPaypalSetupToken(request),
+    subscribePaypal: (request) => bigmodelProvider.subscribePaypal(request),
+    getEnterprisePricing: (request) =>
+      resolveEnterprisePricingProvider(request?.family).getEnterprisePricing(request),
+    getEnterpriseBalance: () => bigmodelProvider.getEnterpriseBalance(),
+    calculateEnterpriseOrder: (request) => bigmodelProvider.calculateEnterpriseOrder(request),
+    createEnterpriseOrder: (request) => bigmodelProvider.createEnterpriseOrder(request),
+    getEnterprisePendingOrders: () => bigmodelProvider.getEnterprisePendingOrders(),
+    cancelEnterpriseOrder: (request) => bigmodelProvider.cancelEnterpriseOrder(request),
+    continueEnterpriseOrderPayment: (request) =>
+      bigmodelProvider.continueEnterpriseOrderPayment(request),
+    checkEnterpriseOrderStatus: (request) => bigmodelProvider.checkEnterpriseOrderStatus(request),
   };
 }

@@ -1,46 +1,34 @@
+import { redactFeedbackText } from "@zcode/shared";
 import { useCallback, useEffect, useRef } from "react";
 import { AlertTriangleIcon, LoaderIcon } from "lucide-react";
-import { TID_SSH_ERROR } from "@zcode/shared";
+import { TID_SSH_ERROR, type RemoteTarget } from "@zcode/shared";
 import { cn } from "@/components/lib/utils.js";
 import { Button } from "@/components/ui/button.js";
 import type { RemoteConnectionLogEntry } from "@/hooks/useRemoteConnectionLogs.js";
 import { useZCodeIntl } from "@/i18n/IntlProvider.js";
-import { usePlatform } from "@/hooks/usePlatform.js";
+import { useFeedbackStore } from "@/feedback/feedbackStore.js";
 import {
   isRemoteConnectionLogScrolledToLatest,
   scrollRemoteConnectionLogsToLatestIfFollowing,
 } from "@/remote-connection/remoteConnectionLogScroll.js";
-import { SourceConnectionApprovalPanel } from "@/remote-connection/SourceConnectionApprovalPanel.js";
-import type { SourceInstallConfirmation } from "@/lib/sourceServerManagement.js";
-import type { SourceRunningTasksConfirmation } from "@/lib/sourceServerWizardFlow.js";
 
 export function RemoteConnectionConnectingStep({
+  kind,
   logs,
   errorMessage,
   loading,
-  installConfirmation,
-  runningTasksConfirmation,
-  onConfirmInstall,
-  onCancelInstall,
-  onConfirmForce,
-  onCancelForce,
   onBack,
   onRetry,
 }: {
+  kind: RemoteTarget["kind"];
   logs: RemoteConnectionLogEntry[];
   errorMessage: string;
   loading: boolean;
-  installConfirmation?: SourceInstallConfirmation | null;
-  runningTasksConfirmation?: SourceRunningTasksConfirmation | null;
-  onConfirmInstall?: () => void;
-  onCancelInstall?: () => void;
-  onConfirmForce?: () => void;
-  onCancelForce?: () => void;
   onBack: () => void;
   onRetry: () => void;
 }) {
   const { intl } = useZCodeIntl();
-  const platform = usePlatform();
+  const openFeedbackSubmit = useFeedbackStore((state) => state.openSubmit);
   const logContainerRef = useRef<HTMLDivElement | null>(null);
   const shouldFollowLatestLogRef = useRef(true);
   const latestLogId = logs.at(-1)?.id;
@@ -69,6 +57,24 @@ export function RemoteConnectionConnectingStep({
       shouldFollowLatestLogRef.current = true;
     }
   }, [logs.length, latestLogId, latestLogTimestamp]);
+
+  const handleOpenFeedback = async () => {
+    // 远程连接失败时用户看到的是连接日志现场。
+    // 反馈入口只预填脱敏后的错误摘要，附件由用户主动选择。
+    openFeedbackSubmit({
+      title:
+        errorMessage.slice(0, 80) ||
+        intl.formatMessage({ id: "feedback.submit.template.section.remoteConnectFailed" }),
+      type: "bug",
+      module: kind === "ssh" ? "SSH连接失败" : kind === "wsl" ? "WSL连接失败" : "Agent任务执行失败",
+      severity: "P2-中",
+      includeLogs: false,
+      description: buildRemoteConnectionFeedbackDescription(errorMessage, logs, (id, values) =>
+        intl.formatMessage({ id }, values),
+      ),
+      screenshots: [],
+    });
+  };
 
   return (
     <div className="flex min-h-0 flex-1 flex-col gap-6 h-full">
@@ -119,18 +125,6 @@ export function RemoteConnectionConnectingStep({
           </div>
         </div>
 
-        {installConfirmation || runningTasksConfirmation ? (
-          <SourceConnectionApprovalPanel
-            installConfirmation={installConfirmation}
-            runningTasksConfirmation={runningTasksConfirmation}
-            loading={loading}
-            onConfirmInstall={() => onConfirmInstall?.()}
-            onCancelInstall={() => onCancelInstall?.()}
-            onConfirmForce={() => onConfirmForce?.()}
-            onCancelForce={() => onCancelForce?.()}
-          />
-        ) : null}
-
         {errorMessage ? (
           <div
             data-testid={TID_SSH_ERROR}
@@ -143,7 +137,7 @@ export function RemoteConnectionConnectingStep({
               variant="outline"
               size="sm"
               onClick={() => {
-                void platform.openFeedback();
+                void handleOpenFeedback();
               }}
               className="h-7 shrink-0 border-warning/30 text-warning hover:bg-warning/10"
             >
@@ -177,5 +171,30 @@ export function RemoteConnectionConnectingStep({
         </Button>
       </div>
     </div>
+  );
+}
+
+function buildRemoteConnectionFeedbackDescription(
+  errorMessage: string,
+  logs: RemoteConnectionLogEntry[],
+  formatMessage: (id: string, values?: Record<string, string>) => string,
+) {
+  const logText = logs
+    .slice(-30)
+    .map((entry) => `${entry.timestamp} [${entry.level.toUpperCase()}] ${entry.message}`)
+    .join("\n");
+  return redactFeedbackText(
+    [
+      formatMessage("feedback.submit.template.section.remoteHeading"),
+      "",
+      formatMessage("feedback.submit.template.section.errorSummary"),
+      errorMessage || formatMessage("feedback.submit.template.section.notProvided"),
+      "",
+      formatMessage("feedback.submit.template.section.remoteLog"),
+      logText || formatMessage("feedback.submit.template.section.remoteLogEmpty"),
+      "",
+      formatMessage("feedback.submit.template.section.remoteEnvironment"),
+      formatMessage("feedback.submit.template.section.supplement"),
+    ].join("\n"),
   );
 }

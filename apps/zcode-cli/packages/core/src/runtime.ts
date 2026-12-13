@@ -17,6 +17,8 @@ export type {
   ModelExecutionContext,
   PromptAdmissionOptions,
   PromptAdmissionReceipt,
+  PermissionDecisionResult,
+  ProviderRuntimeHeadersPort,
   ResumeSessionOptions,
   ResumeSessionResult,
   StopActiveForegroundExecutionOptions,

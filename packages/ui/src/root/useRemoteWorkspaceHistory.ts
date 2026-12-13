@@ -3,7 +3,6 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import type { Dispatch, SetStateAction } from "react";
 import type {
   AppSettings,
-  BotRemoteWorkspaceReconnectedEvent,
   IPlatformService,
   RemoteSessionClosedEvent,
   RemoteWorkspaceSessionEntry,
@@ -28,9 +27,6 @@ import {
   createRemoteTargetFromSnapshot,
   getRemoteWorkspaceSessionEntries,
   removeRemoteWorkspaceSessionEntries,
-  withAuthenticatedServerTarget,
-  resolveConnectedRemoteWorkspaceIdentity,
-  type ConnectedRemoteWorkspaceTarget,
 } from "@/lib/remoteWorkspaceHistory.js";
 import { getErrorMessage } from "@/lib/errorMessage.js";
 import { logger } from "@/logger.js";
@@ -74,20 +70,6 @@ async function bindRemoteWorkspaceContextAndGetSession(params: {
   return currentSession;
 }
 
-function resolveBotRemoteWorkspaceReconnectedIdentity(params: {
-  event: Pick<BotRemoteWorkspaceReconnectedEvent, "workspaceIdentity">;
-  resolvedWorkspacePath: string;
-  target: BotRemoteWorkspaceReconnectedEvent["target"];
-}): string {
-  const eventWorkspaceIdentity = params.event.workspaceIdentity.trim();
-  if (eventWorkspaceIdentity) {
-    // Bugfix: Bot task/stream 广播继续使用 bot context 捕获的 workspaceIdentity。
-    // 这里如果用 canonical path 重新计算 identity，UI tab 会订阅到另一个 key，导致远端结果被过滤掉。
-    return eventWorkspaceIdentity;
-  }
-  return buildRemoteWorkspaceIdentity(params.resolvedWorkspacePath, params.target);
-}
-
 function shouldPersistRemoteWorkspaceFailure(params: {
   pendingReconnectRequestIds: ReadonlyMap<string, string>;
   sessionEntry: RemoteWorkspaceSessionEntry;
@@ -119,7 +101,7 @@ interface OpenRemoteWorkspaceFromHistoryParams {
   connectRemoteWorkspaceTarget: (
     target: Parameters<IPlatformService["connectRemote"]>[0],
     requestId?: string,
-  ) => Promise<ConnectedRemoteWorkspaceTarget>;
+  ) => Promise<string>;
   resolveRemoteWorkspaceCanonicalPath: (
     sessionId: string,
     workspacePath: string,
@@ -467,7 +449,7 @@ async function selectRemoteWorkspaceProjectFromDialog({
   localWorkspacePath,
   loadingMessage,
   getRemoteWorkspaceSession,
-  connection,
+  connectionTarget,
   getWorkspaceTabs,
   resolveRemoteWorkspaceCanonicalPath,
   activateTabByPath,
@@ -488,7 +470,7 @@ async function selectRemoteWorkspaceProjectFromDialog({
   localWorkspacePath?: string;
   loadingMessage: string;
   getRemoteWorkspaceSession: (sessionId: string) => RemoteWorkspaceSession | null;
-  connection?: ConnectedRemoteWorkspaceTarget;
+  connectionTarget?: Parameters<IPlatformService["connectRemote"]>[0];
   getWorkspaceTabs: () => WindowTabState[];
   resolveRemoteWorkspaceCanonicalPath: (
     sessionId: string,
@@ -532,7 +514,7 @@ async function selectRemoteWorkspaceProjectFromDialog({
   if (!remoteSession) {
     throw new Error(loadingMessage);
   }
-  const remoteTarget = connection?.target ?? remoteSession.target;
+  const remoteTarget = connectionTarget ?? remoteSession.target;
   if (!remoteTarget) {
     // 手机 web relay 复用 remote session store 只做服务路由，没有本地可重连 target。
     // 远程历史的选目录/持久化流程必须有 target，缺失时直接阻断，避免把无 target 的桥接 session 写进历史。
@@ -540,10 +522,7 @@ async function selectRemoteWorkspaceProjectFromDialog({
   }
 
   const canonicalPath = await resolveRemoteWorkspaceCanonicalPath(sessionId, path);
-  const workspaceIdentity = resolveConnectedRemoteWorkspaceIdentity({
-    connected: connection ?? { sessionId, target: remoteTarget },
-    workspacePath: canonicalPath,
-  });
+  const workspaceIdentity = buildRemoteWorkspaceIdentity(canonicalPath, remoteTarget);
   const existingWorkspaceTab = getWorkspaceTabs().find(
     (tab): tab is import("@/store/tabStore.js").WorkspaceTabState =>
       isWorkspaceTab(tab) &&
@@ -670,7 +649,7 @@ export function useRemoteWorkspaceHistory({
   const inflightReconnectWorkspaceKeysRef = useRef<Set<string>>(new Set());
   const pendingReconnectRequestIdsRef = useRef<Map<string, string>>(new Map());
   const pendingConnectionTargetsBySessionIdRef = useRef<
-    Map<string, ConnectedRemoteWorkspaceTarget>
+    Map<string, Parameters<IPlatformService["connectRemote"]>[0]>
   >(new Map());
   // 上一个版本这里有一个启动重连尝试用的 useRef。
   // 移除自动重连逻辑后，Vite Fast Refresh 会复用旧 fiber 的 hook slot，
@@ -768,30 +747,16 @@ export function useRemoteWorkspaceHistory({
         throw new Error("Remote session was not created");
       }
 
-      // Host 的 descriptor 是 Source 身份的唯一样本：serverId 只来自握手，
-      // 不能继续用表单里的 name/URL 或旧 target.serverId 建历史/凭据 key。
-      const connectedTarget =
-        target.kind === "server"
-          ? withAuthenticatedServerTarget(target, result.sourceServerId)
-          : target;
-
       // 远程连接成功只代表 main/host 已经建好 session，
       // renderer 侧的 MessagePort 仍然可能在下一拍才注册进 zustand store。
       // 如果此时立刻 addTab，会短暂走到本地 services，导致首屏读目录/预热 ZCode Agent 命中错误服务。
       // 这里等 session 真正挂进 store 再继续。
       await waitForRemoteWorkspaceSessionReady(result.sessionId);
-      const connected: ConnectedRemoteWorkspaceTarget = {
-        sessionId: result.sessionId,
-        target: connectedTarget,
-        ...(result.sourceServerId ? { sourceServerId: result.sourceServerId } : {}),
-        ...(result.workspaceIdentity ? { workspaceIdentity: result.workspaceIdentity } : {}),
-      };
       if (!context) {
-        // Bug 原因：选目录只暂存 target 会丢失 Host actual key，Source legacy/canonical 无法区分。
-        // 同一临时流程保存 descriptor 与凭据，取消/完成仍在既有 finally 清理，不新增身份 owner。
-        pendingConnectionTargetsBySessionIdRef.current.set(result.sessionId, connected);
+        // 共享 Host 只向 renderer store 回传脱敏 target；完整凭据只在选目录流程完成前临时保留。
+        pendingConnectionTargetsBySessionIdRef.current.set(result.sessionId, target);
       }
-      return connected;
+      return result.sessionId;
     },
     [platform, waitForRemoteWorkspaceSessionReady],
   );
@@ -1019,7 +984,7 @@ export function useRemoteWorkspaceHistory({
           localWorkspacePath,
           loadingMessage: intl.formatMessage({ id: "common.loading" }),
           getRemoteWorkspaceSession,
-          connection: pendingConnectionTargetsBySessionIdRef.current.get(sessionId),
+          connectionTarget: pendingConnectionTargetsBySessionIdRef.current.get(sessionId),
           getWorkspaceTabs: () => tabStoreApi.getState().tabs,
           resolveRemoteWorkspaceCanonicalPath,
           activateTabByPath,
@@ -1062,8 +1027,7 @@ export function useRemoteWorkspaceHistory({
         throw new Error("Remote workspace is disabled in this mode");
       }
 
-      const connected = await connectRemoteWorkspaceTarget(options, requestId, context);
-      return connected.sessionId;
+      return connectRemoteWorkspaceTarget(options, requestId, context);
     },
     [canUseRemoteWorkspace, connectRemoteWorkspaceTarget],
   );
@@ -1221,7 +1185,6 @@ export function useRemoteWorkspaceHistory({
             target: createRemoteTargetFromSnapshot(sessionEntry.target, {
               password: null,
               privateKeyPassphrase: null,
-              token: null,
             }),
             lastConnectionStatus: "failed",
             lastConnectionError: reason,
@@ -1233,99 +1196,11 @@ export function useRemoteWorkspaceHistory({
     [commitRemoteWorkspaceSessionMutation, tabStoreApi],
   );
 
-  const handleBotRemoteWorkspaceReconnected = useCallback(
-    async (event: BotRemoteWorkspaceReconnectedEvent) => {
-      if (!canUseRemoteWorkspace) {
-        return;
-      }
-
-      const sessionId = event.sessionId.trim();
-      if (!sessionId) {
-        return;
-      }
-
-      try {
-        await waitForRemoteWorkspaceSessionReady(sessionId);
-        const remoteSession = getRemoteWorkspaceSession(sessionId);
-        if (!remoteSession) {
-          throw new Error(`远程 workspace session 不存在: ${sessionId}`);
-        }
-        if (!remoteSession.target) {
-          // Bugfix: Bot 重连事件来自 main/host，必须带可持久化的 target。
-          // Web relay 的桥接 session 没有 target，不能进入远程历史重连分支。
-          throw new Error(`远程 workspace session 缺少连接目标: ${sessionId}`);
-        }
-
-        const resolvedWorkspacePath = await resolveRemoteWorkspaceCanonicalPath(
-          sessionId,
-          event.workspacePath,
-        );
-        const resolvedWorkspaceIdentity = resolveBotRemoteWorkspaceReconnectedIdentity({
-          event,
-          resolvedWorkspacePath,
-          target: remoteSession.target,
-        });
-
-        bindRemoteWorkspacePath(resolvedWorkspacePath, sessionId);
-        bindRemoteWorkspaceIdentity(resolvedWorkspaceIdentity, sessionId);
-        // Bugfix: Bot 触发的远端重连发生在 main/host，不会经过侧栏手动重连的 React 流程。
-        // 这里收到 main 的成功事件后，把已创建的 session 绑定回 tab 和远端历史，UI 才会从“未连接”变为“已连接”。
-        tabStoreApi.getState().ensureWorkspaceTab(resolvedWorkspacePath, {
-          remoteSessionId: sessionId,
-          remoteTarget: remoteSession.target,
-          workspaceIdentity: resolvedWorkspaceIdentity,
-        });
-        await commitRemoteWorkspaceSessionMutation(
-          buildRemoteWorkspaceSessionMutation({
-            remoteSessions: remoteWorkspaceSessionsRef.current,
-            workspacePath: resolvedWorkspacePath,
-            workspaceIdentity: resolvedWorkspaceIdentity,
-            target: remoteSession.target,
-            lastConnectionStatus: "connected",
-            touchOpenedAt: true,
-          }),
-        );
-        await Promise.all([
-          refreshRemotePinnedTasksForSession({
-            sessionId,
-            workspacePath: resolvedWorkspacePath,
-            workspaceIdentity: resolvedWorkspaceIdentity,
-          }),
-          refreshRemoteTimelineTasksForSession({
-            sessionId,
-            workspacePath: resolvedWorkspacePath,
-            workspaceIdentity: resolvedWorkspaceIdentity,
-          }),
-        ]);
-      } catch (error) {
-        logger.warn("[Root] Bot 远端 workspace 重连成功后同步 UI 状态失败", {
-          sessionId,
-          workspacePath: event.workspacePath,
-          workspaceIdentity: event.workspaceIdentity,
-          error: error instanceof Error ? error.message : String(error),
-        });
-      }
-    },
-    [
-      canUseRemoteWorkspace,
-      commitRemoteWorkspaceSessionMutation,
-      resolveRemoteWorkspaceCanonicalPath,
-      tabStoreApi,
-      waitForRemoteWorkspaceSessionReady,
-    ],
-  );
-
   useEffect(() => {
     return platform.onRemoteSessionClosed((event) => {
       void handleRemoteWorkspaceSessionClosed(event);
     });
   }, [handleRemoteWorkspaceSessionClosed, platform]);
-
-  useEffect(() => {
-    return platform.onBotRemoteWorkspaceReconnected((event) => {
-      void handleBotRemoteWorkspaceReconnected(event);
-    });
-  }, [handleBotRemoteWorkspaceReconnected, platform]);
 
   const handleRemoteWorkspaceTabsClosed = useCallback(
     (workspaceKeys: string[]) => {

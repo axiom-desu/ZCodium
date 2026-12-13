@@ -1,5 +1,5 @@
 import { cn } from "@/components/lib/utils.js";
-const zaiLogoUrl = new URL("../../../public/logo/icons/512x512.png", import.meta.url).href;
+import zaiLogoUrl from "@/assets/provider-icons/logo-zai.svg";
 
 export function WindowsTopLeftLogo({
   className,
@@ -21,7 +21,7 @@ export function WindowsTopLeftLogo({
     >
       <img
         src={zaiLogoUrl}
-        alt="ZCodium Exp"
+        alt="ZCode"
         className={cn("pointer-events-none size-5 select-none", imageClassName)}
         draggable={false}
       />

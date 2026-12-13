@@ -4,52 +4,21 @@
 
 import {
   type RuntimeInputPresentation,
-  type ModelCallWrapper,
-  type ModelToolCall,
   modelMessageContentToText,
   type ModelCacheControl,
   type ModelMessageContent,
+  type ModelMessageContentBlock,
   type Model,
   type ModelReasoningContentBlock,
   type TokenUsageInfo,
 } from "@zcode/contracts";
 import { SYSTEM_REMINDER_SOURCES, type SystemReminderSource } from "../system-reminder/source.js";
-import {
-  cloneEntryInput,
-  cloneReasoningBlock,
-  cloneRuntimeMessageEntry,
-  cloneRuntimeMessageMetadata,
-  cloneTokenUsageInfo,
-  isRuntimeAttachmentEntry,
-  messageFromEntryInput,
-  metadataFromEntryInput,
-} from "./message-history-entries.js";
-
-export {
-  cloneModelInputMessage,
-  cloneModelMessageContent,
-  cloneRuntimeMessageEntry,
-  invalidateRuntimeTokenUsage,
-  isRuntimeAttachmentEntry,
-} from "./message-history-entries.js";
 
 // Tool call from model (simple type, no brand)
 export interface ToolCallInput {
-  /** 内部历史保存目标身份；该标记只在模型协议出口还原 DeferredToolCall 包装。 */
-  modelCallWrapper?: ModelCallWrapper;
   id: string;
   name: string;
   input: unknown;
-}
-
-// 仅模型协议出口和原始调用诊断使用；内部消费者始终读取目标 name/input。
-export function toModelToolCall(call: ToolCallInput): ModelToolCall {
-  if (!call.modelCallWrapper) return call;
-  return {
-    id: call.id,
-    name: call.modelCallWrapper,
-    input: { name: call.name, input: call.input },
-  };
 }
 
 export type ReasoningContentInput = ModelReasoningContentBlock;
@@ -61,8 +30,6 @@ export interface ModelInputMessage {
   toolCalls?: ToolCallInput[];
   toolCallId?: string;
   toolName?: string;
-  /** 结果侧包装标记：请求渲染据此恢复原始包装名，剥离后不进入模型输入。 */
-  modelCallWrapper?: ModelCallWrapper;
   isError?: boolean;
   providerId?: Model["providerId"];
   modelId?: Model["modelId"];
@@ -77,17 +44,6 @@ export type RuntimeMessageSource =
 export interface RuntimeMessageMetadata {
   source: RuntimeMessageSource;
   inputPresentation?: RuntimeInputPresentation;
-  /** 有效 compact 边界携带的真实发现名；只由成功生效的边界挂到 summary entry。 */
-  compactBoundary?: { boundaryId: string; preCompactDiscoveredTools?: readonly string[] };
-  /**
-   * 本条公告自身的增量事实：不保存完整目录快照或正文，名称事实与文案分开保存。
-   * 三个数组去重排序，readdedNames 是 addedNames 的子集。
-   */
-  toolSearchAnnouncement?: {
-    addedNames: readonly string[];
-    removedNames: readonly string[];
-    readdedNames: readonly string[];
-  };
 }
 
 export interface RuntimeMessageMessageEntry {
@@ -149,7 +105,6 @@ export interface MessageHistory {
     content: ModelMessageContent,
     success: boolean,
     isError?: boolean,
-    modelCallWrapper?: ModelCallWrapper,
   ): void;
 
   // 借用当前权威 entries，只允许同步只读；跨异步边界时由调用方做数组浅快照。
@@ -257,11 +212,8 @@ export class MessageHistoryImpl implements MessageHistory {
     content: ModelMessageContent,
     success: boolean,
     isError = !success,
-    modelCallWrapper?: ModelCallWrapper,
   ): void {
-    this.entries.push(
-      createRuntimeToolResultEntry(toolCallId, toolName, content, isError, modelCallWrapper),
-    );
+    this.entries.push(createRuntimeToolResultEntry(toolCallId, toolName, content, isError));
     this.cacheStats.totalMessages = this.entries.length;
   }
 
@@ -417,7 +369,6 @@ export function createRuntimeAssistantEntry(
         id: toolCall.id,
         name: toolCall.name,
         input: toolCall.input,
-        ...(toolCall.modelCallWrapper ? { modelCallWrapper: toolCall.modelCallWrapper } : {}),
       })),
       ...(model ? { providerId: model.providerId, modelId: model.modelId } : {}),
     },
@@ -430,7 +381,6 @@ export function createRuntimeToolResultEntry(
   toolName: string,
   content: ModelMessageContent,
   isError: boolean,
-  modelCallWrapper?: ModelCallWrapper,
 ): RuntimeMessageMessageEntry {
   return {
     message: {
@@ -438,7 +388,6 @@ export function createRuntimeToolResultEntry(
       content,
       toolCallId,
       toolName,
-      ...(modelCallWrapper ? { modelCallWrapper } : {}),
       isError,
     },
   };
@@ -448,6 +397,124 @@ export function isKnownSystemReminderSource(value: unknown): value is SystemRemi
   return (
     typeof value === "string" && SYSTEM_REMINDER_SOURCES.includes(value as SystemReminderSource)
   );
+}
+
+function cloneEntryInput(input: ModelInputMessage | RuntimeMessageEntry): RuntimeMessageEntry {
+  if (isRuntimeMessageEntry(input)) {
+    return cloneRuntimeMessageEntry(input);
+  }
+  return { message: cloneModelInputMessage(input) };
+}
+
+export function cloneRuntimeMessageEntry(entry: RuntimeMessageEntry): RuntimeMessageEntry {
+  if (entry.kind === "attachment") {
+    return {
+      kind: "attachment",
+      content: entry.content,
+      cacheControl: entry.cacheControl ? { ...entry.cacheControl } : undefined,
+      metadata: cloneRuntimeMessageMetadata(entry.metadata)!,
+    };
+  }
+  return {
+    message: cloneModelInputMessage(entry.message),
+    metadata: cloneRuntimeMessageMetadata(entry.metadata),
+    ...(entry.tokens ? { tokens: cloneTokenUsageInfo(entry.tokens) } : {}),
+    ...(entry.queryScope ? { queryScope: entry.queryScope } : {}),
+  };
+}
+
+/**
+ * Compact 之后 preserved assistant 的 provider usage 仍属于被替换的旧前缀。
+ * 只对 projection 副本清零，不能改写 SessionStore 中的原始 tokens。
+ */
+export function invalidateRuntimeTokenUsage(tokens: TokenUsageInfo): TokenUsageInfo {
+  return {
+    ...tokens,
+    total: 0,
+    input: 0,
+    output: 0,
+    reasoning: 0,
+    cache: {
+      read: 0,
+      write: 0,
+    },
+  };
+}
+
+function cloneTokenUsageInfo(tokens: TokenUsageInfo): TokenUsageInfo {
+  return {
+    ...tokens,
+    cache: { ...tokens.cache },
+  };
+}
+
+function cloneRuntimeMessageMetadata(
+  metadata: RuntimeMessageMetadata | undefined,
+): RuntimeMessageMetadata | undefined {
+  return metadata ? { ...metadata } : undefined;
+}
+
+function messageFromEntryInput(input: ModelInputMessage | RuntimeMessageEntry): ModelInputMessage {
+  if (isRuntimeAttachmentEntry(input)) {
+    throw new Error("Runtime attachment entries do not have a direct model message representation");
+  }
+  return isRuntimeMessageEntry(input) ? input.message : input;
+}
+
+function metadataFromEntryInput(
+  input: ModelInputMessage | RuntimeMessageEntry,
+): RuntimeMessageMetadata | undefined {
+  return isRuntimeMessageEntry(input) ? input.metadata : undefined;
+}
+
+function isRuntimeMessageEntry(
+  input: ModelInputMessage | RuntimeMessageEntry,
+): input is RuntimeMessageEntry {
+  return "message" in input || ("kind" in input && input.kind === "attachment");
+}
+
+export function isRuntimeAttachmentEntry(
+  input: ModelInputMessage | RuntimeMessageEntry,
+): input is RuntimeAttachmentEntry {
+  return isRuntimeMessageEntry(input) && "kind" in input && input.kind === "attachment";
+}
+
+export function cloneModelInputMessage(message: ModelInputMessage): ModelInputMessage {
+  const next: ModelInputMessage = {
+    role: message.role,
+    content: cloneModelMessageContent(message.content),
+  };
+  if (message.cacheControl) next.cacheControl = { ...message.cacheControl };
+  if (message.toolCalls) next.toolCalls = message.toolCalls.map((toolCall) => ({ ...toolCall }));
+  if (message.toolCallId) next.toolCallId = message.toolCallId;
+  // 空字符串是可恢复调用的 provider 原始名称，不能在 request-local clone 时按 falsy 丢失。
+  if (message.toolName !== undefined) next.toolName = message.toolName;
+  if (message.isError !== undefined) next.isError = message.isError;
+  if (message.providerId) next.providerId = message.providerId;
+  if (message.modelId) next.modelId = message.modelId;
+  return next;
+}
+
+function cloneReasoningBlock(block: ReasoningContentInput): ReasoningContentInput {
+  return {
+    ...block,
+    providerOptions: block.providerOptions ? { ...block.providerOptions } : undefined,
+  };
+}
+
+export function cloneModelMessageContent(content: ModelMessageContent): ModelMessageContent {
+  if (typeof content === "string") return content;
+  return content.map(cloneModelMessageContentBlock);
+}
+
+function cloneModelMessageContentBlock(block: ModelMessageContentBlock): ModelMessageContentBlock {
+  if (block.type === "reasoning") {
+    return cloneReasoningBlock(block);
+  }
+  if ("source" in block && block.source) {
+    return { ...block, source: { ...block.source } };
+  }
+  return { ...block };
 }
 
 // ============================================================

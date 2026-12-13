@@ -2,7 +2,6 @@
 import { PluginAddMenu } from "@/settings/PluginAddMenu.js";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { RefreshCw, Settings } from "lucide-react";
-import { Dialog, DialogContent, DialogTitle } from "@/components/ui/dialog.js";
 import { ControlHintTooltip } from "@/ControlHintTooltip.js";
 import { Button } from "@/components/ui/button.js";
 import { toast } from "@/components/ui/toast.js";
@@ -10,9 +9,7 @@ import { useZCodeIntl } from "@/i18n/IntlProvider.js";
 import { useServices } from "@/hooks/useServices.js";
 import { usePluginStoreOrder } from "@/hooks/usePluginStoreOrder.js";
 import { useZCodeSessionService } from "@/hooks/useZCodeSessionService.js";
-import { useScopedPluginManagementStore } from "@/store/pluginManagementStore.js";
-import { useMarketPluginUi } from "@/plugin-ui/index.js";
-import { resolvePluginUiSurfaceTitle } from "@/plugin-ui/adapters/usePluginUiSurfaces.js";
+import { usePluginManagementStore } from "@/store/pluginManagementStore.js";
 import type { CreateTaskRequest } from "@/app-shell/types.js";
 import { invalidateDeferredDraftSessionForSkillChange } from "@/lib/zcodeDraftSkillInvalidation.js";
 import { refreshSharedSkillStoreForWorkspace } from "@/lib/skillStoreRefresh.js";
@@ -37,8 +34,10 @@ import {
   resolvePluginDisplayName,
   type StorePluginItem,
 } from "@/settings/pluginStoreListing.js";
+import { ZCODE_OFFICIAL_PLUGIN_MARKETPLACE_ID } from "@zcode/shared";
 import { PluginUninstallConfirmDialog } from "@/settings/PluginUninstallConfirmDialog.js";
 import { usePluginUninstall } from "@/settings/usePluginUninstall.js";
+import { claimMarketplaceAutoRefresh } from "@/settings/officialMarketplaceAutoRefresh.js";
 import { consumePluginStoreOpenTarget } from "@/lib/pluginStoreNavigation.js";
 import { SettingsBreadcrumbReporter } from "@/settings/SettingsHeaderBreadcrumb.js";
 import {
@@ -49,9 +48,6 @@ import {
 interface PluginStorePageProps {
   workspacePath?: string | null;
   workspaceIdentity?: string;
-  /** 当前会话；没有会话时只浏览/安装，不提供打开面板。 */
-  sessionId?: string | null;
-  remoteSessionId?: string | null;
   onCreateTask?: (request?: CreateTaskRequest) => void;
   onManageInstalled: () => void;
 }
@@ -61,21 +57,12 @@ type PluginStoreView = "store" | "detail";
 export function PluginStorePage({
   workspacePath,
   workspaceIdentity,
-  sessionId,
-  remoteSessionId,
   onCreateTask,
   onManageInstalled,
 }: PluginStorePageProps) {
   const { intl, locale } = useZCodeIntl();
   const { order: storeOrder, refresh: refreshStoreOrder } = usePluginStoreOrder();
   const { pluginManagementService, skillsService } = useServices();
-  const usePluginManagementStore = useScopedPluginManagementStore(pluginManagementService);
-  const pluginUi = useMarketPluginUi({
-    workspacePath,
-    workspaceIdentity,
-    sessionId,
-    remoteSessionId,
-  });
   const zcodeSessionService = useZCodeSessionService(
     workspacePath ?? undefined,
     undefined,
@@ -95,7 +82,6 @@ export function PluginStorePage({
   const loadedWorkspaceIdentity = usePluginManagementStore((state) => state.workspaceIdentity);
   const error = usePluginManagementStore((state) => state.error);
   const operationId = usePluginManagementStore((state) => state.operationId);
-  const activeOperations = usePluginManagementStore((state) => state.activeOperations);
   const describeCache = usePluginManagementStore((state) => state.describeCache);
   const initialize = usePluginManagementStore((state) => state.initialize);
   const updateMarketplace = usePluginManagementStore((state) => state.updateMarketplace);
@@ -134,11 +120,23 @@ export function PluginStorePage({
     void initialize({
       workspacePath,
       workspaceIdentity,
-      remoteSessionId,
       configScope: "user",
       pluginService: pluginManagementService,
     });
-  }, [initialize, pluginManagementService, remoteSessionId, workspaceIdentity, workspacePath]);
+  }, [initialize, pluginManagementService, workspaceIdentity, workspacePath]);
+
+  // 目录自动刷新（Catalog Auto-Refresh）：只针对 ZCode 官方市场。每次进入商店页都刷新 CDN 目录，
+  // 否则新上架插件要等用户手动点刷新才可见；以 10 分钟窗口节流，并在发起时占位防抖（失败/在飞不重复），
+  // 判据见 officialMarketplaceAutoRefresh。状态放模块级而非组件 ref，因为每次进入都是重新挂载。
+  useEffect(() => {
+    const official = marketplaces.find((item) => item.id === ZCODE_OFFICIAL_PLUGIN_MARKETPLACE_ID);
+    if (
+      official &&
+      claimMarketplaceAutoRefresh(ZCODE_OFFICIAL_PLUGIN_MARKETPLACE_ID, official.lastUpdated)
+    ) {
+      void updateMarketplace(ZCODE_OFFICIAL_PLUGIN_MARKETPLACE_ID, pluginManagementService);
+    }
+  }, [marketplaces, pluginManagementService, updateMarketplace]);
 
   const items = useMemo(
     () =>
@@ -239,7 +237,9 @@ export function PluginStorePage({
     });
   }, []);
 
-  // 顶栏刷新重读内置目录，并刷新用户添加的来源；完成后统一重载概览和更新徽标。
+  // 顶栏刷新 = 真网络更新：updateMarketplace(null) 重拉全部市场 manifest（含 CDN 与 git 源，
+  // 操作内部完成后会重载概览），随后按更新徽标数量给完成提示。只做本地重载时，
+  // 用户点了刷新看不到 CDN 新插件（与规格「刷新→update(null)」不符）。
   const handleRefresh = async () => {
     void refreshStoreOrder(true);
     setRefreshing(true);
@@ -271,8 +271,6 @@ export function PluginStorePage({
     installedPlugins,
     plugins,
     operationId,
-    activeOperations,
-    uninstallPlugin: usePluginManagementStore.getState().uninstallPlugin,
     onAfterUninstall: async () => {
       await refreshAfterPluginChange();
     },
@@ -366,38 +364,13 @@ export function PluginStorePage({
   const actions: PluginStoreActions = useMemo(
     () => ({
       onOpenDetail: openDetail,
-      ...(sessionId && workspacePath
-        ? {
-            onOpenUi: (item: StorePluginItem) =>
-              void pluginUi.open(item.id, () =>
-                item.info?.enabled
-                  ? Promise.resolve(true)
-                  : usePluginManagementStore
-                      .getState()
-                      .setEnabled(item.id, true, pluginManagementService, "workspace"),
-              ),
-          }
-        : {}),
       onInstall: (item) => void handleInstall(item),
       onUninstall: uninstall.requestUninstall,
       onUpdate: (pluginId) => void handleUpdatePlugin(pluginId),
       operationId,
-      activeOperations,
       togglingPluginId: null,
     }),
-    [
-      activeOperations,
-      handleInstall,
-      handleUpdatePlugin,
-      openDetail,
-      operationId,
-      pluginManagementService,
-      pluginUi,
-      sessionId,
-      uninstall.requestUninstall,
-      usePluginManagementStore,
-      workspacePath,
-    ],
+    [handleInstall, handleUpdatePlugin, openDetail, operationId, uninstall.requestUninstall],
   );
 
   if (!workspacePath) {
@@ -536,9 +509,7 @@ export function PluginStorePage({
                       data-testid="plugin-store-detail-update"
                       variant="outline"
                       size="sm"
-                      disabled={activeOperations.some(
-                        (operation) => operation.id === `plugin:update:${detailItem.id}`,
-                      )}
+                      disabled={operationId === `plugin:update:${detailItem.id}`}
                       onClick={() => void handleUpdatePlugin(detailItem.id)}
                     >
                       {intl.formatMessage({ id: "settings.plugins.detail.update" })}
@@ -572,10 +543,7 @@ export function PluginStorePage({
           items={items}
           marketplaces={marketplaces}
           actions={actions}
-          loading={
-            loading ||
-            activeOperations.some((operation) => operation.id.startsWith("marketplace:update:"))
-          }
+          loading={loading || (operationId?.startsWith("marketplace:update:") ?? false)}
           query={query}
           onQueryChange={setQuery}
           segment={segment}
@@ -583,28 +551,6 @@ export function PluginStorePage({
           onOpenManage={onManageInstalled}
         />
       )}
-
-      <Dialog
-        open={pluginUi.surfaces.length > 1}
-        onOpenChange={(open) => {
-          if (!open) pluginUi.closeSelection();
-        }}
-      >
-        <DialogContent className="sm:max-w-md" aria-describedby={undefined}>
-          <DialogTitle>
-            {intl.formatMessage({ id: "settings.plugins.store.ui.chooseSurface" })}
-          </DialogTitle>
-          {pluginUi.surfaces.map((surface) => (
-            <Button
-              key={surface.id}
-              variant="outline"
-              onClick={() => pluginUi.selectSurface(surface)}
-            >
-              {resolvePluginUiSurfaceTitle(surface.title, locale)}
-            </Button>
-          ))}
-        </DialogContent>
-      </Dialog>
 
       <PluginUninstallConfirmDialog
         open={uninstall.pendingPlugin !== null}

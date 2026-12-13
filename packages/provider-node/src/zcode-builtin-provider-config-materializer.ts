@@ -12,24 +12,8 @@ export interface MaterializeZCodeBuiltinProviderConfigOptions {
 }
 
 /**
- * 物化副本在环境目录下的相对位置。
- * 单独导出常量：main 侧「打开 Provider 配置」入口要推导同一路径，
- * 若在两处各写一遍字面量，将来改布局时只会改到其中一处。
- */
-export const ZCODE_BUILTIN_PROVIDER_CONFIG_RELATIVE_PATH = [
-  "runtime",
-  "provider",
-  "bundled",
-  "zcode-builtin.json",
-] as const;
-
-export function resolveZCodeBuiltinProviderConfigFilePath(environmentConfigRoot: string): string {
-  return join(environmentConfigRoot, ...ZCODE_BUILTIN_PROVIDER_CONFIG_RELATIVE_PATH);
-}
-
-/**
  * 在环境目录释放唯一随包基线；升级以退出旧进程为前提，不保留历史 hash 副本。
- * 复用统一锁及原子写入，避免并发启动读到半份 JSON。
+ * 与下载配置分离，并复用统一锁及原子写入，避免并发启动读到半份 JSON。
  */
 export async function materializeZCodeBuiltinProviderConfig(
   options: MaterializeZCodeBuiltinProviderConfigOptions,
@@ -37,7 +21,13 @@ export async function materializeZCodeBuiltinProviderConfig(
   const content = `${serializeZCodeBuiltinRelease(
     decodeZCodeBuiltinRelease(JSON.parse(options.content)),
   )}\n`;
-  const filePath = resolveZCodeBuiltinProviderConfigFilePath(options.environmentConfigRoot);
+  const filePath = join(
+    options.environmentConfigRoot,
+    "runtime",
+    "provider",
+    "bundled",
+    "zcode-builtin.json",
+  );
   await withFileLock(filePath, async () => {
     if ((await readOptionalFile(filePath)) !== content) {
       await atomicWritePrivateTextFile(filePath, content);

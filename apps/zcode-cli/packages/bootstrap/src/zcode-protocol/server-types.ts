@@ -10,12 +10,11 @@ import {
   type SessionStorePort,
   type TraceContext,
 } from "@zcode/contracts";
-import type { McpProcessTracker } from "@zcode/adapters";
+import type { McpTelemetryTracker } from "@zcode/adapters";
 import type { WorkspaceHookPolicyProvider } from "@zcode/core";
+import type { AccountProviderConfigSnapshot } from "@zcode/provider";
 import {
   zcodeProtocolErrorCodes,
-  type AppToolSearchMode,
-  type ZCodeAutomationBotDeliveryTarget,
   type ZCodeDeliveryKind,
   type ModelSelection,
   type ZCodeModelContextBudgetStrategy,
@@ -25,6 +24,7 @@ import {
   type ZCodeProtocolRequest,
   type ZCodeProtocolRequestId,
   type ZCodeProtocolTrace,
+  type ZCodeSessionMode,
   type ZCodeSessionPersistence,
   type ZCodeWorkspaceRef,
 } from "@zcode/shared";
@@ -49,7 +49,7 @@ export interface ZCodeProtocolAgentDependencies {
   loggerFactory?: LoggerFactory;
   mcpPort?: McpPort;
   /** 资源管理器：`process/childProcesses` 读取 MCP 子进程 pid 与插件归属 */
-  mcpProcesses?: Pick<McpProcessTracker, "listProcesses">;
+  mcpTelemetry?: Pick<McpTelemetryTracker, "listProcesses">;
   platform?: NodeJS.Platform | string;
   /** 仅用于构造单个 CLI/app-server 的混合 resident 策略；生产默认值由 pool 定义。 */
   sessionResidentPoolOptions?: SessionResidentPoolOptions;
@@ -60,6 +60,7 @@ export interface ZCodeProtocolAgentDependencies {
   /** 受信 Host 管理的 Hook policy；workspace/project 配置不得覆盖。 */
   workspaceHookPolicyProvider?: WorkspaceHookPolicyProvider;
   /** 把 Host 账号状态形成的第三层 Config Overlay 同步给进程 Registry。 */
+  syncAccountProviderConfig?: (snapshot: AccountProviderConfigSnapshot) => Promise<boolean>;
   /** 连接测试前主动重读当前进程的 Config Source 并等待 Registry 发布。 */
   refreshProviderRegistry?: (reason: string) => Promise<void>;
 }
@@ -80,10 +81,6 @@ export interface ZCodeProtocolToolInputTransmissionState {
 
 export interface ZCodeProtocolSessionRecord {
   app: ZCodeApp;
-  /** 启动时解析的工具搜索模式：fork/子 Agent 继承，热 resume 保持原值。 */
-  toolSearchMode: AppToolSearchMode;
-  /** 本次运行冻结的附加执行目录；继承给 child，热 resume 不改写。 */
-  additionalDirectories?: readonly string[];
   memoryEnabled: boolean;
   nativeSearchEnhancementsEnabled: boolean;
   modelContextBudgetStrategy: ZCodeModelContextBudgetStrategy;
@@ -110,8 +107,8 @@ export interface ZCodeProtocolSessionRecord {
   residencyFinalizationCount?: number;
   /** 当前正在执行的 automation 派发 turn；只在 turn 运行期间存在，禁止递归 CronCreate。 */
   activeAutomationId?: string;
-  /** 当前 Bot 入站 turn 的稳定回推地址；只允许 CronCreate 在本轮读取。 */
-  activeBotDeliveryTarget?: ZCodeAutomationBotDeliveryTarget;
+  /** 当前正在执行的闲时派发 turn；只在 turn 运行期间存在，禁止递归 OffPeakCreate。 */
+  activeOffPeakTaskId?: string;
   restoreWarning?: { message: string; type: string };
   /** 冷恢复候选只供初始投影；新的选模事件立即清除，不能替代 Runtime 执行绑定。 */
   restoredModelSelection?: ModelSelection;
@@ -131,17 +128,15 @@ export interface ZCodeProtocolAgentServerContext {
   logger?: Logger;
   appRuntimePreferences: {
     askUserQuestionAutoResolutionEnabled: boolean;
+    modelIoFullRetentionEnabled: boolean;
+    /** host 同步的 Off-Peak 工具面门禁；缺省 false（fail-closed），供 v4 冷恢复等无 host 参数的路径读取。 */
+    offPeakToolEnabled: boolean;
     /**
      * host 同步的动态工作流灰度门。
      * 缺省 false（fail-closed）：不认识该方法的旧 Host 或还没来得及同步的启动窗口里，
      * 工作流工具面、`/workflow` 与 dynamic-workflows 技能一律不露出。
      */
     dynamicWorkflowEnabled: boolean;
-    /**
-     * 与 dynamicWorkflowEnabled 同行到达的灰度 mode（launch.md「On demand: activation」）。
-     * 缺席（旧 Host 只发布尔）= alwaysOn；`onDemand` 让 createRecord 写 runtimeConfig.dynamicWorkflowToolsOnDemand。
-     */
-    dynamicWorkflowMode?: import("@zcode/shared").DynamicWorkflowMode;
   };
   // 竖切：v4 conversation 通道（订阅/帧/命令），与旧 session/* 方法并存。
   // 构造顺序问题（gateway 闭包持有 context）用可选字段收口，server 构造完立即赋值。
@@ -152,8 +147,6 @@ export interface ZCodeProtocolAgentServerContext {
   // 单 CLI resident session 池。冷恢复入口经 waitForDeactivation 等待旧 app.close 收尾，
   // 协议请求则持有 operation lease，禁止异步 handler 与容量回收交错。
   sessionResidentPool?: SessionResidentPool;
-  /** 正在 materialize 的预占 sessionId（native/V4 并发去重）。 */
-  sessionCreationIds?: Set<string>;
   sessions: Map<string, ZCodeProtocolSessionRecord>;
   notify(notification: ZCodeProtocolNotification): void;
   requestClient<T>(

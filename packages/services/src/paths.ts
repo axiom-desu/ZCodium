@@ -4,11 +4,7 @@ import { cp } from "node:fs/promises";
 import { createHash } from "node:crypto";
 import { basename, join, win32 } from "node:path";
 import { homedir } from "node:os";
-import {
-  DATA_BASE_DIR_FORBIDDEN_WINDOWS_INSTALL_DIR_ERROR_CODE,
-  ZCODE_APP_CONFIG_SUBDIR_NAME,
-  ZCODE_USER_DATA_DIR_NAME,
-} from "@zcode/shared";
+import { DATA_BASE_DIR_FORBIDDEN_WINDOWS_INSTALL_DIR_ERROR_CODE } from "@zcode/shared";
 
 let _dataBaseDir: string | null = null;
 export const ZCODE_WINDOWS_APP_INSTALL_DIR_ENV = "ZCODE_WINDOWS_APP_INSTALL_DIR";
@@ -43,17 +39,17 @@ export function getDataBaseDir(): string {
   return defaultDataBaseDir;
 }
 
-/** {dataBaseDir}/.zcodium */
+/** {dataBaseDir}/.zcode */
 export function getZCodeDataRootDir(): string {
-  return join(getDataBaseDir(), ZCODE_USER_DATA_DIR_NAME);
+  return join(getDataBaseDir(), ".zcode");
 }
 
-/** 非项目对话共享的真实工作目录；默认 ~/.zcodium/workspace/default。 */
+/** 非项目对话共享的真实工作目录；默认 ~/.zcode/workspace/default。 */
 export function getConversationWorkspaceDir(): string {
   return join(getZCodeDataRootDir(), "workspace", "default");
 }
 
-/** {dataBaseDir}/.zcodium/v2 */
+/** {dataBaseDir}/.zcode/v2 */
 export function getAppConfigDir(): string {
   return join(getZCodeDataRootDir(), "v2");
 }
@@ -117,10 +113,10 @@ function collectWindowsForbiddenAppInstallDirs(
   const candidates = [
     options.appInstallDir,
     readEnvValue(env, ZCODE_WINDOWS_APP_INSTALL_DIR_ENV),
-    programFiles ? win32.join(programFiles, "ZCodium") : null,
-    programFilesX86 ? win32.join(programFilesX86, "ZCodium") : null,
-    programW6432 ? win32.join(programW6432, "ZCodium") : null,
-    localAppData ? win32.join(localAppData, "Programs", "ZCodium") : null,
+    programFiles ? win32.join(programFiles, "ZCode") : null,
+    programFilesX86 ? win32.join(programFilesX86, "ZCode") : null,
+    programW6432 ? win32.join(programW6432, "ZCode") : null,
+    localAppData ? win32.join(localAppData, "Programs", "ZCode") : null,
   ];
   const seen = new Set<string>();
   const result: string[] = [];
@@ -170,11 +166,23 @@ export function getExportLogDir(): string {
   return join(getZCodeDataRootDir(), "export-log");
 }
 
+export function getFeedbackRootDir(): string {
+  return join(getZCodeDataRootDir(), "feedback");
+}
+
+export function getFeedbackAttachmentDir(): string {
+  return join(getFeedbackRootDir(), "attachments");
+}
+
+export function getFeedbackLogArchiveDir(): string {
+  return join(getFeedbackRootDir(), "logs");
+}
+
 export function getGitCheckpointIndexRootDir(): string {
   return join(getZCodeDataRootDir(), "git-checkpoint-index");
 }
 
-/** ~/.zcodium/v2/tasks-index.sqlite */
+/** ~/.zcode/v2/tasks-index.sqlite */
 export function getTasksIndexDatabasePath(): string {
   return join(getAppConfigDir(), "tasks-index.sqlite");
 }
@@ -192,12 +200,12 @@ export function getWorkspaceHash(workspacePath: string, workspaceIdentity?: stri
     .slice(0, 12);
 }
 
-/** ~/.zcodium/v2/sessions/{workspaceHash} */
+/** ~/.zcode/v2/sessions/{workspaceHash} */
 function getTaskSessionDir(workspacePath: string, workspaceIdentity?: string): string {
   return join(getAppConfigDir(), "sessions", getWorkspaceHash(workspacePath, workspaceIdentity));
 }
 
-/** ~/.zcodium/v2/sessions/{workspaceHash}/{taskId}.json */
+/** ~/.zcode/v2/sessions/{workspaceHash}/{taskId}.json */
 export function getLegacyTaskSessionSnapshotPath(
   workspacePath: string,
   taskId: string,
@@ -206,7 +214,7 @@ export function getLegacyTaskSessionSnapshotPath(
   return join(getTaskSessionDir(workspacePath, workspaceIdentity), `${taskId}.json`);
 }
 
-/** ~/.zcodium/v2/sessions/{workspaceHash}/{taskId}.deleted.json */
+/** ~/.zcode/v2/sessions/{workspaceHash}/{taskId}.deleted.json */
 export function getLegacyDeletedTaskSessionSnapshotPath(
   workspacePath: string,
   taskId: string,
@@ -216,13 +224,13 @@ export function getLegacyDeletedTaskSessionSnapshotPath(
 }
 
 /**
- * Copy the .zcodium/v2 data directory from one base dir to another.
+ * Copy the .zcode/v2 data directory from one base dir to another.
  * Excludes setting.json and its transient atomic-write siblings — bootstrap
  * state must only live at the default homedir location.
  */
 export async function copyDataDirectory(oldBaseDir: string, newBaseDir: string): Promise<void> {
-  const oldDir = join(oldBaseDir, ZCODE_USER_DATA_DIR_NAME, ZCODE_APP_CONFIG_SUBDIR_NAME);
-  const newDir = join(newBaseDir, ZCODE_USER_DATA_DIR_NAME, ZCODE_APP_CONFIG_SUBDIR_NAME);
+  const oldDir = join(oldBaseDir, ".zcode", "v2");
+  const newDir = join(newBaseDir, ".zcode", "v2");
   await cp(oldDir, newDir, {
     recursive: true,
     force: false,

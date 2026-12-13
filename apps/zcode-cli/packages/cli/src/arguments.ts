@@ -18,6 +18,9 @@ export const parseGlobalArgs = (argv: string[]) =>
       "no-color": {
         type: "boolean",
       },
+      "no-browser": {
+        type: "boolean",
+      },
       "browser-use": {
         type: "string",
       },
@@ -29,9 +32,6 @@ export const parseGlobalArgs = (argv: string[]) =>
         type: "string",
       },
       "memory-bench": {
-        type: "boolean",
-      },
-      "enable-workflow": {
         type: "boolean",
       },
       attach: {
@@ -60,10 +60,6 @@ export const parseGlobalArgs = (argv: string[]) =>
       force: {
         short: "f",
         type: "boolean",
-      },
-      // 四值启动覆盖；缺省 off。独立 CLI 不读取 App Settings。
-      "toolsearch-mode": {
-        type: "string",
       },
       "force-mcs": {
         type: "boolean",

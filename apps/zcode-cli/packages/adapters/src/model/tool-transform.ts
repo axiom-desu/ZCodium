@@ -9,11 +9,9 @@ import { AiSdkModelAdapterError } from "./errors.js";
 import { isAnthropicFirstPartyModelId, toStrictToolSchema } from "./strict-tool-schema.js";
 
 export interface AiSdkToolTransformOptions {
-  /** Native 搜索开启时才下发 defer_loading；Local/Off 保持完整 schema 且不带该字段。 */
-  toolSearchEnabled?: boolean;
   requiresMfjsToolSchema?: boolean;
   supportsNativeWebSearch?: boolean;
-  providerKind?: "openai" | "anthropic" | "openai-compatible" | "google" | "gateway" | "custom";
+  providerKind?: "openai" | "anthropic" | "openai-compatible" | "gateway" | "custom";
 
   /** 本次请求的模型 id，仅用于首方 strict 资格判定；缺席即不启用 strict。 */
   modelId?: string;
@@ -45,7 +43,7 @@ export function toAiSdkTools(
       ),
       ...(strictSchema === undefined ? {} : { strict: true }),
       needsApproval: contract.needsApproval,
-      ...providerOptionsForClientTool(options, contract),
+      ...providerOptionsForClientTool(options),
     };
 
     if (!contract.execute) {
@@ -224,10 +222,7 @@ function asPlainRecord(value: unknown): Record<string, unknown> | undefined {
     : undefined;
 }
 
-function providerOptionsForClientTool(
-  options: AiSdkToolTransformOptions,
-  contract: ModelToolContract,
-): {
+function providerOptionsForClientTool(options: AiSdkToolTransformOptions): {
   providerOptions?: Record<string, Record<string, boolean>>;
 } {
   if (options.providerKind !== "anthropic") {
@@ -242,7 +237,6 @@ function providerOptionsForClientTool(
     providerOptions: {
       anthropic: {
         eagerInputStreaming: false,
-        ...(options.toolSearchEnabled && contract.deferLoading ? { deferLoading: true } : {}),
       },
     },
   };

@@ -1,5 +1,6 @@
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
+import { findOfficialMcpReservedHeaders } from "@zcode/shared";
 import type {
   McpOAuthConfig,
   McpServerConfig,
@@ -12,7 +13,7 @@ import { ZCODE_OFFICIAL_PLUGIN_MARKETPLACE } from "@zcode/contracts";
 import { ZCODE_PLUGIN_ID_ENV_KEY } from "@zcode/shared";
 import type { LoadedPlugin } from "./types.js";
 import { isNotFoundError, isPluginOptionValue, isRecord, resolveInside } from "./helpers.js";
-import { getUnsupportedMcpAuthError } from "../mcp/config-auth.js";
+import { buildOfficialProvenance, parseZCodeOfficialAuth } from "./mcp-official-auth.js";
 
 const SUPPORTED_MCP_TYPES = new Set(["stdio", "http", "sse"]);
 const TEMPLATE_PATTERN = /\$\{([^}]+)\}/g;
@@ -42,7 +43,10 @@ export function resolvePluginMcpServers(input: {
 
   for (const [name, server] of Object.entries(merged)) {
     try {
-      result[toNamespacedServerName(input.loaded, name)] = resolveMcpServerConfig(server, context);
+      result[toNamespacedServerName(input.loaded, name)] = resolveMcpServerConfig(server, context, {
+        mcpKey: name,
+        pluginId: input.loaded.id,
+      });
     } catch (error) {
       input.diagnostics.push({
         code:
@@ -169,7 +173,11 @@ function getUserConfigDefaults(manifest: PluginManifest): PluginOptionValues {
   return defaults;
 }
 
-function resolveMcpServerConfig(server: unknown, context: VariableContext): McpServerConfig {
+function resolveMcpServerConfig(
+  server: unknown,
+  context: VariableContext,
+  identity: { mcpKey: string; pluginId: string },
+): McpServerConfig {
   if (!isRecord(server)) throw new Error("MCP server config must be an object");
   const type = typeof server.type === "string" ? server.type : inferMcpType(server);
   if (!SUPPORTED_MCP_TYPES.has(type)) throw new Error(`Unsupported MCP transport: ${type}`);
@@ -179,11 +187,25 @@ function resolveMcpServerConfig(server: unknown, context: VariableContext): McpS
     kind: context.loaded.marketplace === ZCODE_OFFICIAL_PLUGIN_MARKETPLACE ? "builtin" : "plugin",
   };
 
-  const authError = getUnsupportedMcpAuthError(server);
-  if (authError) throw new Error(authError);
+  // zcode_official 允许 http 与 stdio，sse 出现即禁用该 MCP，不静默忽略——静默会让配置作者以为鉴权已生效。
+  //
+  // stdio 之所以能放开：请求由插件进程自己发出，身份头随每条出站协议消息的 _meta 下发
+  // （见 adapters/src/mcp/index.ts）。sse 没有对应通道，继续拒绝。
+  const officialAuth = parseZCodeOfficialAuth(server.auth, identity.mcpKey);
+  if (officialAuth && type !== "http" && type !== "stdio") {
+    throw new Error(
+      `MCP server ${identity.mcpKey}: ${officialAuth.type} auth requires type "http" or "stdio", got "${type}"`,
+    );
+  }
 
   if (type === "stdio") {
     const command = requireString(server.command, "stdio MCP server requires command");
+    // stdio 不走 OAuth 分支，声明 oauth 属无效配置；与 http 一样不做优先级裁决，直接禁用。
+    if (officialAuth && server.oauth !== undefined) {
+      throw new Error(
+        `MCP server ${identity.mcpKey}: ${officialAuth.type} auth cannot be combined with oauth`,
+      );
+    }
     const env = resolveStringRecord(
       {
         CLAUDE_PROJECT_DIR: context.workingDirectory,
@@ -214,29 +236,57 @@ function resolveMcpServerConfig(server: unknown, context: VariableContext): McpS
           ? resolveTemplate(server.cwd, context, { allowSensitive: false })
           : undefined,
       enabled: typeof server.enabled === "boolean" ? server.enabled : undefined,
-      // 修复原因：各 transport 分别重建配置曾漏传 alwaysLoad，导致插件常驻工具被延迟。
-      // 只接受布尔值并保留显式 false；未配置或非布尔值保持 undefined，不做真值转换。
-      alwaysLoad: typeof server.alwaysLoad === "boolean" ? server.alwaysLoad : undefined,
       env,
       source,
       timeoutMs: typeof server.timeoutMs === "number" ? server.timeoutMs : undefined,
+      ...(officialAuth
+        ? {
+            auth: officialAuth,
+            // provenance 由宿主生成；即便 .mcp.json 里写了 official 字段也会被此处覆盖。
+            official: buildOfficialProvenance(identity),
+          }
+        : {}),
     };
   }
 
   const url = requireString(server.url, `${type} MCP server requires url`);
   const headers = isRecord(server.headers)
-    ? resolveStringRecord(server.headers, context, {
-        allowSensitive: true,
-        omitEmptyOptionalUserConfig: true,
-      })
+    ? resolveStringRecord(server.headers, context, { allowSensitive: true })
     : undefined;
   const oauth = resolveMcpOAuthConfig(server.oauth, context);
+
+  if (officialAuth) {
+    // 第一阶段不做优先级裁决：两种鉴权同时声明属于配置错误，直接禁用。
+    if (oauth) {
+      throw new Error(
+        `MCP server ${identity.mcpKey}: ${officialAuth.type} auth cannot be combined with oauth`,
+      );
+    }
+    // 保留头只在官方鉴权路径下拦截。普通/第三方 MCP 静态携带 authorization 是既有合法用法，
+    // 全局拦截会造成回归。
+    const reserved = findOfficialMcpReservedHeaders(headers);
+    if (reserved.length > 0) {
+      throw new Error(
+        `MCP server ${identity.mcpKey}: static headers must not contain reserved header(s): ${reserved.join(", ")}`,
+      );
+    }
+    return {
+      type: "http",
+      url: resolveTemplate(url, context, { allowSensitive: false }),
+      enabled: typeof server.enabled === "boolean" ? server.enabled : undefined,
+      headers,
+      auth: officialAuth,
+      source,
+      // provenance 由宿主生成；即便 .mcp.json 里写了 official 字段也会被此处覆盖。
+      official: buildOfficialProvenance(identity),
+      timeoutMs: typeof server.timeoutMs === "number" ? server.timeoutMs : undefined,
+    };
+  }
 
   return {
     type,
     url: resolveTemplate(url, context, { allowSensitive: false }),
     enabled: typeof server.enabled === "boolean" ? server.enabled : undefined,
-    alwaysLoad: typeof server.alwaysLoad === "boolean" ? server.alwaysLoad : undefined,
     headers,
     oauth,
     source,
@@ -244,6 +294,9 @@ function resolveMcpServerConfig(server: unknown, context: VariableContext): McpS
   } as McpServerConfig;
 }
 
+/**
+ * 严格解析 `auth` 的实现已移到 mcp-official-auth.ts（mcp.ts 已到 max-lines 上限）。
+ */
 function resolveMcpOAuthConfig(
   value: unknown,
   context: VariableContext,
@@ -319,23 +372,11 @@ function requireString(value: unknown, message: string): string {
 function resolveStringRecord(
   record: Record<string, unknown>,
   context: VariableContext,
-  options: { allowSensitive: boolean; omitEmptyOptionalUserConfig?: boolean },
+  options: { allowSensitive: boolean },
 ): Record<string, string> {
   const result: Record<string, string> = {};
   for (const [key, value] of Object.entries(record)) {
-    if (typeof value !== "string") continue;
-    const resolved = resolveTemplate(value, context, options);
-    const option = value.match(/^\$\{user_config\.([^}]+)\}$/)?.[1];
-    // 空的可选 Authorization 若被当成静态鉴权，会误关闭普通 MCP 的 OAuth；
-    // 仅省略完整可选配置引用，保留静态空 header 和 stdio 空 env 的既有语义。
-    if (
-      options.omitEmptyOptionalUserConfig &&
-      option &&
-      !resolved.trim() &&
-      context.loaded.manifest.userConfig?.[option]?.required !== true
-    )
-      continue;
-    result[key] = resolved;
+    if (typeof value === "string") result[key] = resolveTemplate(value, context, options);
   }
   return result;
 }
@@ -380,13 +421,7 @@ function resolveTemplate(
         );
       }
       const configValue = context.options[key] ?? context.userConfigDefaults[key];
-      // 必填字符串的空白值仍是缺项，不能让空地址进入连接流程。
-      if (
-        configValue === undefined ||
-        (context.loaded.manifest.userConfig?.[key]?.required === true &&
-          typeof configValue === "string" &&
-          !configValue.trim())
-      ) {
+      if (configValue === undefined) {
         throw new PluginVariableError(`Missing plugin user_config value: ${key}`);
       }
       return String(configValue);
@@ -398,7 +433,8 @@ function resolveTemplate(
       return envValue;
     }
     if (options.allowSensitive && ENVIRONMENT_VARIABLE_NAME_PATTERN.test(name)) {
-      // 普通环境变量只在敏感 sink 解析，避免 secret 被展开到 args、URL 或其它可见字段。
+
+      // token。只在敏感 sink 解析，避免 secret 被展开到 args、URL 或其它可见字段。
       const envValue = context.env[name];
       if (envValue === undefined)
         throw new PluginVariableError(`Missing environment variable: ${name}`);

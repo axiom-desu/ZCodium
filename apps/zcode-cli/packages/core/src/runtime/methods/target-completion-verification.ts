@@ -1,4 +1,3 @@
-import { observeLocalOperation } from "../helpers/local-operation-diagnostics.js";
 import {
   SessionEventType,
   GOAL_COMPLETION_VERIFICATION_QUERY_SOURCE,
@@ -17,14 +16,16 @@ import type {
   SessionGoal,
   TraceContext,
 } from "../deps.js";
-import { prepareRuntimeProviderRequest, throwIfTurnAborted } from "../helpers/index.js";
+import { buildRuntimeProviderRequestMessages, throwIfTurnAborted } from "../helpers/index.js";
 import { projectMessagesForModelMediaPolicy } from "../helpers/media-budget.js";
 import type { AgentRuntimeInternal } from "../internal.js";
 import { isRuntimeAttachmentEntry, type RuntimeMessageEntry } from "../../agent/message-history.js";
+import { createRefreshRuntimeHeadersBeforeModelAttempt } from "./model-runtime-headers.js";
 import { resolveModelRequestSessionTypeFromTaskType } from "./model-request-session-type.js";
 import { createRuntimeModel } from "./runtime-model.js";
 import { isStartPlanBusyStreamRecoveryFailure } from "./streaming-recovery.js";
 import { recordModelUsageFact } from "./usage-observability.js";
+import { runTargetCompletionVerificationWithTelemetry } from "./target-completion-verification-telemetry.js";
 
 export interface TargetCompletionVerificationResult {
   target: SessionGoal;
@@ -84,12 +85,7 @@ export async function verifyActiveTargetCompletionForContinuation(
       verification,
     };
   };
-  return observeLocalOperation(
-    this.logger,
-    "goal_completion_verification",
-    execute,
-    input.abortSignal,
-  );
+  return runTargetCompletionVerificationWithTelemetry(this, input, execute);
 }
 
 async function verifyTargetCompletion(
@@ -134,18 +130,21 @@ async function verifyTargetCompletion(
     ),
     modelTraceContext,
   );
-  // Goal verifier 使用空工具目录：同一 exposure 决策会把引用降级为占位并隐藏公告，
-  // 不能绕过请求准备直接发送带 tool_reference 的历史。
-  const prepared = prepareRuntimeProviderRequest(this, {
-    entries: withoutTrailingPendingAssistantToolCallEntries(
-      this.messageHistory.borrowReadOnlyRuntimeEntries(),
-    ),
-    prompt: formatGoalCompletionVerificationPrompt(input.target),
-    tools: [],
+  const providerMessages = buildRuntimeProviderRequestMessages(this, {
+    entries: [
+      ...withoutTrailingPendingAssistantToolCallEntries(
+        this.messageHistory.borrowReadOnlyRuntimeEntries(),
+      ),
+      {
+        message: {
+          role: "user" as const,
+          content: formatGoalCompletionVerificationPrompt(input.target),
+        },
+      },
+    ],
     applyCacheControl: true,
     model,
-  });
-  const providerMessages = prepared.request.messages;
+  }).messages;
   // verifier 直接消费完整历史但曾绕过正常请求的媒体策略；只补 capability
   // 仍会让聚合超限失败进入 fail-open。请求前统一执行能力和预算投影。
   const messages = projectMessagesForModelMediaPolicy(
@@ -314,7 +313,7 @@ async function generateTargetCompletionVerificationText(
   input: {
     abortSignal?: AbortSignal;
     events: SessionEvent[];
-    messages: ReturnType<typeof prepareRuntimeProviderRequest>["request"]["messages"];
+    messages: ReturnType<typeof buildRuntimeProviderRequestMessages>["messages"];
     model: Model;
     traceContext: TraceContext;
   },
@@ -330,6 +329,11 @@ async function generateTargetCompletionVerificationText(
         },
         statusSink: this.createModelStatusSink(input.traceContext, input.events),
         traceContext: input.traceContext,
+        refreshRuntimeHeadersBeforeAttempt: createRefreshRuntimeHeadersBeforeModelAttempt(this, {
+          abortSignal: input.abortSignal,
+          model: input.model,
+          traceContext: input.traceContext,
+        }),
       };
       return await runWithModelInvocationContext(invocationContext, () =>
         input.model.generateText({

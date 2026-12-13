@@ -1,7 +1,6 @@
 import { realpath } from "node:fs/promises";
 import { homedir } from "node:os";
 import { basename, dirname, isAbsolute, join, normalize, relative, resolve, sep } from "node:path";
-import { ZCODE_USER_DATA_DIR_NAME } from "@zcode/shared";
 
 export interface ServerLayout {
   readonly dataBaseDir: string;
@@ -14,9 +13,7 @@ export interface ServerLayout {
   readonly componentsCacheDir: string;
   readonly stableBinDir: string;
   readonly statusFile: string;
-  readonly ingressTokenFile: string;
   readonly lockFile: string;
-  readonly updateLockFile: string;
   readonly controlEndpoint: string;
   readonly serviceDir: string;
   readonly uninstalledFile: string;
@@ -25,7 +22,7 @@ export interface ServerLayout {
 
 function getDefaultServerDataRoot(): string {
   const configured = process.env.ZCODE_DATA_BASE_DIR?.trim();
-  return join(configured || homedir(), ZCODE_USER_DATA_DIR_NAME, "server");
+  return join(configured || homedir(), ".zcode", "server");
 }
 
 export function resolveServerLayout(serverRoot = getDefaultServerDataRoot()): ServerLayout {
@@ -42,9 +39,7 @@ export function resolveServerLayout(serverRoot = getDefaultServerDataRoot()): Se
     componentsCacheDir: join(root, "cache", "components"),
     stableBinDir: join(root, "bin"),
     statusFile: join(runDir, "status.json"),
-    ingressTokenFile: join(runDir, "ingress-token"),
     lockFile: join(runDir, "server.lock"),
-    updateLockFile: join(runDir, "update.lock"),
     controlEndpoint:
       process.platform === "win32"
         ? `\\\\.\\pipe\\zcode-server-${stablePathId(root)}`
@@ -84,7 +79,7 @@ export async function resolveCanonicalServerLayout(
 
 function inferDataBaseDir(serverRoot: string): string {
   const parent = dirname(serverRoot);
-  if (basename(serverRoot) === "server" && basename(parent) === ZCODE_USER_DATA_DIR_NAME) {
+  if (basename(serverRoot) === "server" && basename(parent) === ".zcode") {
     return dirname(parent);
   }
   // 非标准的显式 server root 仍保持隔离，不向其父目录扩散 Agent/SQLite 数据。

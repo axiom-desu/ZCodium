@@ -1,4 +1,3 @@
-import { safeLogArgs } from "@zcode/shared";
 /**
  * 隐藏子命令 `__zcode-dwf-child <entry path>`：dynamic workflow 的沙箱子进程入口。
  *
@@ -9,7 +8,7 @@ import { safeLogArgs } from "@zcode/shared";
  * `run.ts` 在 parseArgs **之前**分派到这里。
  *
  * payload 不再走 argv（Windows 命令行上限
- * 32,767 字符），harness 写一份自包含的入口文件 `<cwd>/.zcodium/workflow-runs/<runId>.mjs`，argv
+ * 32,767 字符），harness 写一份自包含的入口文件 `<cwd>/.zcode/workflow-runs/<runId>.mjs`，argv
  * 末位只是它的路径。入口文件自带 childMain 与 payload，这里只 `import()` 它并把 CLI 进程的
  * vm/readline/stdio 注入它导出的 `start`——本模块因此**不再依赖 `@zcode/dynamic-workflow-runtime`**。
  * 堆上限的 best-effort `v8.setFlagsFromString` 也随 payload 挪进了入口文件。
@@ -66,7 +65,7 @@ export async function runDwfChildCommand(ctx: RunContext, argv: string[]): Promi
   } catch (error) {
     // stdout 是父进程的 NDJSON 通道，诊断只能走 stderr——harness 正是以子进程 stderr 归因
     // 「退出而未完成」的失败（harness.ts 的 child.on("close")）。
-    const message = JSON.stringify(safeLogArgs([error]));
+    const message = error instanceof Error ? error.message : String(error);
     ctx.stderr.write(`Workflow child failed: ${message}\n`);
     return 1;
   }

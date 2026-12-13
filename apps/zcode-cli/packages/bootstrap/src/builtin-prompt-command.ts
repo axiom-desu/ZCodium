@@ -1,61 +1,26 @@
 import { join } from "node:path";
-import {
-  BUILTIN_WORKFLOW_COMMAND_NAME,
-  expandBuiltinWorkflowCommandPrompt,
-} from "./builtin-workflow-command.js";
 
 const BUILTIN_PROMPT_COMMAND_PATTERN = /^\/([^\s]+)(?:\s+([\s\S]*))?$/;
-const INIT_COMMAND_NAME = "init";
 
 interface ResolveZCodeBuiltinPromptCommandOptions {
-  /**
-   * 动态工作流开关：只有显式 false 才禁止展开 `/workflow`。
-   * TUI 使用默认开启策略；headless 按本次 `--enable-workflow` 显式传入 true/false，默认 false。
-   * 关闭时返回 undefined；`workflow` 是保留名，自定义命令解析也不会展开它，原文作为普通 prompt
-   * 交给模型。这与命令目录隐藏该入口的规则一致。
-   */
-  dynamicWorkflowEnabled?: boolean;
   workingDirectory?: string;
 }
 
-interface ResolvedZCodeBuiltinPromptCommand {
-  /** 命中的内置命令名（`init` / `workflow`），调用方据此挂命令特有的副作用（如 onDemand 激活）。 */
-  name: string;
-  prompt: string;
-}
-
-export function resolveZCodeBuiltinPromptCommandInvocation(
+export function resolveZCodeBuiltinPromptCommand(
   input: string,
   options: ResolveZCodeBuiltinPromptCommandOptions = {},
-): ResolvedZCodeBuiltinPromptCommand | undefined {
+): string | undefined {
   const invocation = parseBuiltinPromptCommandInvocation(input);
-  if (!invocation) {
+  if (!invocation || invocation.name !== "init") {
     return undefined;
   }
 
-  if (invocation.name === INIT_COMMAND_NAME) {
-    const workingDirectory = options.workingDirectory ?? process.cwd();
-    return {
-      name: INIT_COMMAND_NAME,
-      prompt: buildInitAgentsPrompt({
-        args: invocation.args,
-        targetPath: join(workingDirectory, "AGENTS.md"),
-        workingDirectory,
-      }),
-    };
-  }
-
-  if (invocation.name === BUILTIN_WORKFLOW_COMMAND_NAME) {
-    if (options.dynamicWorkflowEnabled === false) {
-      return undefined;
-    }
-    return {
-      name: BUILTIN_WORKFLOW_COMMAND_NAME,
-      prompt: expandBuiltinWorkflowCommandPrompt(invocation.args),
-    };
-  }
-
-  return undefined;
+  const workingDirectory = options.workingDirectory ?? process.cwd();
+  return buildInitAgentsPrompt({
+    args: invocation.args,
+    targetPath: join(workingDirectory, "AGENTS.md"),
+    workingDirectory,
+  });
 }
 
 function parseBuiltinPromptCommandInvocation(input: string): { args: string; name: string } | null {
@@ -88,13 +53,13 @@ function buildInitAgentsPrompt(params: {
     "Target:",
     `- Workspace directory: ${params.workingDirectory}`,
     `- Instruction file: ${params.targetPath}`,
-    `- Existing hidden instruction candidates: ${join(params.workingDirectory, ".zcodium", "AGENTS.md")} and ${join(params.workingDirectory, ".agents", "AGENTS.md")}`,
+    `- Existing hidden instruction candidates: ${join(params.workingDirectory, ".zcode", "AGENTS.md")} and ${join(params.workingDirectory, ".agents", "AGENTS.md")}`,
     "- File name must be exactly AGENTS.md.",
-    "- This command targets the current workspace only. Do not write ~/.zcodium/AGENTS.md.",
+    "- This command targets the current workspace only. Do not write ~/.zcode/AGENTS.md.",
     additionalInstructions,
     "",
     "Process:",
-    "1. First check whether .zcodium/AGENTS.md or .agents/AGENTS.md exists in the workspace. If either exists, tell the user they already have an instructions file, mention the path found, and stop without creating a new AGENTS.md.",
+    "1. First check whether .zcode/AGENTS.md or .agents/AGENTS.md exists in the workspace. If either exists, tell the user they already have an instructions file, mention the path found, and stop without creating a new AGENTS.md.",
     "2. Inspect the repository before writing. Prefer Read, Glob, Grep, and safe Bash commands such as ls, find, git status, and package-manager script inspection.",
     "3. If AGENTS.md already exists, read it first and update it with Edit instead of replacing it wholesale.",
     "4. If AGENTS.md does not exist, create it at the workspace root.",

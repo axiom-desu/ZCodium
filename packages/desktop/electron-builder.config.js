@@ -1,17 +1,14 @@
 /* eslint-disable max-lines -- Electron Builder config keeps related packaging hooks together so build order stays explicit. */
-import { existsSync, readFileSync, writeFileSync } from "node:fs";
-import { cp, mkdir, readdir, rm, writeFile } from "node:fs/promises";
-import { execFile } from "node:child_process";
+import { cpSync, existsSync, mkdirSync, mkdtempSync, rmSync } from "node:fs";
+import { readdir, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { createRequire } from "node:module";
 import { runCommand, runCommandAndReadStdout } from "../../scripts/spawn-command.mjs";
 import { loadBuiltinProviderConfig } from "../../scripts/builtin-provider-config.mjs";
-import { validateBuiltinPluginAssets } from "../../scripts/builtin-plugin-assets.mjs";
-import { verifyBundledRemoteAssets } from "../../scripts/bundle-remote-assets.mjs";
 import { noticesFileName, stageElectronNotices } from "../../scripts/third-party-notices.mjs";
 import { resolveNativeSearchReleasePlan } from "../../scripts/native-search-tools-config.mjs";
 import { getBuildMetadata } from "./scripts/build-metadata.mjs";
-import { resolveRuntimeAssetsPlan } from "./scripts/runtime-assets-plan.mjs";
 import { collectRuntimeModuleClosureEntries } from "./scripts/runtime-dependency-closure.mjs";
 import {
   resolvePackagedNodePtyPrebuildPath,
@@ -23,7 +20,7 @@ import {
   resolveDesktopArtifactSuffix,
   resolveDesktopProductIdentity,
 } from "./scripts/desktop-product-identity.mjs";
-import { verifyDesktopCliAssets } from "./scripts/stage-desktop-cli-tui.mjs";
+import { verifyStagedKoffi } from "./scripts/koffi-package-assets.mjs";
 const ELECTRON_BUILDER_ARCH = {
   1: "x64",
   3: "arm64",
@@ -78,13 +75,6 @@ const desktopProductIdentity = resolveDesktopProductIdentity({
   ...process.env,
   ZCODE_ENV: builtinProviderConfig.environment,
 });
-// 随包 Rust 资产与 productName/appId 的 identity 同源：
-// `ZCODE_ENV=test` 也是 preview（ZCodium Rust），而 Main 会按该 flavor 默认选 Rust。
-// 旧实现只看 ZCODE_PREVIEW_IDENTITY，会让 test 后端的包缺 resources/rust 却默认走 Rust。
-// 见 packages/desktop/scripts/runtime-assets-plan.mjs。
-const runtimeAssetsPlan = resolveRuntimeAssetsPlan({
-  environment: builtinProviderConfig.environment,
-});
 const nativeSearchReleasePlan = resolveNativeSearchReleasePlan({
   platform: targetPlatform.os,
   arch: targetPlatform.arch,
@@ -111,6 +101,7 @@ const requireFromConfig = createRequire(import.meta.url);
 let nsisInstallSectionPatched = false;
 let nsisInstallSectionOriginalSource = null;
 let nsisInstallSectionPath = null;
+const desktopElectronVersion = requireFromConfig("./package.json").devDependencies.electron;
 const asarCliPath = resolve(
   dirname(requireFromConfig.resolve("@electron/asar/package.json")),
   "bin",
@@ -118,6 +109,15 @@ const asarCliPath = resolve(
 );
 const REQUIRED_ASAR_RUNTIME_MODULES = [
   "module-details-from-path",
+  "@opentelemetry/api-logs",
+  // Bugfix: telemetry 的 OTLP exporter 会在启动阶段加载 sdk-metrics。pnpm 开发态可从
+  // workspace 根目录解析，但 electron-builder 不会稳定复制这条 hoisted 依赖，导致安装包启动即崩溃。
+  // 将 sdk-metrics 作为闭包根注入，同时递归带齐它的 OpenTelemetry 运行时依赖。
+  "@opentelemetry/sdk-metrics",
+  // OTLP proto 导出链闭包根：递归带齐 otlp-transformer/protobufjs 及其子依赖，
+  // 否则 hoisted 布局漏 protobufjs 时已安装应用启动即报 Cannot find module 'protobufjs/minimal'。
+  "@opentelemetry/exporter-trace-otlp-proto",
+  "@opentelemetry/exporter-metrics-otlp-proto",
   "pngjs",
   // @zcode/services 的代理连通性探测会动态 require("undici") 取 ProxyAgent。
   // tsup 虽然把 services 代码并进了主/host 产物，但不会把这个运行时 require 的包内联进去，
@@ -138,9 +138,6 @@ const REQUIRED_ASAR_RUNTIME_MODULES = [
   // 要到 bundle 校验阶段才报「缺少运行时依赖 pend」。这里以 yauzl 作为闭包根注入，
   // 与 bundle.mjs 的校验名单保持一致，让递归依赖收集把 pend 一起补进产物。
   "yauzl",
-  // Bugfix: 飞书 SDK 被 desktop main/host 外置后，安装包运行时必须能从 app.asar 解析到它。
-  // 这里显式注入 scoped 包，避免开发态正常、生产包启动时才报 Cannot find module。
-  "@larksuiteoapi/node-sdk",
   // 生产态里 ssh2 虽然被打进 app.asar，但它的依赖链偶发被 electron-builder 漏拷。
   // 已出现线上报错 Cannot find module 'asn1'（Require stack: ssh2 keyParser）。
   // 这里把 ssh2 关键依赖链一起注入，避免远程 SSH 连接在已安装应用里因缺包直接失败。
@@ -167,7 +164,7 @@ const PACMAN_RUNTIME_DEPENDENCIES = [
   "xdg-utils",
 ];
 
-const WINDOWS_INSTALL_MANIFEST_NAME = ".zcodium-install-manifest";
+const WINDOWS_INSTALL_MANIFEST_NAME = ".zcode-install-manifest";
 
 async function writeWindowsInstallManifest(context) {
   if (context.electronPlatformName !== "win32") return;
@@ -203,29 +200,6 @@ function resolveElectronDownloadMirror(env = process.env) {
   }
 
   return DEFAULT_ELECTRON_MIRROR;
-}
-
-// 本地缺 rpmbuild / rpm / pacman 时只能打部分 Linux 格式；发布工作流不设置该变量，
-// 始终按完整列表出包。异常写法直接失败，避免静默少出产物被当成完整发布。
-function resolveLinuxTargets(env = process.env) {
-  const allowed = new Set(["AppImage", "deb", "rpm", "pacman"]);
-  const raw = env.ZCODE_DESKTOP_LINUX_TARGETS?.trim();
-  if (!raw) {
-    return ["AppImage", "deb", "rpm", "pacman"];
-  }
-  const targets = raw
-    .split(",")
-    .map((target) => target.trim())
-    .filter(Boolean);
-  if (targets.length === 0) {
-    throw new Error("ZCODE_DESKTOP_LINUX_TARGETS 不能为空");
-  }
-  for (const target of targets) {
-    if (!allowed.has(target)) {
-      throw new Error(`不支持的 Linux target: ${target}；可选值 ${[...allowed].join("/")}`);
-    }
-  }
-  return targets;
 }
 
 const commandStdoutMaxBuffer = 64 * 1024 * 1024;
@@ -271,20 +245,6 @@ function runAsarCommand(args) {
   });
 }
 
-function runAsarCommandAsync(args) {
-  return new Promise((resolveCommand, rejectCommand) => {
-    execFile(
-      process.execPath,
-      [asarCliPath, ...args],
-      { cwd: import.meta.dirname, env: process.env },
-      (error) => {
-        if (error) rejectCommand(error);
-        else resolveCommand();
-      },
-    );
-  });
-}
-
 function runAsarCommandAndReadStdout(args) {
   return runCommandAndReadStdout(process.execPath, [asarCliPath, ...args], {
     cwd: import.meta.dirname,
@@ -318,7 +278,7 @@ async function runTimedAsync(label, fn) {
 
 function resolveAppAsarPath(context) {
   if (context.electronPlatformName === "darwin") {
-    const appName = `${context.packager?.appInfo?.productFilename ?? "ZCodium"}.app`;
+    const appName = `${context.packager?.appInfo?.productFilename ?? "ZCode"}.app`;
     return resolve(context.appOutDir, appName, "Contents", "Resources", "app.asar");
   }
 
@@ -327,41 +287,11 @@ function resolveAppAsarPath(context) {
 
 function resolvePackagedResourcesDir(context) {
   if (context.electronPlatformName === "darwin") {
-    const appName = `${context.packager?.appInfo?.productFilename ?? "ZCodium"}.app`;
+    const appName = `${context.packager?.appInfo?.productFilename ?? "ZCode"}.app`;
     return resolve(context.appOutDir, appName, "Contents", "Resources");
   }
 
   return resolve(context.appOutDir, "resources");
-}
-
-/**
- * 把 app-update.yml 的 updaterCacheDirName 改写为按应用身份隔离的目录名。
- *
- * electron-builder 26 的 `AppInfo.updaterCacheDirName` 由 `metadata.name` 派生
- * （appInfo.js: `this.sanitizedName.toLowerCase() + "-updater"`），而本仓库的 desktop
- * package.json 名为 `@zcode/desktop`，因此默认值是从上游继承的 `@zcodedesktop-updater`——
- * 与官方 ZCode 共用同一个 ~/Library/Caches 目录，pending/ 下已下载的官方安装包会被当成
- * 本应用的更新。schema 里没有可覆盖该值的配置项，publish.updaterCacheDirName 会被忽略
- * （PublishManager 始终写入 appInfo 的值），所以只能在 afterPack 里改文件。
- *
- * afterPack 的执行顺序：PublishManager 的 handler 注册为 system、用户的 afterPack 注册为
- * user，AsyncEventEmitter 先跑 system 后跑 user，因此这里读到的是已写好的 app-update.yml。
- * 详见 .agents/specs/update-cache-isolation.md。
- */
-function rewriteUpdaterCacheDirName(context) {
-  const updateYmlPath = join(resolvePackagedResourcesDir(context), "app-update.yml");
-  if (!existsSync(updateYmlPath)) {
-    return;
-  }
-  const expected = `updaterCacheDirName: '${context.packager.appInfo.id}-updater'`;
-  const current = readFileSync(updateYmlPath, "utf8");
-  if (current.includes(expected)) {
-    return;
-  }
-  const next = /^updaterCacheDirName:.*$/m.test(current)
-    ? current.replace(/^updaterCacheDirName:.*$/m, expected)
-    : `${current.trimEnd()}\n${expected}\n`;
-  writeFileSync(updateYmlPath, next);
 }
 
 function normalizeAsarEntry(entry) {
@@ -408,35 +338,88 @@ function resolveMissingRuntimeModules(appAsarPath) {
   });
 }
 
-async function finalizePackagedAppAsar(context) {
+async function injectHoistedRuntimeModulesIntoAsar(context) {
   const appAsarPath = resolveAppAsarPath(context);
-  if (!existsSync(appAsarPath)) throw new Error(`打包产物缺少 app.asar: ${appAsarPath}`);
+  if (!existsSync(appAsarPath)) {
+    throw new Error(`打包产物缺少 app.asar: ${appAsarPath}`);
+  }
+
   const missingRuntimeModules = runTimedSync("afterPack:scan-missing-runtime-modules", () =>
     resolveMissingRuntimeModules(appAsarPath),
   );
+  if (missingRuntimeModules.length === 0) {
+    // 之前 afterPack 每次都完整 extract/pack app.asar，即使运行时依赖已经齐全也会重复重写。
+    // 这会把每次打包固定拉长十几秒到几十秒。先做缺失扫描，只有真的缺包才执行重写流程。
+    console.log("[afterPack] runtime modules already complete, skip app.asar rewrite");
+    return;
+  }
   console.log(`[afterPack] missing runtime modules count=${missingRuntimeModules.length}`);
-  await cleanupPackagedSourcemaps({
-    appAsarPath,
-    resourcesDir: resolvePackagedResourcesDir(context),
-    runAsarCommand: runAsarCommandAsync,
-    runTimedAsync,
-    prepareStaging: async (stagingDir) => {
-      if (missingRuntimeModules.length === 0) return false;
-      const stagingNodeModulesDir = resolve(stagingDir, "node_modules");
-      await mkdir(stagingNodeModulesDir, { recursive: true });
-      for (const { moduleName, sourceModulePath } of missingRuntimeModules) {
-        if (!sourceModulePath) throw new Error(`未找到运行时依赖 ${moduleName}`);
+
+  // CI 会把 TMPDIR 指到项目内 .tmp，GitLab get_sources/clean 可能在脚本启动前清掉该目录。
+  // afterPack 里重写 app.asar 同样依赖 mkdtempSync，必须自己兜底创建父目录，避免后续签名阶段只看到 .app 消失。
+  mkdirSync(tmpdir(), { recursive: true });
+  const stagingDir = mkdtempSync(resolve(tmpdir(), "zcode-app-asar-"));
+  try {
+    runTimedSync("afterPack:asar-extract", () =>
+      runAsarCommand(["extract", appAsarPath, stagingDir]),
+    );
+
+    const stagingNodeModulesDir = resolve(stagingDir, "node_modules");
+    mkdirSync(stagingNodeModulesDir, { recursive: true });
+
+    runTimedSync("afterPack:copy-runtime-modules", () => {
+      for (const runtimeModule of missingRuntimeModules) {
+        const { moduleName, sourceModulePath } = runtimeModule;
         const targetModulePath = resolve(stagingNodeModulesDir, moduleName);
-        await mkdir(dirname(targetModulePath), { recursive: true });
-        await rm(targetModulePath, { force: true, recursive: true });
-        await cp(sourceModulePath, targetModulePath, { recursive: true });
+
+        if (!sourceModulePath) {
+          throw new Error(
+            `未找到运行时依赖 ${moduleName}，已搜索: ${runtimeModuleLookupRoots
+              .map((lookupRoot) => resolve(lookupRoot, "node_modules", moduleName))
+              .join(", ")}`,
+          );
+        }
+
+        // pnpm hoisted 布局下，electron-builder 可能把主包打进 app.asar，
+        // 却漏掉它解析时还要去根 node_modules 找的运行时依赖。
+        // 之前 require-in-the-middle 漏过 module-details-from-path，这次 @fiahfy/icns 又漏了 pngjs，
+        // 最终都会在已安装应用里触发 Cannot find module 并让主进程启动直接崩溃。
+        // 这里按 package.json 递归补齐依赖闭包，避免每次只补一个缺失包、上线后再暴露下一个子依赖。
+        // 只靠 package.json 显式依赖、本包 node_modules 镜像、files include 都没让它稳定进 asar，
+        // 所以在 afterPack 阶段直接重写 app.asar，先把这些运行时包补进去，再交给后续签名和出包。
+        mkdirSync(dirname(targetModulePath), { recursive: true });
+        rmSync(targetModulePath, { force: true, recursive: true });
+        cpSync(sourceModulePath, targetModulePath, { recursive: true });
       }
-      return true;
-    },
-    replaceAppAsarFromStaging: ({ sourceDir, appAsarPath: targetAsarPath }) =>
+    });
+
+    await runTimedAsync("afterPack:asar-pack", () =>
+      replaceAppAsarFromStaging({
+        sourceDir: stagingDir,
+        appAsarPath,
+        targetPlatformKey: targetPlatform.key,
+        runAsarCommand,
+      }),
+    );
+  } finally {
+    rmSync(stagingDir, { force: true, recursive: true });
+  }
+}
+
+async function stripPackagedSourcemapReferences(context) {
+  // electron-builder 的 files 规则能排除 .map 文件，但无法删除 JS/CSS 末尾
+  // 指向 sourcemap 的注释；afterPack 注入运行时依赖后也可能重新带入第三方 sourceMappingURL。
+  // 这里统一清理 app.asar 与 unpacked/extraResources，保证最终发布包不暴露 sourcemap 路径入口。
+  await cleanupPackagedSourcemaps({
+    appAsarPath: resolveAppAsarPath(context),
+    resourcesDir: resolvePackagedResourcesDir(context),
+    runAsarCommand,
+    runTimedSync,
+    runTimedAsync,
+    replaceAppAsarFromStaging: ({ sourceDir, appAsarPath }) =>
       replaceAppAsarFromStaging({
         sourceDir,
-        appAsarPath: targetAsarPath,
+        appAsarPath,
         targetPlatformKey: targetPlatform.key,
         runAsarCommand,
       }),
@@ -475,7 +458,7 @@ export default {
     zcodeProductFlavor: desktopProductIdentity.flavor,
     homepage: "https://zcode.z.ai",
     author: {
-      name: "ZCodium",
+      name: "ZCode",
       email: "dev@zcode.z.ai",
     },
   },
@@ -517,14 +500,6 @@ export default {
     `node_modules/node-pty/prebuilds/${targetPlatform.key}/**`,
   ],
   beforePack: async (context) => {
-    await validateBuiltinPluginAssets(
-      resolve(import.meta.dirname, "bundled-agents", targetPlatform.key, "glm/packages"),
-      { platform: targetPlatform.os, arch: targetPlatform.arch },
-    );
-    await verifyBundledRemoteAssets(
-      resolve(import.meta.dirname, "bundled-remote-assets"),
-      context.packager.appInfo.version,
-    );
     runTimedSync("beforePack:restoreTargetNodePtyPrebuild", () =>
       restoreTargetNodePtyPrebuild({ desktopPackageRoot, targetPlatform }),
     );
@@ -564,14 +539,6 @@ export default {
     await stageElectronNotices(context.appOutDir, resources, framework.version);
   },
   afterPack: async (context) => {
-    await validateBuiltinPluginAssets(join(resolvePackagedResourcesDir(context), "glm/packages"), {
-      platform: targetPlatform.os,
-      arch: targetPlatform.arch,
-    });
-    await verifyBundledRemoteAssets(
-      join(resolvePackagedResourcesDir(context), "remote-assets"),
-      context.packager.appInfo.version,
-    );
     const actualWindowsTarget =
       context.electronPlatformName === "win32"
         ? resolveElectronBuilderWindowsTarget({
@@ -580,21 +547,18 @@ export default {
             configuredTargetPlatform: targetPlatform,
           })
         : null;
-    await runTimedAsync("afterPack:verifyDesktopCliAssets", () =>
-      verifyDesktopCliAssets({
-        glmDir: join(resolvePackagedResourcesDir(context), "glm"),
-        platformKey: targetPlatform.key,
-      }),
+    await runTimedAsync("afterPack:injectHoistedRuntimeModulesIntoAsar", () =>
+      injectHoistedRuntimeModulesIntoAsar(context),
     );
-    await runTimedAsync("afterPack:finalizePackagedAsar", () => finalizePackagedAppAsar(context));
+    await runTimedAsync("afterPack:stripPackagedSourcemapReferences", () =>
+      stripPackagedSourcemapReferences(context),
+    );
     runTimedSync("afterPack:assertPackagedNativeResourcePolicy", () =>
       assertPackagedNativeResourcePolicy(context),
     );
     runTimedSync("afterPack:assertPackagedNodePtyPrebuild", () =>
       assertPackagedNodePtyPrebuild(context),
     );
-    // 必须在 electron-builder 写完 app-update.yml 之后执行，见函数注释。
-    runTimedSync("afterPack:rewriteUpdaterCacheDirName", () => rewriteUpdaterCacheDirName(context));
     if (actualWindowsTarget) {
       await runTimedAsync("afterPack:writeWindowsInstallManifest", () =>
         writeWindowsInstallManifest(context),
@@ -602,10 +566,6 @@ export default {
     }
   },
   extraResources: [
-    { from: "bundled-remote-assets", to: "remote-assets" },
-    // 手机远控的移动端 web 产物（packages/web 的 mobile.html 多入口构建）。
-    // main 的 resolveMobileAppRoot 按 resourcesPath/web-remote 解析；dev 下回退仓库 dist。
-    { from: resolve(workspaceRoot, "packages/web/dist"), to: "web-remote" },
     { from: resolve(workspaceRoot, noticesFileName), to: noticesFileName },
     ...(targetPlatform.os === "darwin"
       ? [
@@ -642,11 +602,6 @@ export default {
             from: "build/icons/512x512.png",
             to: "icon_512x512.png",
           },
-          {
-            // Linux 窗口/任务栏图标保持满幅，不复用 macOS 已按 1024/824 补留白的 icon.png。
-            from: "build/icon_linux.png",
-            to: "icon_linux.png",
-          },
         ]
       : []),
     {
@@ -673,30 +628,6 @@ export default {
       to: "glm",
       filter: ["**/*", "!**/*.map"],
     },
-    {
-      // Builder 会无条件忽略 from 根下的 node_modules；直接以它为复制根，避免丢失 TUI 闭包。
-      from: `bundled-agents/${targetPlatform.key}/glm/node_modules`,
-      to: "glm/node_modules",
-      filter: ["**/*", "!**/*.map"],
-    },
-    // Rust CLI runtime，只在 Preview（ZCodium Rust）口味随包分发，落到 resources/rust。
-    // 生产口味不构建也不打包，继续只用上面的 glm/ JS bundle。
-    // 目录与 glm/ 平级但分开，保证两套 runtime 的启停与回退互不影响。
-    ...(runtimeAssetsPlan.includeRustCliRuntime
-      ? [
-          {
-            from: `bundled-agents/${targetPlatform.key}/rust`,
-            to: "rust",
-            filter: ["**/*"],
-          },
-          {
-            // 新增 Rust 许可材料独立随包；不因旧 npm notices 生成受阻而漏掉原始快照。
-            from: resolve(workspaceRoot, "third-party/rust-tui"),
-            to: "licenses/rust-tui",
-            filter: ["sources.json", "snapshots/**", "README.md"],
-          },
-        ]
-      : []),
     {
       // agent shell 之前完全依赖宿主系统 PATH，GUI 启动时经常拿不到用户自己装的 rg。
       // 这里把 ripgrep 作为桌面端内置 runtime tool 打进 resources/tools，
@@ -761,7 +692,7 @@ export default {
     artifactName: buildDesktopArtifactName("win"),
   },
   linux: {
-    target: resolveLinuxTargets(process.env),
+    target: ["AppImage", "deb", "rpm", "pacman"],
     artifactName: buildDesktopArtifactName("linux"),
     // desktop 包名是 scoped package（@zcode/desktop），electron-builder 默认会把
     // Linux executable/Icon 推成 @zcodedesktop。部分桌面环境无法按这个 icon name 命中
@@ -769,7 +700,7 @@ export default {
     // 与 /usr/share/icons/hicolor/*/apps/zcode.png 保持一致。
     executableName: desktopProductIdentity.linuxExecutableName,
     category: "Development",
-    maintainer: "MoyaMryia <MryiaMoya@outlook.com>",
+    maintainer: "ZCode <dev@zcode.z.ai>",
   },
   deb: {
     // 生产版与 Preview 必须是两个 dpkg package；只改可执行名仍会让安装器把另一版本当成升级替换。

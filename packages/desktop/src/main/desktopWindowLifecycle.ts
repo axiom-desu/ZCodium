@@ -3,18 +3,16 @@ import { randomUUID } from "node:crypto";
 import { app, BrowserWindow, Menu, MessageChannelMain } from "electron";
 import type { UtilityProcess as ElectronUtilityProcess } from "electron";
 import { HostMessageTypes, InternalChannels, PlatformChannels, type Locale } from "@zcode/shared";
+import { scheduleArmsBrowserPerfLoadNudge } from "./armsBrowserPerfLoadNudge.js";
 import { createBrowserWindow } from "./desktopWindowChrome.js";
 import type { HostInitMessage, WindowBootstrapOptions } from "./desktopHostProcess.js";
 import type { StartupWorkspaceWarmupTarget } from "./startupWorkspace.js";
 import { handleDarwinWindowCloseRequest } from "./desktopDarwinCloseBehavior.js";
-import { applyDesktopTrayUnreadBadge } from "./desktopTray.js";
 import {
-  createWindowsTaskbarOverlayApplier,
-  maxWindowUnreadCounts,
   parseWindowUnreadCount,
-  syncUnreadBadgeForPlatform,
+  sumWindowUnreadCounts,
+  syncAppUnreadBadge,
 } from "./unreadBadge.js";
-import { createTaskbarNumberImage } from "./windowsTaskbarBadge.js";
 import { attachDesktopWindowSizePersistence, type DesktopWindowSize } from "./desktopWindowSize.js";
 import {
   registerMainApplicationWindow,
@@ -48,6 +46,7 @@ export function createWindow(options: {
   bootstrap?: WindowBootstrapOptions;
   agentWarmupTargets?: readonly StartupWorkspaceWarmupTarget[];
   agentSpawnFallbackCwd: string;
+  deviceMid: string;
   initialDesktopZoomLevel?: number;
   initialWindowSize?: DesktopWindowSize;
   currentApplicationLocale?: () => Locale;
@@ -58,6 +57,14 @@ export function createWindow(options: {
   runtimeProcessEnvFallbackPatch: Record<string, string>;
   /** 仅供启动门禁和测试注入；超过该时间必须 fail-open 创建 Local Host。 */
   runtimeProcessEnvWaitTimeoutMs?: number;
+  /**
+   * 首个 Local Host 创建前的有界灰度裁决门。
+   *
+   * 缺省（undefined）时完全不触发 await，dom-ready handler 同步执行——保证既有调用方
+   * 与测试零回归。仅 desktop main 注入：在 spawnLocalHost 之前等待一次 rollout 裁决，
+   * 避免冷启动快照 { enabled:false } 被烤进首 Host env 后无法被异步成功结果覆盖。
+   */
+  awaitFirstHostSpawnDecision?: () => Promise<void>;
   /** Local Host map insertion completed; presentation facts can now be replayed safely. */
   onHostProcessReady?: (windowKey: number) => void;
   resolveBrowserViewOwner?: Parameters<typeof createBrowserWindow>[0]["resolveBrowserViewOwner"];
@@ -73,6 +80,7 @@ export function createWindow(options: {
       unavailableWorkspacePath: options.bootstrap?.unavailableWorkspacePath,
     },
     logger: options.logger,
+    deviceMid: options.deviceMid,
     initialDesktopZoomLevel: options.initialDesktopZoomLevel,
     initialWindowSize: options.initialWindowSize,
     currentApplicationLocale: options.currentApplicationLocale,
@@ -108,9 +116,12 @@ export function createWindow(options: {
   }
 
   const wcId = win.webContents.id;
+  const browserWindowId = win.id;
+  // 资源遥测据此把主窗口 renderer 归 renderer_main；辅助窗口与 DevTools 归 chromium_other。
   registerMainApplicationWindow(wcId);
   let domReadyGeneration = 0;
   let cancelRuntimeProcessEnvWait: (() => void) | null = null;
+  scheduleArmsBrowserPerfLoadNudge(win.webContents);
   win.webContents.on("dom-ready", async () => {
     cancelRuntimeProcessEnvWait?.();
     cancelRuntimeProcessEnvWait = null;
@@ -167,6 +178,13 @@ export function createWindow(options: {
       options.disposeHostProcess(oldChild, `${label}:reload`, 150);
     }
 
+    // 首个 Local Host 创建前的有界灰度裁决门。用 `if` 守卫而非 `await cb?.()`——
+    // cb 缺省时不触发任何 await，async handler 同步跑完，保证既有调用方与测试零回归。
+    // 仅在需要 spawn 新 Host 的路径上等待（reattach 早退路径已在上方 return，不触发）。
+    if (options.awaitFirstHostSpawnDecision) {
+      await options.awaitFirstHostSpawnDecision();
+    }
+
     const spawnLocalHost = (runtimeProcessEnvPatch: Record<string, string>) => {
       if (currentDomReadyGeneration !== domReadyGeneration || win.isDestroyed()) {
         return;
@@ -174,6 +192,7 @@ export function createWindow(options: {
       const primaryWarmupTarget = options.agentWarmupTargets?.[0];
       const child = options.spawnHostProcess(win, label, {
         type: HostMessageTypes.InitLocal,
+        deviceMid: options.deviceMid,
         workspacePath: primaryWarmupTarget?.workspacePath,
         workspaceIdentity: primaryWarmupTarget?.workspaceIdentity,
         ...(options.agentWarmupTargets && options.agentWarmupTargets.length > 0
@@ -295,25 +314,14 @@ export function focusWorkspaceInExistingWindow(
   return { activated: false };
 }
 
-// Main 只装配窗口与数字图，不保存任务事实；数字统一居中于 Shell 的 overlay 槽位。
-const applyWindowsTaskbarOverlay = createWindowsTaskbarOverlayApplier({
-  getAllWindows: () => BrowserWindow.getAllWindows(),
-  // 数量同时进入可见 bitmap 与无障碍 description，不能只保留红点。
-  createBadgeImage: createTaskbarNumberImage,
-});
-
 export function syncApplicationUnreadBadge(windowUnreadCountMap: Map<number, number>) {
-  const totalUnreadCount = maxWindowUnreadCounts(windowUnreadCountMap);
-  syncUnreadBadgeForPlatform({
+  syncAppUnreadBadge({
     platform: process.platform,
-    totalUnreadCount,
+    totalUnreadCount: sumWindowUnreadCounts(windowUnreadCountMap),
     setBadgeCount: (count) => {
       app.setBadgeCount(count);
     },
-    applyOverlay: applyWindowsTaskbarOverlay,
   });
-  // 托盘角标：Windows 托盘右上角红点（macOS 无托盘，由 Dock 角标承担）。
-  applyDesktopTrayUnreadBadge(totalUnreadCount);
 }
 
 export function handleWindowUnreadCountSync(

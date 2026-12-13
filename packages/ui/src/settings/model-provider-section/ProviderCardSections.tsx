@@ -1,7 +1,6 @@
 /* eslint-disable max-lines -- 模型供应商卡片仍在迁移期集中维护多个紧耦合区块，后续拆分时再移除。 */
 import {
   useCallback,
-  useMemo,
   useRef,
   useState,
   type KeyboardEvent as ReactKeyboardEvent,
@@ -14,27 +13,16 @@ import type {
 } from "@/lib/providerSettingsFormTypes.js";
 import type { ModelConnectivityResult } from "@zcode/shared";
 import type { ProviderApiType } from "@zcode/provider";
-import { isApiKeyAccess } from "@zcode/provider";
-import type { ProviderModelCatalogMetadata, ProviderModelCatalogResult } from "@zcode/services";
 import {
   TID_MODEL_PROVIDER_ADD_MODEL_BUTTON,
   TID_MODEL_PROVIDER_BASE_URL_INPUT,
-  TID_MODEL_PROVIDER_FETCH_MODELS_BUTTON,
   TID_MODEL_PROVIDER_MODEL_DELETE_BUTTON,
   TID_MODEL_PROVIDER_MODEL_INPUT,
   TID_MODEL_PROVIDER_NAME_EDIT_BUTTON,
   TID_MODEL_PROVIDER_NAME_INPUT,
   testId,
 } from "@zcode/shared";
-import {
-  InfoIcon,
-  LockKeyholeIcon,
-  Plus,
-  Pencil,
-  Trash2,
-  MoreHorizontal,
-  ListIcon,
-} from "lucide-react";
+import { InfoIcon, LockKeyholeIcon, Plus, Pencil, Trash2, MoreHorizontal } from "lucide-react";
 import { Button } from "@/components/ui/button.js";
 import { Input } from "@/components/ui/input.js";
 import {
@@ -46,7 +34,6 @@ import {
 } from "@/components/ui/dropdown-menu.js";
 import { useZCodeIntl } from "@/i18n/IntlProvider.js";
 import { useServices } from "@/hooks/useServices.js";
-import { logger } from "@/logger.js";
 import { TECHNICAL_INPUT_ATTRIBUTES } from "@/lib/technicalInputAttributes.js";
 import { ApiKeyInput } from "./ApiKeyInput.js";
 import { ModelRowInput } from "./ProviderFormControls.js";
@@ -61,12 +48,6 @@ import { SortableProviderModelList } from "@/settings/model-provider-section/Sor
 import { useProviderModelDraft } from "@/settings/model-provider-section/useProviderModelDraft.js";
 import { ProviderLogo } from "@/settings/model-provider-section/ProviderLogo.js";
 import type { ProviderConfigObject } from "@zcode/provider";
-import { ProviderModelCatalogDialog } from "@/settings/model-provider-section/ProviderModelCatalogDialog.js";
-import {
-  resolveModelCatalogItems,
-  summarizeCatalogAddResults,
-  type ProviderModelCatalogItem,
-} from "@/settings/model-provider-section/providerModelCatalogSelection.js";
 
 export { formatModelContextWindowLabel } from "@/lib/tokenNumberFormat.js";
 export {
@@ -362,38 +343,11 @@ function createEmptyModel(): ProviderSettingsFormModel {
   };
 }
 
-/**
- * 把目录探测到的上限写进草稿。
- *
- * 只填 properties.contextWindow 与 optionSpecs.maxOutputTokens.max 这两个**有明确来源**的字段：
- * 不用 displayName 覆盖模型 ID，也不从模型名推断视觉/工具能力——推断错了会让用户按错误上限
- * 裁剪上下文，或把不支持的能力发出去。
- */
-function withCatalogMetadata(
-  metadata: ProviderModelCatalogMetadata | undefined,
-): Pick<ProviderSettingsFormModel, "config"> | Record<string, never> {
-  if (!metadata) return {};
-  const { contextWindow, maxOutputTokens } = metadata;
-  if (contextWindow === undefined && maxOutputTokens === undefined) return {};
-  return {
-    config: {
-      properties: {
-        supportsToolCall: true,
-        ...(contextWindow === undefined ? {} : { contextWindow }),
-      },
-      ...(maxOutputTokens === undefined
-        ? {}
-        : { optionSpecs: { maxOutputTokens: { max: maxOutputTokens } } }),
-    },
-  };
-}
-
 export function ProviderModelsSection({
   providerId,
   providerName,
   providerEnabled = true,
   providerAccess,
-  apiFormat,
   models,
   onTestModel,
   onModelCommit,
@@ -401,15 +355,12 @@ export function ProviderModelsSection({
   onDeleteModel,
   onAddModel,
   onReorderModelIds,
-  onFetchModels,
   settingsRevision = 0,
 }: {
   providerId: string;
   providerName?: string;
   providerEnabled?: boolean;
   providerAccess?: ProviderConfigObject["access"];
-  /** 用于判断该格式是否支持目录读取；少数原生端点不提供 models.list。 */
-  apiFormat?: ProviderApiType;
   models: ProviderSettingsFormModel[];
   onTestModel?: (model: string) => Promise<ModelConnectivityResult>;
   onModelCommit: (
@@ -421,8 +372,6 @@ export function ProviderModelsSection({
   onModelEnabledChange?: (modelId: string, enabled: boolean) => void | Promise<void>;
   onAddModel: (model: ProviderSettingsFormModel) => void | Promise<void>;
   onReorderModelIds?: (modelIds: string[]) => void;
-  /** 仅 API Key 型 Provider 装配；账号型模型的来源是权益接口，不读 /models。 */
-  onFetchModels?: () => Promise<ProviderModelCatalogResult>;
   settingsRevision?: number;
 }) {
   const { intl } = useZCodeIntl();
@@ -441,110 +390,6 @@ export function ProviderModelsSection({
     | "reasoningLevelMap"
     | null
   >(null);
-  const [catalogDialogOpen, setCatalogDialogOpen] = useState(false);
-  const [catalogLoading, setCatalogLoading] = useState(false);
-  const [catalogSaving, setCatalogSaving] = useState(false);
-  const [catalogError, setCatalogError] = useState<string | null>(null);
-  // 与 catalogError 分开：这是"可能失败"的预防性提示，不是失败结果。
-  const [catalogHint, setCatalogHint] = useState<string | null>(null);
-  const [catalogItems, setCatalogItems] = useState<readonly ProviderModelCatalogItem[]>([]);
-  // 端点显式返回的能力/上限；仅用于预填草稿，不参与身份或规则判定。
-  const [catalogMetadata, setCatalogMetadata] = useState<
-    Readonly<Record<string, ProviderModelCatalogMetadata>>
-  >({});
-  const catalogRequestRef = useRef(0);
-  const existingModelIds = useMemo(() => models.map((model) => model.modelId), [models]);
-
-  const resolveCatalogFailureMessage = useCallback(
-    (result: Extract<ProviderModelCatalogResult, { success: false }>): string => {
-      const localizedReason = intl.formatMessage({
-        id: `settings.modelProvider.modelCatalog.reason.${result.error.code}`,
-      });
-      return intl.formatMessage(
-        { id: "settings.modelProvider.modelCatalog.failed" },
-        { reason: localizedReason || result.error.message },
-      );
-    },
-    [intl],
-  );
-
-  const openCatalogDialog = useCallback(async () => {
-    if (!onFetchModels) return;
-    // Gemini 原生端点（generativelanguage 系）不实现 models.list，请求必然 404。
-    // 不禁用按钮：照常尝试，但先给出"可能失败"的提示，用户仍可自己粘贴模型 ID。
-    if (apiFormat === "google-generative-ai") {
-      setCatalogHint(
-        intl.formatMessage({ id: "settings.modelProvider.modelCatalog.mayNotBeSupported" }),
-      );
-    } else {
-      setCatalogHint(null);
-    }
-    const requestId = catalogRequestRef.current + 1;
-    catalogRequestRef.current = requestId;
-    setCatalogDialogOpen(true);
-    setCatalogLoading(true);
-    setCatalogError(null);
-    try {
-      const result = await onFetchModels();
-      // 连续触发时只有最后一次请求可以写状态，旧响应不能覆盖新弹窗内容。
-      if (requestId !== catalogRequestRef.current) return;
-      if (result.success) {
-        setCatalogItems(resolveModelCatalogItems(result.modelIds, existingModelIds));
-        setCatalogMetadata(result.metadata ?? {});
-        return;
-      }
-      setCatalogItems([]);
-      setCatalogMetadata({});
-      setCatalogError(resolveCatalogFailureMessage(result));
-    } catch (error) {
-      if (requestId !== catalogRequestRef.current) return;
-      setCatalogItems([]);
-      setCatalogMetadata({});
-      setCatalogError(error instanceof Error ? error.message : String(error));
-    } finally {
-      if (requestId === catalogRequestRef.current) {
-        setCatalogLoading(false);
-      }
-    }
-  }, [existingModelIds, onFetchModels, resolveCatalogFailureMessage]);
-
-  const confirmCatalogSelection = useCallback(
-    async (modelIds: readonly string[]) => {
-      if (modelIds.length === 0) return;
-      setCatalogSaving(true);
-      setCatalogError(null);
-      const results: boolean[] = [];
-      // 逐条串行走既有 addPersonalModel：每条都是一次独立的 Provider 操作，
-      // 并发会把同一 Provider 的保存队列竞争暴露给用户。
-      for (const modelId of modelIds) {
-        try {
-          await onAddModel({
-            ...createEmptyModel(),
-            modelId,
-            ...withCatalogMetadata(catalogMetadata[modelId]),
-          });
-          results.push(true);
-        } catch (error) {
-          logger.warn("[ModelProviderSection] 添加目录模型失败", { providerId, modelId, error });
-          results.push(false);
-        }
-      }
-      const { added, failed } = summarizeCatalogAddResults(results);
-      setCatalogSaving(false);
-      if (failed > 0) {
-        setCatalogError(
-          intl.formatMessage(
-            { id: "settings.modelProvider.modelCatalog.partialFailure" },
-            { added, failed },
-          ),
-        );
-        return;
-      }
-      setCatalogDialogOpen(false);
-    },
-    [catalogMetadata, intl, onAddModel, providerId],
-  );
-
   const resolveAddModelConfig = useCallback(
     (modelId: string) => providerSettingsService.resolveModelConfig({ providerId, modelId }),
     [providerId, providerSettingsService],
@@ -625,45 +470,18 @@ export function ProviderModelsSection({
         <span className="text-ui-base text-foreground-subtle">
           {intl.formatMessage({ id: "settings.modelProvider.models" })}
         </span>
-        <div className="flex flex-wrap items-center gap-2">
-          {onFetchModels && isApiKeyAccess(providerAccess) ? (
-            <Button
-              type="button"
-              variant="secondary"
-              size="default"
-              className="rounded-lg"
-              data-testid={TID_MODEL_PROVIDER_FETCH_MODELS_BUTTON}
-              disabled={catalogLoading}
-              onClick={() => void openCatalogDialog()}
-            >
-              <ListIcon data-icon="inline-start" aria-hidden="true" />
-              {intl.formatMessage({ id: "settings.modelProvider.fetchModels" })}
-            </Button>
-          ) : null}
-          <Button
-            type="button"
-            variant="secondary"
-            size="default"
-            className="rounded-lg"
-            data-testid={TID_MODEL_PROVIDER_ADD_MODEL_BUTTON}
-            onClick={openAddDialog}
-          >
-            <Plus data-icon="inline-start" aria-hidden="true" />
-            {intl.formatMessage({ id: "settings.modelProvider.addModel" })}
-          </Button>
-        </div>
+        <Button
+          type="button"
+          variant="secondary"
+          size="default"
+          className="rounded-lg"
+          data-testid={TID_MODEL_PROVIDER_ADD_MODEL_BUTTON}
+          onClick={openAddDialog}
+        >
+          <Plus data-icon="inline-start" aria-hidden="true" />
+          {intl.formatMessage({ id: "settings.modelProvider.addModel" })}
+        </Button>
       </div>
-      <ProviderModelCatalogDialog
-        open={catalogDialogOpen}
-        providerName={providerName ?? providerId}
-        items={catalogItems}
-        loading={catalogLoading}
-        saving={catalogSaving}
-        hintMessage={catalogHint}
-        errorMessage={catalogError}
-        onOpenChange={setCatalogDialogOpen}
-        onConfirm={(modelIds) => confirmCatalogSelection(modelIds)}
-      />
       {models.length > 0 ? (
         <div className="overflow-hidden rounded-lg border border-input-border bg-input">
           <SortableProviderModelList

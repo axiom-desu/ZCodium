@@ -1,8 +1,11 @@
 import { extractDisallowedToolsArgs, parseGlobalArgs } from "./arguments.js";
 
+const MAX_BUFFERED_CHARACTERS = 64 * 1024;
+
 interface TuiStderrInterceptor {
+  readonly bufferedOutput: string;
   readonly passthrough: NodeJS.WriteStream;
-  restore(): void;
+  restore(options?: { flush?: boolean }): void;
 }
 
 export function isTuiInvocation(argv: readonly string[]): boolean {
@@ -29,6 +32,7 @@ export function isTuiInvocation(argv: readonly string[]): boolean {
 
 export function interceptTuiStderr(stderr: NodeJS.WriteStream): TuiStderrInterceptor {
   const originalWrite = stderr.write;
+  let bufferedOutput = "";
   let restored = false;
   const passthrough = Object.create(stderr) as NodeJS.WriteStream;
   type WriteCallback = (err?: Error | null) => void;
@@ -54,7 +58,11 @@ export function interceptTuiStderr(stderr: NodeJS.WriteStream): TuiStderrInterce
   // TUI owns the full terminal. Raw stderr emitted during startup, including
   // Node runtime warnings from static imports, corrupts the screen.
   stderr.write = ((chunk, encodingOrCallback, callback) => {
-    // 该旁路没有业务消费者，不能把第三方 stderr 原文作为隐私诊断缓存。
+    const encoding = typeof encodingOrCallback === "string" ? encodingOrCallback : undefined;
+    bufferedOutput = (bufferedOutput + stringifyChunk(chunk, encoding)).slice(
+      -MAX_BUFFERED_CHARACTERS,
+    );
+
     const writeCallback = typeof encodingOrCallback === "function" ? encodingOrCallback : callback;
     if (writeCallback) queueMicrotask(() => writeCallback());
 
@@ -62,11 +70,22 @@ export function interceptTuiStderr(stderr: NodeJS.WriteStream): TuiStderrInterce
   }) as NodeJS.WriteStream["write"];
 
   return {
+    get bufferedOutput() {
+      return bufferedOutput;
+    },
     passthrough,
-    restore() {
+    restore(options = {}) {
       if (restored) return;
       restored = true;
       stderr.write = originalWrite;
+
+      if (options.flush === true && bufferedOutput.length > 0) {
+        originalWrite.call(stderr, bufferedOutput);
+      }
     },
   };
+}
+
+function stringifyChunk(chunk: string | Uint8Array, encoding?: BufferEncoding): string {
+  return typeof chunk === "string" ? chunk : Buffer.from(chunk).toString(encoding);
 }

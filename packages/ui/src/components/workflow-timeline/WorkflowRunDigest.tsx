@@ -10,10 +10,7 @@ import type { WorkflowRunState } from "@zcode/shared/zcode-protocol-v4";
 import { cn } from "@/components/lib/utils.js";
 import { Button } from "@/components/ui/button.js";
 import { ControlHintTooltip } from "@/ControlHintTooltip.js";
-import {
-  hasWorkflowGraphContent,
-  type WorkflowCausalityGraphData,
-} from "@/components/workflow-graph/types.js";
+import type { WorkflowCausalityGraphData } from "@/components/workflow-graph/types.js";
 import { useZCodeIntl } from "@/i18n/IntlProvider.js";
 import type { WorkflowRunCardSummary } from "@/ToolCallBlocks/fileSummaryTypes.js";
 import { buildWorkflowTimeline, type TimelinePill } from "./timeline-model.js";
@@ -30,7 +27,6 @@ import {
   type WorkflowRunSettingsHost,
 } from "./WorkflowRunSettingsPopover.js";
 import { timelineHeight, WorkflowTimeline } from "./WorkflowTimeline.js";
-import { WorkflowTruncatedNotice } from "./WorkflowTruncatedNotice.js";
 
 /** 下方运行卡默认展开，无箭头但仍可收起；状态由标题表达。 */
 export interface WorkflowRunDigestProps {
@@ -98,10 +94,9 @@ export function WorkflowRunDigest({
   const [expanded, setExpanded] = useState(true);
 
   // 阶段线只在有活投影且有图时画：没有投影的图全是 pending 灯，会把一条已完成的 run 画成没跑过。
-  // 纯留白的阶段/留白表已足够画站，不能用零 step 隐藏它。
   const model = useMemo(
     () =>
-      hasWorkflowGraphContent(graph) && run !== undefined
+      graph !== undefined && graph.steps.length > 0 && run !== undefined
         ? buildWorkflowTimeline(graph, run)
         : undefined,
     [graph, run],
@@ -263,12 +258,7 @@ export function WorkflowRunDigest({
           />
         </div>
       )}
-      {/* 时间线下的那一句「仅展示 n/m 步的详情」：表头的计数已经是真实步数，这一行只说
-          停在界上的是**详情**。收起态也在——它解释的是上面那些数，不是药丸。
-          没有轨道的卡（行窗口里翻不到发起行）按规范是**单行**，也没有任何计数可供限定，
-          这一句跟着一起缺席。 */}
-      {hasRail ? <WorkflowTruncatedNotice run={run} testId="workflow-digest-truncated" /> : null}
-      {/* 产物条（追记「产物药丸」）：run 的交付物，收起与展开态都在——它是收据上最有用的一行。 */}
+      {/* 产物条：run 的交付物，收起与展开态都在——它是收据上最有用的一行。 */}
       {run?.artifacts !== undefined && run.artifacts.length > 0 ? (
         <WorkflowArtifactStrip
           artifacts={run.artifacts}

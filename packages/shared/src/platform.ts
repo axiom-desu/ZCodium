@@ -1,12 +1,10 @@
-import type { RendererHeapSample } from "./validation.js";
-/* eslint-disable max-lines -- 跨端 platform contract 集中声明 renderer 能力；原生操作与 browser lifecycle 必须保持 desktop/web 类型合同，本 MR 不拆分平台边界。 */
+/* eslint-disable max-lines -- 跨端 platform contract 集中声明 renderer 能力；OAuth 与 browser lifecycle 必须保持 desktop/web 类型合同，本 MR 不拆分平台边界。 */
 import type {
   DockerConnectOptions,
   RemoteTarget,
   SSHConnectOptions,
   WSLConnectOptions,
 } from "./remoteTarget.js";
-import type { PluginSandboxPlatformPort } from "./mcp-apps/contract.js";
 import type {
   LoadCliMcpFromUserDirectoryRequest,
   LoadCliMcpFromUserDirectoryResult,
@@ -14,21 +12,20 @@ import type {
   MigrateLegacyCommonMcpResult,
   SaveCliMcpToUserDirectoryRequest,
 } from "./mcp.js";
+import type { OAuthStateRegistration } from "./oauth.js";
 import type { AppSettings, Locale } from "./protocol.js";
+import type { ArmsCustomEventPayload, RendererTelemetryEventPayload } from "./telemetry.js";
+import type {
+  RendererActionTraceBatchV1,
+  RendererActionTraceConfigV1,
+} from "./rendererActionTrace.js";
+import type { RendererHeapSample } from "./validation.js";
 import type {
   CuaAccessibilitySettingsResult,
-  CuaPermissionRequestResult,
   OpenCuaPermissionOnboardingOptions,
   PrepareCuaHelperPermissionDragResult,
 } from "./cuaAccessibilitySettings.js";
 import type { BrowserViewportSize } from "./browser-use/command-metadata.js";
-import type {
-  WebRemoteControlResetPairingRequest,
-  WebRemoteControlStartRequest,
-  WebRemoteControlStatusSnapshot,
-  WebRemoteControlTaskSync,
-  WebRemoteControlWorkspaceSync,
-} from "./webRemoteControl/index.js";
 import type {
   PostUpdateReleaseNotesPayload,
   UpdateCheckResultPayload,
@@ -40,18 +37,9 @@ export type {
   UpdateStatePayload,
 } from "./update.js";
 
-/**
- * 当前生效的 ZCode Built-in Provider Config 物化副本信息。
- * path 为 null 表示所在环境尚未物化（未启动过 server）或路径不可用。
- */
-export interface BuiltinProviderConfigFileInfo {
-  readonly path: string | null;
-  readonly exists: boolean;
-}
-
 export interface TaskNotificationPayload {
   taskId: string;
-  status: "completed" | "failed" | "permission_request" | "elicitation_request";
+  status: "completed" | "failed" | "permission_request" | "elicitation_request" | "feedback_update";
   requestId?: string;
   title: string;
   body: string;
@@ -272,16 +260,7 @@ export type SaveFileRequest =
       suggestedName: string;
     };
 
-export interface SelectedFileData {
-  name: string;
-  data: ArrayBuffer;
-}
-
 export interface SaveFileResult {
-  /** 实际保存的文件名，不含目录。 */
-  name?: string;
-  /** 浏览器只确认已发起下载，无法确认用户是否最终保存到磁盘。 */
-  downloadStarted?: boolean;
   canceled?: boolean;
   error?: string;
   path?: string;
@@ -296,9 +275,7 @@ export interface PrintPageToPdfResult {
   error?: string;
 }
 
-export function createOpenInEditorRemoteTarget(
-  target: RemoteTarget,
-): OpenInEditorRemoteTarget | undefined {
+export function createOpenInEditorRemoteTarget(target: RemoteTarget): OpenInEditorRemoteTarget {
   switch (target.kind) {
     case "ssh":
       // openInEditor 只需要构造 VS Code Remote-SSH URI 的连接标识，
@@ -323,9 +300,6 @@ export function createOpenInEditorRemoteTarget(
         kind: "docker",
         container: target.container,
       };
-    case "server":
-      // Source Server 不提供 SSH/WSL/Docker 连接标识；不伪造 openInEditor URI。
-      return undefined;
   }
 }
 
@@ -471,19 +445,12 @@ export interface EmbeddedBrowserOpenUrlRequest {
   sourceTabId?: string;
 }
 
-export interface BotRemoteWorkspaceReconnectedEvent {
-  sessionId: string;
-  workspacePath: string;
-  workspaceIdentity: string;
-  target: RemoteTarget;
-}
-
 export interface ConnectRemoteRequest {
   target: RemoteTarget;
   requestId?: string;
   workspacePath?: string;
   workspaceIdentity?: string;
-  connectTrigger?: import("./remoteTarget.js").RemoteWorkspaceConnectTrigger;
+  connectTrigger?: import("./remoteUsageTelemetry.js").RemoteWorkspaceConnectTrigger;
 }
 
 export interface CancelPendingRemoteConnectionRequest {
@@ -556,25 +523,16 @@ export interface IPlatformService {
   /** 当前平台的文件选择框是否能返回 agent 可访问的本地绝对路径 */
   canSelectFilePath?: boolean;
 
-  /**
-   * 插件 UI 沙箱平台端口。只有桌面端实现；
-   * web / 手机远控为 undefined，plugin-ui 据此回退到普通 MCP 工具卡片。
-   */
-  pluginSandbox?: PluginSandboxPlatformPort;
-
   /** 打开系统目录选择框，返回选中路径或 null */
   selectDirectory(): Promise<string | null>;
 
   /** 打开系统文件选择框，返回选中文件路径或 null */
   selectFile(): Promise<string | null>;
 
-  /** 用户显式选文件；读取前验证大小，取消返回 null。 */
-  selectFileData?(options: { accept: string; maxBytes: number }): Promise<SelectedFileData | null>;
-
   /** 打开系统多文件选择框，返回选中的文件路径；取消时返回空数组 */
   selectFiles?(): Promise<string[]>;
 
-  /** 桌面另存为，或 Web 浏览器下载；取消不是成功。 */
+  /** 使用宿主原生另存为对话框写入文件；普通 Web 端不实现 */
   saveFile?(payload: SaveFileRequest): Promise<SaveFileResult>;
 
   /**
@@ -593,7 +551,7 @@ export interface IPlatformService {
   createLocalMediaPreviewUrl?(path: string): string;
 
   /**
-   * 在宿主 ~/.zcodium 临时目录创建文本附件文件。
+   * 在宿主 ~/.zcode 临时目录创建文本附件文件。
    * 手机远控必须通过 shared-host/platform proxy 写到桌面宿主，避免大文本进入 prompt payload。
    */
   createTempTextAttachment?(
@@ -606,25 +564,6 @@ export interface IPlatformService {
   /** 订阅远程 workspace session 关闭事件，返回 disposer */
   onRemoteSessionClosed(handler: (event: RemoteSessionClosedEvent) => void): () => void;
 
-  /** 订阅 Bot 触发的远程 workspace 重连成功事件，返回 disposer */
-  onBotRemoteWorkspaceReconnected(
-    handler: (event: BotRemoteWorkspaceReconnectedEvent) => void,
-  ): () => void;
-
-  /** 订阅手机远控状态变化（idle/starting/connecting/running/active/error），返回 disposer */
-  onWebRemoteControlStatusChanged(
-    handler: (snapshot: WebRemoteControlStatusSnapshot) => void,
-  ): () => void;
-
-  /** 订阅桌面端请求：请 renderer 重连指定 workspace 的远端会话 */
-  onWebRemoteControlReconnectWorkspace(
-    handler: (request: { requestId: string; workspaceKey: string }) => Promise<{
-      requestId: string;
-      success: boolean;
-      error?: string;
-    }>,
-  ): () => void;
-
   /** 检查目录是否已在其他窗口打开；如果是则激活该窗口并切到对应 tab */
   activateOrSetWorkspace(path: string): Promise<{ activated: boolean }>;
 
@@ -635,28 +574,12 @@ export interface IPlatformService {
     context?: {
       workspacePath: string;
       workspaceIdentity?: string;
-      connectTrigger?: import("./remoteTarget.js").RemoteWorkspaceConnectTrigger;
+      connectTrigger?: import("./remoteUsageTelemetry.js").RemoteWorkspaceConnectTrigger;
     },
-  ): Promise<{
-    success: boolean;
-    error?: string;
-    sessionId?: string;
-    /** Host 已鉴权握手的 Source id；renderer 只转发，不自行推断。 */
-    sourceServerId?: string;
-    /** Host 返回的 canonical identity（目录选择前可能是 root）。 */
-    workspaceIdentity?: string;
-    /** Host 返回的脱敏目标；server 分支的 serverId 已由握手覆盖。 */
-    target?: RemoteTarget;
-  }>;
+  ): Promise<{ success: boolean; error?: string; sessionId?: string }>;
 
   /** 取消当前窗口尚未建立完成的远程连接（可选：Web 平台可忽略） */
   cancelPendingRemoteConnection?(requestId?: string): Promise<void>;
-
-  /**
-   * 为已在线 Source 创建配置专用 attachment（复用既有 Host services，不创建 Agent 会话）。
-   * Desktop only；Web/手机没有该桥时按能力缺失降级。
-   */
-  requestSourceSettingsAttachment?(sourceServerId: string): Promise<{ attachmentId: string }>;
 
   /** 将 canonical workspace 身份绑定到已创建的远程 logical session。 */
   bindRemoteWorkspaceSessionContext?(
@@ -665,28 +588,6 @@ export interface IPlatformService {
 
   /** 释放当前窗口里已创建的远程 session */
   disposeRemoteSession(sessionId: string): Promise<void>;
-
-  /** 开启当前窗口的手机远控（默认仅同网可达；跨网由用户自备端点） */
-  startWebRemoteControl(
-    request: WebRemoteControlStartRequest,
-  ): Promise<WebRemoteControlStatusSnapshot>;
-
-  /** 停止当前窗口的手机远控并作废配对 */
-  stopWebRemoteControl(): Promise<void>;
-
-  /** 查询当前窗口的手机远控状态 */
-  getWebRemoteControlStatus(): Promise<WebRemoteControlStatusSnapshot>;
-
-  /** 刷新配对：作废旧二维码/链接并重新注册 */
-  refreshWebRemoteControlPairing(
-    request: WebRemoteControlResetPairingRequest,
-  ): Promise<WebRemoteControlStatusSnapshot>;
-
-  /** 同步窗口内已打开的工作区清单给远控运行时 */
-  syncWebRemoteControlWorkspaces(payload: WebRemoteControlWorkspaceSync): Promise<void>;
-
-  /** 同步窗口内任务清单给远控运行时 */
-  syncWebRemoteControlTasks(payload: WebRemoteControlTaskSync): Promise<void>;
 
   /** 检查本机 Docker daemon 是否可用 */
   isDockerAvailable(): Promise<boolean>;
@@ -726,6 +627,12 @@ export interface IPlatformService {
   /** 打开反馈入口，由平台自行解析最终地址 */
   openFeedback(): Promise<void>;
 
+  /** 订阅 main 进程打开内置反馈对话框事件（Desktop） */
+  onOpenFeedbackDialog?(handler: () => void): () => void;
+
+  /** 订阅 main 进程打开我的工单面板事件（Desktop） */
+  onOpenTicketsPanel?(handler: () => void): () => void;
+
   /** 打开用户社群入口，由平台自行解析当前语言对应渠道 */
   openCommunity(): Promise<void>;
 
@@ -738,22 +645,12 @@ export interface IPlatformService {
   /** 使用系统默认应用打开本地文件；普通 Web 平台返回 unsupported。 */
   openExternalFile?(path: string): Promise<{ success: boolean; error?: string }>;
 
-  /** 查询当前生效的 ZCode Built-in Provider Config 物化副本；Web 平台不支持。 */
-  getBuiltinProviderConfigFile?(): Promise<BuiltinProviderConfigFileInfo>;
-
   /** 打开 ZCode Computer Use 的完整权限引导。Desktop only。 */
   openCuaPermissionOnboarding?(
     options?: OpenCuaPermissionOnboardingOptions,
   ): Promise<CuaAccessibilitySettingsResult>;
   /** 取消本 renderer 以 operationId 发起的 onboarding participant。Desktop only。 */
   cancelCuaPermissionOnboarding?(operationId: string): void;
-  /**
-   * 申请 macOS TCC 授权（辅助功能 / 屏幕录制）。必须由 Electron main 在 app.whenReady()
-   * 之后调用，TCC 弹窗才归属 ZCode.app 而不是 MCP worker。Desktop only。
-   */
-  requestCuaPermissions?(): Promise<CuaPermissionRequestResult>;
-  /** 打开 macOS「屏幕录制」系统设置面板。Desktop only。 */
-  openCuaPermissionSystemSettings?(): Promise<boolean>;
   /**
    * 预热并缓存已验证的 Helper 路径 + 指纹，使随后的 dragstart 能同步 startDrag。
    * 必须在拖拽浮窗挂载时调用：Electron 原生拖拽要求在 dragstart 事件链路里同步调用
@@ -763,14 +660,51 @@ export interface IPlatformService {
   /** 从权限浮窗把 Helper.app 拖进 macOS 权限列表。Desktop only。 */
   startCuaHelperPermissionDrag?(): void;
 
+  /** 上报 OAuth state 给 main process，用于 deep link 路由 */
+  registerOAuthState(payload: OAuthStateRegistration): void;
+
+  /**
+   * 注册 OAuth deep link 回调监听
+   * @returns disposer 函数，调用后只移除当前回调
+   */
+  onOAuthCallback(callback: (url: string) => void): () => void;
+
+  /**
+   * 注册支付 deep link 回调监听
+   * @returns disposer 函数，调用后只移除当前回调
+   */
+  onPaymentCallback(callback: (url: string) => void): () => void;
+
+  /** 注册 `zcode://share/import?code=...` 导入意图。 */
+  onShareImport?(callback: (payload: { shareCode: string }) => void): () => void;
+
   /** 通知 main process renderer 已就绪，触发缓存的冷启动 deep link 转发 */
   notifyRendererReady(): void;
 
   /** 触发任务状态对应的系统通知，由宿主环境决定是否真正展示 */
   showTaskNotification(payload: TaskNotificationPayload): void;
-  reportRendererHeapSample?(sample: RendererHeapSample): void;
-  reportDiagnostic?(record: import("./diagnostics.js").DiagnosticRecordInput): void;
+
+  /** 通过宿主环境统一上报 UI 侧 telemetry 事件 */
+  reportTelemetryEvent(payload: RendererTelemetryEventPayload): Promise<void>;
+
+  /** 通过宿主环境上报 ARMS 自定义事件；Web 端当前为空实现 */
+  reportArmsCustomEvent(payload: ArmsCustomEventPayload): Promise<void>;
+
+  /** 读取 Desktop Renderer 用户操作 Trace 的当前灰度配置；Web/手机不实现。 */
+  getRendererActionTraceConfig?(): Promise<RendererActionTraceConfigV1>;
+  /** 订阅 Main 推送的 Renderer 用户操作 Trace 配置；Web/手机不实现。 */
+  onRendererActionTraceConfigChanged?(
+    callback: (config: RendererActionTraceConfigV1) => void,
+  ): () => void;
+  /** Renderer → Main：发送已结束的 ui_action batch；严格旁路、fire-and-forget。 */
+  reportRendererActionTraceBatch?(batch: RendererActionTraceBatchV1): void;
   reportLocalTtftBatch?(batch: import("./localTtft.js").LocalTtftBatch): void;
+
+  /**
+   * Renderer → Main：主窗口 renderer 每 60 秒的 heap 读数，进 `renderer_main` 角色事件。单向 send、fire-and-forget；
+   * Web 端与手机远控没有桥，不实现即 no-op。
+   */
+  reportRendererHeapSample?(sample: RendererHeapSample): void;
 
   /** 同步当前窗口所有 tab 的 workspace 路径到 main 进程（用于跨窗口去重） */
   syncWindowTabs(paths: string[]): void;
@@ -892,7 +826,7 @@ export interface IPlatformService {
   /** 注册用户点击系统通知后跳转到对应任务的回调，返回 disposer */
   onTaskNotificationClick(handler: (taskId: string) => void): () => void;
 
-  /** 导出日志：打包 ~/.zcodium/v2 及外部 agent 日志为 zip 并在系统文件浏览器中显示 */
+  /** 导出日志：打包 ~/.zcode/v2 及外部 agent 日志为 zip 并在系统文件浏览器中显示 */
   exportLogs(): Promise<{ success: boolean; path?: string; error?: string }>;
 
   /** 截取当前窗口，用于错误反馈携带现场画面；Web fallback 可返回 null */
@@ -1025,4 +959,12 @@ export interface IPlatformService {
 
   /** 同步桌面标题栏亮/暗色，驱动原生窗口控制按钮配色 */
   setTitleBarTheme(theme: DesktopTitleBarTheme): Promise<void>;
+
+  /** 获取当前设备的稳定标识符
+   *
+   * - 桌面端：基于 userData 路径的 SHA-256，始终稳定且唯一
+   * - 手机端（Web 远程控制）：物理属性指纹（browserPlatform | screen.width | screen.height | colorDepth），
+   *   抗浏览器/网络/语言/时区变化，换手机才会变
+   */
+  getDeviceId(): string;
 }

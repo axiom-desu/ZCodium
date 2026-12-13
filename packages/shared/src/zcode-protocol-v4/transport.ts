@@ -29,12 +29,6 @@ export const hostCapabilitiesSchema = z.object({
   // Wire-compatible：旧 Host 缺失等价于 false；调用方必须用 === true 判断。
   workspaceHookReview: z.boolean().optional(),
   independentPlanState: z.boolean().optional(),
-  /**
-   * 本 Host 会发 `workflowRun.*` 键级增量（delta.ts 的两条 op），因而 `workflowRuns` 的
-   * actors / nodes 可以到 1024 而不是旧界的 256。没有这个位的消费者收到的仍是整键
-   * `state.updated`，并且先经 `clampWorkflowRunsForLegacy` 裁到旧界。
-   */
-  workflowRunDeltas: z.boolean().optional(),
 });
 export type HostCapabilities = z.infer<typeof hostCapabilitiesSchema>;
 
@@ -73,18 +67,7 @@ export const clientHelloSchema = z
     clientKind: z.enum(["desktop", "web", "mobileRemote", "mobileApp"]).optional(),
     appVersion: z.string(),
     // 缺失代表旧客户端，不具备 Settings-centered review UI。
-    capabilities: z
-      .object({
-        workspaceHookReviewUi: z.boolean().optional(),
-        /**
-         * 本客户端认得 `workflowRun.*` 增量。⚠ 声明规则是**单向**的：客户端只有在 Host 的
-         * hello 里见到 `workflowRunDeltas === true` 时才能带上这个键——这个 capabilities 对象
-         * 是 `.strict()` 的，老 Host 见到不认识的键会整条 clientHello 解析失败、连接握不上手。
-         */
-        workflowRunDeltas: z.boolean().optional(),
-      })
-      .strict()
-      .optional(),
+    capabilities: z.object({ workspaceHookReviewUi: z.boolean().optional() }).strict().optional(),
   })
   .strict();
 export type ClientHello = z.infer<typeof clientHelloSchema>;
@@ -97,15 +80,7 @@ export function clientSupportsWorkspaceHookReview(clientHello: ClientHello): boo
   return clientHello.capabilities?.workspaceHookReviewUi === true;
 }
 
-export function hostSupportsWorkflowRunDeltas(capabilities: HostCapabilities): boolean {
-  return capabilities.workflowRunDeltas === true;
-}
-
-export function clientSupportsWorkflowRunDeltas(clientHello: ClientHello): boolean {
-  return clientHello.capabilities?.workflowRunDeltas === true;
-}
-
-// ── §3.1 订阅 ──
+// ── 订阅 ──
 export const subscribeParamsSchema = z
   .object({
     // "conversation/<sessionId>" | "sessions-index/<workspaceId>" | ...
@@ -137,6 +112,7 @@ export const conversationOpenTimingSchema = z
   .object({
     version: z.literal(1),
     hostPrepareMs: openTimingMsSchema,
+    providerRegistrySyncMs: openTimingMsSchema,
     taskMetaReadMs: openTimingMsSchema,
     cliRequestMs: openTimingMsSchema,
     cliBootstrapMs: openTimingMsSchema,
@@ -380,8 +356,6 @@ export const V4_METHODS = {
   attachmentPreviewSource: "v4/attachment/previewSource",
   commandsQuery: "v4/commands/query",
   command: "v4/command",
-  // 列表事实只读查询：snapshot 缺席不是删除，显式 ID 查询 CLI 持久 store。
-  sessionsIndexReconcile: "v4/sessionsIndex/reconcile",
 } as const;
 export type V4Method = (typeof V4_METHODS)[keyof typeof V4_METHODS];
 
@@ -410,11 +384,9 @@ export const V4_NOTIFICATIONS = {
   conversationFrame: "v4/conversation/frame",
   // 仅 live ingest 的无正文事实；不进入 topic snapshot/recovery。
   conversationTelemetryFact: "v4/telemetry/event",
-  sessionActivity: "v4/session/activity",
   localTtftFacts: "v4/telemetry/local-ttft",
   // 仅当前进程 live ToolCallResult 产生；历史与 replayable 链路不得补造。
   cuaPermissionObservation: "v4/cua/permission-observation",
-  pluginUiToolResult: "v4/plugin-ui/tool-result",
 } as const;
 
 /** 3.3.6 SSH 历史任务归属证明与 sessions-index 冷种子共享同一有界窗口。 */
@@ -423,8 +395,6 @@ export const MAX_LEGACY_TASK_IDS_PER_SUBSCRIBE = 200;
 // subscribe 请求 = 通用 SubscribeParams + connectionId（重订阅替换按
 // (connectionId, topic) 判定；stdio 单管道场景由 host 为每个下游客户端分配）。
 export const v4ConversationSubscribeParamsSchema = subscribeParamsSchema.extend({
-  // 冷恢复按当前项目合同冻结附加目录；热订阅忽略，不反向改既有 cwd。
-  additionalDirectories: z.array(z.string().trim().min(1)).max(256).optional(),
   connectionId: z.string(),
   clientMode: z.enum(["desktop-continuous", "web-remote-replayable"]),
   // 当前可信 attachment 的 workspace；cold resume 优先使用它恢复身份，live 不消费。
@@ -433,12 +403,6 @@ export const v4ConversationSubscribeParamsSchema = subscribeParamsSchema.extend(
   legacyTaskIds: z.array(z.string().min(1)).max(MAX_LEGACY_TASK_IDS_PER_SUBSCRIBE).optional(),
   // 仅供 host→CLI cold resume 使用；live conversation 不消费该 hint。
   resumeThoughtLevel: z.string().trim().min(1).optional(),
-  /**
-   * 这条订阅收不收 `workflowRun.*` 键级增量。与 `clientMode` 同族：由**可信 host** 从该连接的
-   * clientHello 注入，面向 UI 的 subscribe 选不了它——一个客户端能不能认得增量是连接的事实，
-   * 不是某一次订阅可以自选的口味。缺席 = 按旧消费者处理（整键 patch + 旧界裁剪）。
-   */
-  workflowRunDeltas: z.boolean().optional(),
 });
 export type V4ConversationSubscribeParams = z.infer<typeof v4ConversationSubscribeParamsSchema>;
 
@@ -833,20 +797,17 @@ const v4AttachmentUploadIdSchema = z
   .max(128)
   .regex(/^[A-Za-z0-9][A-Za-z0-9._:-]*$/);
 const v4AttachmentChecksumSchema = z.string().regex(/^sha256:[0-9a-f]{64}$/);
-// 文件名不能含 NUL 与换行。字面量控制字符会被 no-control-regex 拦下，
-// 这里用码点拼出等价字符类，校验语义与 ^[^\0\r\n]+$ 完全一致。
-const v4AttachmentFileNameSchema = z
-  .string()
-  .min(1)
-  .max(255)
-  .regex(new RegExp(`^[^${String.fromCharCode(0)}\\r\\n]+$`));
 
 export const v4AttachmentBeginParamsSchema = z
   .object({
     connectionId: z.string().min(1),
     uploadId: v4AttachmentUploadIdSchema,
     sessionId: z.string().min(1),
-    fileName: v4AttachmentFileNameSchema,
+    fileName: z
+      .string()
+      .min(1)
+      .max(255)
+      .regex(/^[^\0\r\n]+$/),
     mime: z
       .string()
       .min(3)
@@ -1158,9 +1119,3 @@ export function parseConversationTopic(topic: string): string | null {
   const sessionId = topic.slice("conversation/".length);
   return sessionId.length > 0 ? sessionId : null;
 }
-
-/** 运行任务计数消费的业务活动通知，不包含输入内容或设备身份。 */
-export const sessionActivitySchema = z
-  .object({ sessionId: z.string().min(1), state: z.enum(["running", "idle"]) })
-  .strict();
-export type SessionActivity = z.infer<typeof sessionActivitySchema>;

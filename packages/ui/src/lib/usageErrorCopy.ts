@@ -1,6 +1,6 @@
 import type { IntlInstance } from "@/i18n/IntlProvider.js";
 
-type UsageErrorSurface = "chatPlan" | "entitlement";
+type UsageErrorSurface = "chatPlan" | "entitlement" | "stats";
 
 const CREDENTIAL_ERROR_PATTERNS = [
   /token\s+(expired|incorrect)/i,

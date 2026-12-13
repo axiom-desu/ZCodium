@@ -1,23 +1,33 @@
-import { selectBrowserFileData } from "@zcode/ui";
-import { saveBrowserFile } from "./saveBrowserFile.js";
 /* eslint-disable max-lines -- Web 入口集中编排启动、路由与 workspace shell wiring，与 Root.tsx 同样先保持入口收口，避免跨层状态拆散。 */
 import { createRoot } from "react-dom/client";
 import {
   AppErrorBoundary,
   Root,
   ZCodeIntlProvider,
+  generateMobileDeviceFingerprint,
   playTaskNotificationSound,
+  setStreamClientId,
   type Theme,
 } from "@zcode/ui";
 import "@zcode/ui/styles.css";
 import { connectViaWebSocket } from "@zcode/client";
-import { ConversationShareLandingLoader } from "./share/ConversationShareLandingPage.js";
+import { WebCallbackPage } from "./auth/WebCallbackPage.js";
+import { createWebAuthService } from "./auth/webAuthService.js";
+import { WEB_ZAI_OAUTH_CONFIG, resolveWebAuthDevReturnTo } from "./auth/webZaiOAuthConfig.js";
+import { parseOAuthState, resolveSafeAppReturnTo } from "./auth/oauthStateCodec.js";
+import { resolveWebCommunityUrl, resolveWebHelpConfig } from "./communityUrl.js";
 import {
-  isConversationSharePath,
-  parseConversationShareRoute,
+  ConversationShareLandingLoader,
+  ConversationShareLandingStatus,
+} from "./share/ConversationShareLandingPage.js";
+import {
+  ConversationSharePreviewClient,
   resolveConversationShareRouteLocale,
 } from "./share/conversationSharePreviewClient.js";
-import { resolveWebCommunityUrl, resolveWebHelpConfig } from "./communityUrl.js";
+import {
+  isConversationSharePath,
+  resolveConversationShareCodeFromPath,
+} from "./share/conversationShareRoute.js";
 import type { IPlatformService, RemoteTarget, ServerRemoteInfo } from "@zcode/shared";
 import { WEB_DEFAULT_THEME, resolveWebInitialTheme } from "./webThemeSeed.js";
 
@@ -29,7 +39,10 @@ function resolveWebThemePreference(defaultTheme: Theme = WEB_DEFAULT_THEME): The
 // 初始化主题：默认 Zai dark，后续由 useTheme hook 接管
 // system 模式下需要查询系统偏好；非 system 模式直接用存储值
 {
-  const saved = resolveWebThemePreference();
+  // 分享页没有本地主题配置时使用浅色，已有配置仍然沿用；其他 Web 页面继续默认深色。
+  const saved = resolveWebThemePreference(
+    isConversationSharePath(window.location.pathname) ? "zai-light" : undefined,
+  );
   const resolved =
     saved === "system"
       ? window.matchMedia("(prefers-color-scheme: dark)").matches
@@ -58,6 +71,12 @@ async function resolveFeedbackUrl(): Promise<string | undefined> {
 }
 
 const root = createRoot(document.getElementById("root")!);
+const webAuthService = createWebAuthService();
+
+// 初始化 Web 端流式 clientId，确保所有 hook 在首次渲染前就使用稳定 ID
+{
+  setStreamClientId(generateMobileDeviceFingerprint());
+}
 
 interface WebBootstrapResult {
   wsUrl: string;
@@ -68,19 +87,109 @@ interface WebBootstrapResult {
   allowOpenWorkspace?: boolean;
 }
 
-function clearRetiredLoginCallback(): void {
-  const path = window.location.pathname.replace(/\/+$/, "");
-  if (["/cn/share/callback", "/share/callback"].includes(path)) {
-    // 旧授权链接可能携带 code/token/跳转目标；移除整段参数，不解析或转发给本机服务。
-    window.history.replaceState(null, "", "/");
+function isWebOAuthCallback(params: URLSearchParams): boolean {
+  return (
+    ["/cn/share/callback", "/share/callback"].includes(window.location.pathname) &&
+    params.has("state") &&
+    (params.has("code") || params.has("error"))
+  );
+}
+
+function renderWebAuthCallbackPage(): void {
+  document.title = "ZCode - Sign In";
+  const callbackState = parseOAuthState(
+    new URLSearchParams(window.location.search).get("state") ?? "",
+  );
+  const safeRetryTarget = resolveSafeAppReturnTo(callbackState?.app_return_to);
+  root.render(
+    <WebCallbackPage
+      authService={webAuthService}
+      onSuccess={({ appReturnTo }) => {
+        window.location.replace(appReturnTo ?? "/");
+      }}
+      onRetry={() => {
+        window.location.replace(safeRetryTarget ?? "/");
+      }}
+    />,
+  );
+}
+
+async function renderConversationSharePage(): Promise<void> {
+  // 页面语言跟随路径前缀：/cn/share 中文，裸 /share 英文。
+  const routeLocale = resolveConversationShareRouteLocale(window.location.pathname);
+  // index.html 固定 lang="en"；不同步会让中文分享页对无障碍与浏览器翻译都报错语言。
+  document.documentElement.lang = routeLocale;
+  // 分享页必须设置 title：否则浏览器标签只显示 index.html 的通用标题。
+  // 会话标题要等 preview 加载完，先给一个语言正确的兜底。
+  document.title = routeLocale === "zh-CN" ? "ZCode 会话分享" : "ZCode Conversation Share";
+  const shareCode = resolveConversationShareCodeFromPath(window.location.pathname);
+  if (!shareCode) {
+    root.render(
+      <ConversationShareLandingStatus
+        state={{ kind: "error", error: "invalid_contract" }}
+        locale={routeLocale}
+      />,
+    );
+    return;
   }
+
+  const endpointOrigin =
+    import.meta.env.VITE_ZCODE_BASE_URL?.trim().replace(/\/+$/u, "") || window.location.origin;
+  const mockMode =
+    import.meta.env.DEV && import.meta.env.VITE_CONVERSATION_SHARE_PREVIEW_MOCK === "true";
+  // Share 加载失败不能只有通用 network 文案：需要区分 mock、endpoint 配置或跨域 fetch。
+  // 这里只记录运行时路由与 endpoint，不记录完整 pathname，避免把 share code 写入日志。
+  console.info("[conversation-share-web]", "preview_runtime_initialized", {
+    browserOrigin: window.location.origin,
+    routeKind: "canonical",
+    endpointOrigin,
+    transport: mockMode ? "mock" : "fetch",
+  });
+  const client = mockMode
+    ? new (
+        await import("./share/mockConversationSharePreviewClient.js")
+      ).MockConversationSharePreviewClient()
+    : new ConversationSharePreviewClient({ baseUrl: `${endpointOrigin}/api/v1` });
+  const getMockToken = () =>
+    mockMode && window.sessionStorage.getItem("zcode:share:mock-auth") === "owner"
+      ? "mock-owner-token"
+      : null;
+  const onLogout = () => {
+    if (mockMode) {
+      window.sessionStorage.removeItem("zcode:share:mock-auth");
+      window.location.reload();
+      return;
+    }
+    void webAuthService.logout();
+  };
+  root.render(
+    <ConversationShareLandingLoader
+      shareCode={shareCode}
+      client={client}
+      getAccessToken={() => getMockToken() ?? webAuthService.getZCodeJwtToken()}
+      onLogin={(provider) => {
+        if (mockMode) {
+          window.sessionStorage.setItem("zcode:share:mock-auth", "owner");
+          window.location.reload();
+          return;
+        }
+        webAuthService.startLogin({
+          provider,
+          appReturnTo: window.location.href,
+          redirectUri: WEB_ZAI_OAUTH_CONFIG.shareRedirectUri,
+          devReturnTo: resolveWebAuthDevReturnTo(WEB_ZAI_OAUTH_CONFIG),
+        });
+      }}
+      onLogout={onLogout}
+      locale={routeLocale}
+      theme={resolveWebThemePreference("zai-light")}
+    />,
+  );
 }
 
 function createWebPlatform(): IPlatformService {
   return {
-    selectFileData: selectBrowserFileData,
     canSelectFilePath: false,
-    saveFile: saveBrowserFile,
     // Web 端无法打开系统目录选择框
     selectDirectory: () => Promise.resolve(null),
     // Web 端无法打开系统文件选择框
@@ -91,7 +200,6 @@ function createWebPlatform(): IPlatformService {
       Promise.reject(new Error("Temporary text attachments require a desktop host")),
     onRemoteConnectionLog: () => () => {},
     onRemoteSessionClosed: () => () => {},
-    onBotRemoteWorkspaceReconnected: () => () => {},
     // Web 端无多窗口管理
     activateOrSetWorkspace: () => Promise.resolve({ activated: false }),
     // TODO(web-remote-workspace): 普通 Web 模式先只保证 server 本地工作区可用。
@@ -105,17 +213,6 @@ function createWebPlatform(): IPlatformService {
     },
     cancelPendingRemoteConnection: (_requestId?: string) => Promise.resolve(),
     disposeRemoteSession: () => Promise.resolve(),
-    // 手机远控走独立的 mobile entry 与配对协议，普通 Web 模式不暴露这些能力。
-    startWebRemoteControl: () =>
-      Promise.reject(new Error("Web remote control is not supported in Web mode")),
-    stopWebRemoteControl: () => Promise.resolve(),
-    getWebRemoteControlStatus: () => Promise.resolve({ status: "idle" as const }),
-    refreshWebRemoteControlPairing: () =>
-      Promise.reject(new Error("Web remote control is not supported in Web mode")),
-    syncWebRemoteControlWorkspaces: () => Promise.resolve(),
-    syncWebRemoteControlTasks: () => Promise.resolve(),
-    onWebRemoteControlStatusChanged: () => () => {},
-    onWebRemoteControlReconnectWorkspace: () => () => {},
     isDockerAvailable: () => Promise.resolve(false),
     listWSLDistros: () => Promise.resolve([]),
     listDockerContainers: () => Promise.resolve([]),
@@ -158,9 +255,13 @@ function createWebPlatform(): IPlatformService {
     openInFileManager: () =>
       Promise.resolve({ success: false, error: "Not supported in web mode" }),
     openExternalFile: () => Promise.resolve({ success: false, error: "Not supported in web mode" }),
-    // Web 平台没有本机配置文件概念；返回 path=null 让调用方禁用入口。
-    getBuiltinProviderConfigFile: () => Promise.resolve({ path: null, exists: false }),
+    registerOAuthState: (_payload) => {},
+    onOAuthCallback: () => () => {},
+    onPaymentCallback: () => () => {},
+    onShareImport: () => () => {},
     notifyRendererReady: () => {},
+    reportTelemetryEvent: async () => {},
+    reportArmsCustomEvent: () => Promise.resolve(),
     showTaskNotification: (payload) => {
       if (document.hasFocus()) {
         return;
@@ -233,6 +334,20 @@ function createWebPlatform(): IPlatformService {
     executeDesktopCommand: () => Promise.resolve(),
     setApplicationLocale: (_locale) => Promise.resolve(),
     setTitleBarTheme: () => Promise.resolve(),
+    getDeviceId: () => {
+      const nav = globalThis.navigator as Navigator & { platform?: string };
+      const platform = nav?.platform ?? "";
+      const screenWidth = globalThis.screen?.width;
+      const screenHeight = globalThis.screen?.height;
+      const colorDepth = globalThis.screen?.colorDepth;
+      const parts = [
+        platform,
+        screenWidth !== undefined ? String(screenWidth) : "",
+        screenHeight !== undefined ? String(screenHeight) : "",
+        colorDepth !== undefined ? String(colorDepth) : "",
+      ];
+      return parts.filter(Boolean).join("|");
+    },
   };
 }
 
@@ -306,28 +421,17 @@ function renderWebBootstrapError(error: unknown): void {
   );
 }
 
-/** 分享页是独立公开入口：不连接本机 server，也不要求 workspace/登录态。 */
-function renderConversationShareLanding(): boolean {
-  const pathname = window.location.pathname;
-  if (!isConversationSharePath(pathname)) return false;
-  // 只接受显式配置的分享 API base 或同源 /api/v1；不内置任何生产站点地址。
-  const endpointOrigin =
-    import.meta.env.VITE_ZCODE_BASE_URL?.trim().replace(/\/+$/u, "") || window.location.origin;
-  root.render(
-    <AppErrorBoundary>
-      <ConversationShareLandingLoader
-        shareCode={parseConversationShareRoute(pathname)}
-        locale={resolveConversationShareRouteLocale(pathname)}
-        baseUrl={`${endpointOrigin}/api/v1`}
-      />
-    </AppErrorBoundary>,
-  );
-  return true;
-}
-
 async function bootstrapWebApp() {
-  clearRetiredLoginCallback();
-  if (renderConversationShareLanding()) return;
+  const params = new URLSearchParams(window.location.search);
+  if (isWebOAuthCallback(params)) {
+    renderWebAuthCallbackPage();
+    return;
+  }
+
+  if (isConversationSharePath(window.location.pathname)) {
+    await renderConversationSharePage();
+    return;
+  }
 
   let bootstrap: WebBootstrapResult;
   try {

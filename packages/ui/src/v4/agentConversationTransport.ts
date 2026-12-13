@@ -1,5 +1,5 @@
 import { sendWithConversationDelayE2E } from "@/v4/conversationTransportDelayE2E.js";
-import { getLocalTtftObserver } from "@/v4/diagnostics/localTtftObserver.js";
+import { getLocalTtftObserver } from "@/v4/telemetry/localTtftObserver.js";
 import { calibrateLocalTtftClock, localTtftNow } from "@zcode/shared";
 /* oxlint-disable eslint(max-lines) -- transport 将上传、分块读取和 runtime 生命周期保持在同一 host 边界。 */
 // ConversationTransport 的 desktop/host 实现：桥到 IZCodeAgentService 的 v4 转发面
@@ -347,10 +347,7 @@ export function createAgentConversationTransport(
         throw error;
       }
     },
-    async sendCommand(
-      envelope: CommandEnvelope,
-      context?: { projectId?: string | null },
-    ): Promise<CommandAck> {
+    async sendCommand(envelope: CommandEnvelope): Promise<CommandAck> {
       const hello = await ensureHandshake();
       const payload = envelope.payload as {
         planEnabled?: boolean;
@@ -365,11 +362,7 @@ export function createAgentConversationTransport(
         throw new Error("proto.independentPlanUnsupported");
       }
       return sendWithConversationDelayE2E(() =>
-        agentService.sendConversationCommandV4({
-          ...workspace,
-          ...(context?.projectId !== undefined ? { projectId: context.projectId } : {}),
-          envelope,
-        }),
+        agentService.sendConversationCommandV4({ ...workspace, envelope }),
       );
     },
     async queryCommands(params: CommandsQueryParams): Promise<CommandsQueryResult> {

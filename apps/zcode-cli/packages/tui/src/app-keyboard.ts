@@ -3,20 +3,24 @@ import type { TuiWorkflowExpansionControls } from "./app-workflow-controller.js"
 import { useKeyboard } from "@mbears/opentui-react";
 import { useCallback, useRef } from "react";
 import type { Dispatch, MutableRefObject, SetStateAction } from "react";
+import { handleApprovalKey } from "./app-approval.js";
 import { handleSelectionKey } from "./app-input.js";
-import { handleApprovalRoutingKey } from "./app-keyboard-approval.js";
-import { handleComposerCtrlCKey } from "./app-keyboard-ctrl-c.js";
-import { handleEscapeDismissalKey, handleTabCompletionKey } from "./app-keyboard-dismissal.js";
 import {
-  createCtrlCExitGuard,
+  CTRL_C_EXIT_PROMPT,
   PROMPT_DRAFT_CLEARED_STATUS,
+  completeEffortCommand,
+  completeModeCommand,
+  completeModelCommand,
+  completeSlashCommand,
+  createCtrlCExitGuard,
   type CtrlCExitGuard,
   isModeSwitchKey,
   resetCtrlCExitGuard,
+  resolveCtrlCExitIntent,
+  shouldClearPromptDraftOnCtrlC,
   shouldHandleInputHistoryNavigation,
   workflowExpansionActionFor,
 } from "./app-keyboard-helpers.js";
-import { handleReadOnlyViewKey } from "./app-keyboard-readonly.js";
 import { handleSuggestionNavigationKey } from "./app-keyboard-suggestions.js";
 import { createSidebarShortcutState, type SidebarShortcutState } from "./app-sidebar-shortcut.js";
 import { handleSidebarShortcutKey } from "./app-sidebar-keyboard.js";
@@ -52,7 +56,7 @@ export {
 type UseTuiKeyboardControlsOptions = {
   readOnlyView?: { back(): void };
   abortControllerRef: MutableRefObject<AbortController | undefined>;
-  getCurrentApproval: () => ApprovalPrompt | undefined;
+  approvalQueue: ApprovalPrompt[];
   busy: boolean;
   copyCurrentSelection: () => boolean;
   draftValue: string;
@@ -68,8 +72,6 @@ type UseTuiKeyboardControlsOptions = {
   modelSelection: ModelCommandSelectionState | undefined;
   modeSelection: ModeCommandSelectionState | undefined;
   onExit: (code: number) => void;
-  tryQuit: (value?: string, origin?: "composer" | "approval") => boolean;
-  quitHint: string;
   pasteClipboardImage: () => Promise<void>;
   recallNextInput: () => Promise<void>;
   recallPreviousInput: () => Promise<void>;
@@ -93,7 +95,7 @@ type UseTuiKeyboardControlsOptions = {
 export function useTuiKeyboardControls({
   readOnlyView,
   abortControllerRef,
-  getCurrentApproval,
+  approvalQueue,
   busy,
   copyCurrentSelection,
   draftValue,
@@ -109,8 +111,6 @@ export function useTuiKeyboardControls({
   modelSelection,
   modeSelection,
   onExit,
-  tryQuit,
-  quitHint,
   pasteClipboardImage,
   recallNextInput,
   recallPreviousInput,
@@ -131,7 +131,6 @@ export function useTuiKeyboardControls({
   toggleSidebarSection,
 }: UseTuiKeyboardControlsOptions): void {
   const ctrlCExitGuardRef = useRef<CtrlCExitGuard>(createCtrlCExitGuard());
-  const pendingQuitRef = useRef<string | undefined>(undefined);
   const sidebarShortcutRef = useRef<SidebarShortcutState>(createSidebarShortcutState());
 
   useKeyboard(
@@ -139,49 +138,39 @@ export function useTuiKeyboardControls({
       (key: KeyEvent) => {
         if (key.eventType === "release") return;
 
-        // 仅普通 Enter 提交退出，Shift/Alt+Enter 仍是换行；隐藏子会话视图不能提交主草稿。
-        if (
-          !readOnlyView &&
-          key.name === "return" &&
-          !key.shift &&
-          !key.option &&
-          !key.ctrl &&
-          !key.meta &&
-          tryQuit()
-        ) {
-          consumeKey(key);
-          return;
-        }
-
         if (readOnlyView) {
-          handleReadOnlyViewKey({
-            consumeKey,
-            copyCurrentSelection,
-            ctrlCExitGuard: ctrlCExitGuardRef.current,
-            key,
-            readOnlyView,
-            setStatus,
-            shortcutState: sidebarShortcutRef.current,
-            toggleSidebar,
-            toggleSidebarSection,
-          });
+          resetCtrlCExitGuard(ctrlCExitGuardRef.current);
+          if (
+            handleSidebarShortcutKey({
+              consumeKey,
+              key,
+              nowMs: Date.now(),
+              setStatus,
+              shortcutState: sidebarShortcutRef.current,
+              toggleSidebar,
+              toggleSidebarSection,
+            })
+          )
+            return;
+          if (key.name === "escape") {
+            consumeKey(key);
+            readOnlyView.back();
+          } else if ((key.name === "c" || key.name === "y") && key.ctrl) {
+            consumeKey(key);
+            copyCurrentSelection();
+          } else if (
+            !["up", "down", "left", "right", "pageup", "pagedown", "home", "end"].includes(key.name)
+          ) {
+            consumeKey(key);
+          }
           return;
         }
 
-        const approval = getCurrentApproval();
-        if (!approval) pendingQuitRef.current = undefined;
+        const approval = approvalQueue[0];
         if (approval) {
-          handleApprovalRoutingKey({
-            approval,
-            consumeKey,
-            ctrlCExitGuard: ctrlCExitGuardRef.current,
-            key,
-            pendingQuitRef,
-            quitHint,
-            setApprovalQueue,
-            setStatus,
-            tryQuit,
-          });
+          resetCtrlCExitGuard(ctrlCExitGuardRef.current);
+          consumeKey(key);
+          handleApprovalKey(key, approval, setApprovalQueue, setStatus);
           return;
         }
 
@@ -209,21 +198,31 @@ export function useTuiKeyboardControls({
           return;
         }
 
-        if (
-          handleComposerCtrlCKey({
-            abortControllerRef,
-            consumeKey,
-            copyCurrentSelection,
-            ctrlCExitGuard: ctrlCExitGuardRef.current,
-            draftValue,
-            key,
-            onExit,
-            setDraftAttachments,
-            setDraftValue,
-            setStatus,
-          })
-        )
+        if (key.name === "c" && key.ctrl) {
+          consumeKey(key);
+          if (copyCurrentSelection()) {
+            resetCtrlCExitGuard(ctrlCExitGuardRef.current);
+            return;
+          }
+
+          if (shouldClearPromptDraftOnCtrlC(draftValue)) {
+            resetCtrlCExitGuard(ctrlCExitGuardRef.current);
+            setDraftValue("");
+            setDraftAttachments([]);
+            setStatus(PROMPT_DRAFT_CLEARED_STATUS);
+            return;
+          }
+
+          // A single Ctrl-C used to exit immediately, which made long sessions easy to lose.
+          if (resolveCtrlCExitIntent(ctrlCExitGuardRef.current, Date.now()) === "confirm_exit") {
+            abortControllerRef.current?.abort();
+            onExit(0);
+            return;
+          }
+
+          setStatus(CTRL_C_EXIT_PROMPT);
           return;
+        }
 
         resetCtrlCExitGuard(ctrlCExitGuardRef.current);
 
@@ -259,45 +258,56 @@ export function useTuiKeyboardControls({
           return;
         }
 
-        if (
-          handleTabCompletionKey({
-            consumeKey,
-            effortSelection,
-            filteredEffortOptions,
-            filteredModeOptions,
-            filteredModelOptions,
-            filteredSlashCommands,
-            key,
-            modelSelection,
-            modeSelection,
-            setDraftValue,
-            setEffortSelection,
-            setModelSelection,
-            setModeSelection,
-            setSlashSelection,
-            slashSelection,
-          })
-        )
+        if (key.name === "tab") {
+          consumeKey(key);
+          if (completeModelCommand(filteredModelOptions, modelSelection, setDraftValue)) {
+            setModelSelection(undefined);
+            return;
+          }
+          if (completeEffortCommand(filteredEffortOptions, effortSelection, setDraftValue)) {
+            setEffortSelection(undefined);
+            return;
+          }
+          if (completeModeCommand(filteredModeOptions, modeSelection, setDraftValue)) {
+            setModeSelection(undefined);
+            return;
+          }
+          if (completeSlashCommand(filteredSlashCommands, slashSelection, setDraftValue)) {
+            setSlashSelection(undefined);
+          }
           return;
+        }
 
-        if (
-          handleEscapeDismissalKey({
-            abortControllerRef,
-            busy,
-            consumeKey,
-            effortSelection,
-            key,
-            modelSelection,
-            modeSelection,
-            setEffortSelection,
-            setModelSelection,
-            setModeSelection,
-            setSlashSelection,
-            setStatus,
-            slashSelection,
-          })
-        )
+        if (key.name === "escape") {
+          consumeKey(key);
+          if (modelSelection) {
+            setModelSelection(undefined);
+            setStatus("Model suggestions dismissed.");
+            return;
+          }
+          if (effortSelection) {
+            setEffortSelection(undefined);
+            setStatus("Effort suggestions dismissed.");
+            return;
+          }
+          if (modeSelection) {
+            setModeSelection(undefined);
+            setStatus("Mode suggestions dismissed.");
+            return;
+          }
+          if (slashSelection) {
+            setSlashSelection(undefined);
+            setStatus("Slash suggestions dismissed.");
+            return;
+          }
+          if (busy) {
+            abortControllerRef.current?.abort();
+            setStatus("Pausing current output...");
+            return;
+          }
+          setStatus("No active output to pause. Press Ctrl-C twice to exit.");
           return;
+        }
 
         if (
           handleSuggestionNavigationKey({
@@ -368,7 +378,7 @@ export function useTuiKeyboardControls({
       [
         readOnlyView,
         abortControllerRef,
-        getCurrentApproval,
+        approvalQueue,
         workflowExpansion,
         busy,
         copyCurrentSelection,
@@ -384,8 +394,6 @@ export function useTuiKeyboardControls({
         modelSelection,
         modeSelection,
         onExit,
-        tryQuit,
-        quitHint,
         pasteClipboardImage,
         recallNextInput,
         recallPreviousInput,

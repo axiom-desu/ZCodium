@@ -5,13 +5,28 @@ import {
 } from "@zcode/provider";
 import { NodeZCodeBuiltinProviderConfigSource } from "./zcode-builtin-provider-config-source.js";
 import {
+  EndpointScopedZCodeBuiltinSource,
+  type EndpointScopedZCodeBuiltinSourceOptions,
+} from "./endpoint-scoped-zcode-builtin-source.js";
+import {
+  ZCodeBuiltinRemoteSynchronizer,
+  type ZCodeBuiltinRemoteSynchronizerOptions,
+  type ZCodeBuiltinRefreshResult,
+} from "./zcode-builtin-remote-synchronizer.js";
+import {
   NodePersonalProviderConfigRepository,
   type PersonalProviderConfigRecoveryEvent,
 } from "./personal-provider-config-repository.js";
 
 export interface NodeProviderConfigRuntimeOptions {
   readonly zcodeBuiltinFilePath: string;
-  readonly onConfigCheckError?: (error: unknown) => void;
+  readonly zcodeBuiltinActiveFilePath?: string;
+  readonly zcodeBuiltinRemote?: Omit<ZCodeBuiltinRemoteSynchronizerOptions, "source">;
+  readonly zcodeBuiltinEnvironment?: Omit<
+    EndpointScopedZCodeBuiltinSourceOptions,
+    "bundledFilePath"
+  >;
+  readonly onZCodeBuiltinRefreshError?: (error: unknown) => void;
   readonly onPersonalConfigRecovery?: (event: PersonalProviderConfigRecoveryEvent) => void;
   readonly onPersonalConfigPollingError?: (error: unknown) => void;
   readonly personalFilePath: string;
@@ -25,9 +40,12 @@ export interface NodeProviderConfigRuntimeOptions {
 /** 组装一个 Node.js 进程内共享的 ZCode Built-in/Personal Config 运行边界。 */
 export class NodeProviderConfigRuntime {
   readonly configService: ProviderConfigService;
-  readonly #zcodeBuiltinSource: NodeZCodeBuiltinProviderConfigSource;
+  readonly #zcodeBuiltinSource:
+    | NodeZCodeBuiltinProviderConfigSource
+    | EndpointScopedZCodeBuiltinSource;
   readonly #personalRepository: NodePersonalProviderConfigRepository;
-  readonly #onConfigCheckError?: (error: unknown) => void;
+  readonly #remoteSynchronizer?: ZCodeBuiltinRemoteSynchronizer;
+  readonly #onRemoteRefreshError?: (error: unknown) => void;
   #startPromise: Promise<void> | null = null;
   #disposed = false;
   readonly #checkListeners = new Set<() => Promise<void>>();
@@ -35,11 +53,25 @@ export class NodeProviderConfigRuntime {
   #checkInFlight: Promise<void> | null = null;
 
   constructor(options: NodeProviderConfigRuntimeOptions) {
-    this.#zcodeBuiltinSource = new NodeZCodeBuiltinProviderConfigSource({
-      bundledFilePath: options.zcodeBuiltinFilePath,
-      watch: options.watch,
-    });
-    this.#onConfigCheckError = options.onConfigCheckError;
+    this.#zcodeBuiltinSource = options.zcodeBuiltinEnvironment
+      ? new EndpointScopedZCodeBuiltinSource({
+          bundledFilePath: options.zcodeBuiltinFilePath,
+          ...options.zcodeBuiltinEnvironment,
+        })
+      : new NodeZCodeBuiltinProviderConfigSource({
+          bundledFilePath: options.zcodeBuiltinFilePath,
+          activeFilePath: options.zcodeBuiltinActiveFilePath,
+          watch: options.watch,
+        });
+    this.#remoteSynchronizer =
+      options.zcodeBuiltinRemote &&
+      this.#zcodeBuiltinSource instanceof NodeZCodeBuiltinProviderConfigSource
+        ? new ZCodeBuiltinRemoteSynchronizer({
+            source: this.#zcodeBuiltinSource,
+            ...options.zcodeBuiltinRemote,
+          })
+        : undefined;
+    this.#onRemoteRefreshError = options.onZCodeBuiltinRefreshError;
     this.#personalRepository = new NodePersonalProviderConfigRepository({
       filePath: options.personalFilePath,
       onRecovery: options.onPersonalConfigRecovery,
@@ -57,16 +89,18 @@ export class NodeProviderConfigRuntime {
     });
   }
 
-  resolveZCodeBuiltinFilePath(): Promise<string> {
-    return Promise.resolve(this.#zcodeBuiltinSource.filePath);
+  resolveZCodeBuiltinActiveFilePath(): Promise<string> {
+    return this.#zcodeBuiltinSource instanceof NodeZCodeBuiltinProviderConfigSource
+      ? Promise.resolve(this.#zcodeBuiltinSource.activeFilePath)
+      : this.#zcodeBuiltinSource.resolveActiveFilePath();
   }
 
   get personalRepository(): import("@zcode/provider").PersonalProviderConfigRepository {
     return this.#personalRepository;
   }
 
-  /** 在本地配置检查周期中恢复未对齐依赖。 */
-  onDidCheckConfig(listener: () => Promise<void>): () => void {
+  /** Environment 同一周期检查中恢复未对齐依赖，不被下载 TTL 或失败挡住。 */
+  onDidCheckZCodeBuiltin(listener: () => Promise<void>): () => void {
     this.#checkListeners.add(listener);
     return () => this.#checkListeners.delete(listener);
   }
@@ -77,8 +111,12 @@ export class NodeProviderConfigRuntime {
     const startPromise = this.configService.read().then(() => {
       if (this.#disposed) return;
       void this.#checkBackground();
-      // 只有注册了依赖恢复 owner 的进程才需要周期任务。
-      if (this.#checkListeners.size > 0) {
+      // Managed Worker 无下载配置也无恢复 owner，不建立周期任务。
+      if (
+        this.#remoteSynchronizer ||
+        this.#zcodeBuiltinSource instanceof EndpointScopedZCodeBuiltinSource ||
+        this.#checkListeners.size > 0
+      ) {
         this.#checkTimer = setInterval(() => {
           void this.#checkBackground();
         }, 60_000);
@@ -92,16 +130,25 @@ export class NodeProviderConfigRuntime {
     return startPromise;
   }
 
+  refreshZCodeBuiltin(options?: { readonly force?: boolean }): Promise<ZCodeBuiltinRefreshResult> {
+    if (this.#disposed) return Promise.resolve("disposed");
+    if (this.#zcodeBuiltinSource instanceof EndpointScopedZCodeBuiltinSource) {
+      return this.#zcodeBuiltinSource.refresh(options);
+    }
+    return this.#remoteSynchronizer?.refresh(options) ?? Promise.resolve("skipped");
+  }
+
   #checkBackground(): Promise<void> {
     if (this.#disposed) return Promise.resolve();
     if (this.#checkInFlight) return this.#checkInFlight;
-    const check = Promise.allSettled(
-      [...this.#checkListeners].map((listener) => Promise.resolve().then(listener)),
-    )
+    const check = Promise.allSettled([
+      this.refreshZCodeBuiltin(),
+      ...[...this.#checkListeners].map((listener) => Promise.resolve().then(listener)),
+    ])
       .then((results) => {
         if (this.#disposed) return;
         for (const result of results)
-          if (result.status === "rejected") this.#onConfigCheckError?.(result.reason);
+          if (result.status === "rejected") this.#onRemoteRefreshError?.(result.reason);
       })
       .finally(() => {
         if (this.#checkInFlight === check) this.#checkInFlight = null;
@@ -116,6 +163,7 @@ export class NodeProviderConfigRuntime {
     if (this.#checkTimer) clearInterval(this.#checkTimer);
     this.#checkTimer = null;
     this.#checkListeners.clear();
+    this.#remoteSynchronizer?.dispose();
     this.configService.dispose();
     this.#personalRepository.dispose();
     this.#zcodeBuiltinSource.dispose();

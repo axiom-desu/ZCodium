@@ -93,15 +93,13 @@
   },
   "scripts": {
     "build": "tsc",
-    "test": "node --import tsx --test --test-isolation=none test/*.test.ts",
     "clean": "node ../../scripts/clean-dist.mjs",
     "typecheck": "tsc --noEmit",
     "lint": "oxlint src",
-    "lint:fix": "oxlint --fix src"
+    "lint:fix": "oxlint --write src"
   },
   "dependencies": {
     "@ai-sdk/anthropic": "3.0.81",
-    "@ai-sdk/google": "3.0.135",
     "@ai-sdk/openai": "^3.0.58",
     "@ai-sdk/openai-compatible": "^2.0.58",
     "@modelcontextprotocol/client": "2.0.0",

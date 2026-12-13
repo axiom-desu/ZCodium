@@ -2,8 +2,6 @@ import { createHash } from "node:crypto";
 import { mkdir, readdir, readFile, rm, stat, writeFile } from "node:fs/promises";
 import { existsSync } from "node:fs";
 import { join, relative, resolve, sep } from "node:path";
-import { OFFICE_VIEWER_RUNTIME_PATHS } from "@zcode/shared/builtin-plugin-assets";
-import { validateOfficeViewerRuntimeAssets } from "@zcode/shared/office-viewer-assets";
 
 export const seaOfficialPluginAssetPrefix = "zcode-official-plugins/";
 export const seaOfficialPluginManifestAssetKey = `${seaOfficialPluginAssetPrefix}manifest.json`;
@@ -19,45 +17,7 @@ const browserUseRequiredRuntimePaths = [
   "skills/web-gui-tester/SKILL.md",
 ];
 
-// 文档插件查看面板的构建产物（office-runtime 输出到各插件 dist/）。
-// 直接从 shared 清单引用，避免 SEA 与 seed/desktop/remote 的必需资产集合漂移。
-const officeViewerRuntimePaths = [...OFFICE_VIEWER_RUNTIME_PATHS];
-
 export const officialSeaPlugins = [
-  {
-    marketplace: "zcode-plugins-official",
-    name: "visualize",
-    packageName: "@zcode/visualize-plugin",
-    requiresRuntime: false,
-    requiredSeedPaths: [
-      "skills/visualize/SKILL.md",
-      "skills/visualize/references/api.md",
-      "skills/visualize/references/styles.md",
-      "skills/visualize/tweak.md",
-      "skills/visualize/LICENSE.md",
-      "skills/visualize/scripts/render.py",
-      "skills/visualize/assets/visualize.css",
-      "skills/visualize/assets/visualize.html",
-      "skills/visualize/assets/calendar.js",
-      "skills/visualize/assets/runtime-manifest.json",
-      "skills/visualize/scripts/vendor.py",
-      "skills/visualize/assets/vendor/manifest.json",
-      "skills/visualize/assets/vendor/floating-ui-core-1.7.3.min.js",
-      "skills/visualize/assets/vendor/floating-ui-core-1.7.3.min.js.LICENSE",
-      "skills/visualize/assets/vendor/floating-ui-dom-1.7.4.min.js",
-      "skills/visualize/assets/vendor/floating-ui-dom-1.7.4.min.js.LICENSE",
-      "skills/visualize/assets/vendor/lucide-1.17.0.min.js",
-      "skills/visualize/assets/vendor/lucide-1.17.0.min.js.LICENSE",
-      "skills/visualize/assets/vendor/d3-7.9.0.min.js",
-      "skills/visualize/assets/vendor/d3-7.9.0.min.js.LICENSE",
-      "skills/visualize/widgets/calendar.md",
-      "skills/visualize/examples/calendar.html",
-      "skills/visualize/assets/standalone-host-bridge.js",
-      "skills/visualize/assets/standalone-shell.js",
-    ],
-    rootPath: join("packages", "visualize-plugin"),
-    version: "0.1.0",
-  },
   {
     // node_repl 宿主：Browser Use 与 Computer Use 共用的运行时产物，自己不是面向用户的插件
     // （无 skill、无市场 listing）。它必须始终随发布物嵌入，否则任一能力启用时都没有宿主可跑。
@@ -67,9 +27,10 @@ export const officialSeaPlugins = [
     requiresRuntime: true,
     requiredRuntimePaths: ["dist/mcp/server.js"],
     rootPath: join("packages", "node-repl-host"),
-    version: "0.6.1",
+    version: "0.6.0",
   },
   {
+
     marketplace: "zcode-plugins-official",
     name: "browser-use",
     packageName: "@zcode/browser-use-plugin",
@@ -81,63 +42,6 @@ export const officialSeaPlugins = [
     // SEA 清单仍指向旧版时，runtime 会与官方 definition 精确匹配失败，
     // 导致发布产物不 seed browser-use，进而无法装配宿主 node_repl MCP。
     version: "0.5.1",
-  },
-  {
-    marketplace: "zcode-plugins-official",
-    name: "documents",
-    packageName: "@zcode/documents-plugin",
-    // 0.2.0 起带查看面板：SEA 必须在嵌入前校验 office-runtime 构建出的 server 与面板资源。
-    requiresRuntime: true,
-    requiredRuntimePaths: officeViewerRuntimePaths,
-    requiredSeedPaths: [
-      "agents/visual-judge.md",
-      "skills/docx/SKILL.md",
-      "skills/docx-viewer/SKILL.md",
-    ],
-    rootPath: join("packages", "documents-plugin"),
-    version: "0.2.0",
-  },
-  {
-    marketplace: "zcode-plugins-official",
-    name: "pdf",
-    packageName: "@zcode/pdf-plugin",
-    requiresRuntime: true,
-    requiredRuntimePaths: officeViewerRuntimePaths,
-    requiredSeedPaths: [
-      "agents/visual-judge.md",
-      "skills/pdf/SKILL.md",
-      "skills/pdf-viewer/SKILL.md",
-    ],
-    rootPath: join("packages", "pdf-plugin"),
-    version: "0.2.1",
-  },
-  {
-    marketplace: "zcode-plugins-official",
-    name: "presentations",
-    packageName: "@zcode/presentations-plugin",
-    requiresRuntime: true,
-    requiredRuntimePaths: officeViewerRuntimePaths,
-    requiredSeedPaths: [
-      "agents/visual-judge.md",
-      "skills/pptx/SKILL.md",
-      "skills/pptx-viewer/SKILL.md",
-    ],
-    rootPath: join("packages", "presentations-plugin"),
-    version: "0.2.0",
-  },
-  {
-    marketplace: "zcode-plugins-official",
-    name: "spreadsheets",
-    packageName: "@zcode/spreadsheets-plugin",
-    requiresRuntime: true,
-    requiredRuntimePaths: officeViewerRuntimePaths,
-    requiredSeedPaths: [
-      "agents/visual-judge.md",
-      "skills/xlsx/SKILL.md",
-      "skills/xlsx-viewer/SKILL.md",
-    ],
-    rootPath: join("packages", "spreadsheets-plugin"),
-    version: "0.2.0",
   },
 ];
 
@@ -162,9 +66,6 @@ export const collectSeaOfficialPluginAssets = async ({
     // 只提供 skills 的内容型插件没有 MCP server，用 requiresRuntime:false 跳过校验；
     // 其余运行时插件仍要在此校验，避免发布缺失可执行入口的产物。
     if (requireRuntime && plugin.requiresRuntime !== false) assertPluginRuntime(pluginRoot, plugin);
-    // office 面板不能只校验三个入口：SEA 也必须展开构建 manifest 验证字体/worker/wasm/NOTICE。
-    const officeKinds = await readOfficeKinds(pluginRoot);
-    if (officeKinds.length > 0) await validateOfficeViewerRuntimeAssets(pluginRoot, officeKinds);
 
     const pluginFiles = [];
     for await (const sourcePath of walkFiles(pluginRoot)) {
@@ -229,14 +130,8 @@ export const collectSeaOfficialPluginAssets = async ({
   };
 };
 
-async function readOfficeKinds(pluginRoot) {
-  const pkg = JSON.parse(await readFile(join(pluginRoot, "package.json"), "utf8"));
-  const kinds = pkg?.office?.kinds;
-  return Array.isArray(kinds) ? kinds.filter((kind) => typeof kind === "string") : [];
-}
-
 function assertPluginRoot(pluginRoot, plugin) {
-  if (!existsSync(join(pluginRoot, ".zcodium-plugin", "plugin.json"))) {
+  if (!existsSync(join(pluginRoot, ".zcode-plugin", "plugin.json"))) {
     throw new Error(`Missing ${plugin.name} plugin manifest at ${pluginRoot}`);
   }
 }
@@ -290,7 +185,7 @@ const shouldSkipDirectory = (name) =>
 
 const includedTopLevelPaths = new Set([
   ".mcp.json",
-  ".zcodium-plugin",
+  ".zcode-plugin",
   "README.md",
   // SEA 资源采集曾只允许 skills/commands，导致 document-skills 的 judge 子代理未进入可执行文件。
   "agents",
@@ -321,7 +216,7 @@ const modeForSeedFile = (filePath, sourceMode) => {
 
   const normalizedPath = toPosixPath(filePath);
   if (/(?:^|\/)dist\/mcp\/server\.js$/i.test(normalizedPath)) return 0o755;
-  if (normalizedPath.startsWith("hooks/") && !/\.(json|md|txt)$/iu.test(normalizedPath)) {
+  if (/^hooks\//u.test(normalizedPath) && !/\.(json|md|txt)$/iu.test(normalizedPath)) {
     return 0o755;
   }
 

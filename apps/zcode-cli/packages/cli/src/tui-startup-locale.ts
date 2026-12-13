@@ -33,7 +33,7 @@ export function resolveTuiStartupLocale({
     workingDirectory,
   });
 
-  // Model-setup startup renders local TUI panels before ZCodeApp
+  // login-required startup renders local TUI panels before ZCodeApp
   // exists, so the CLI boundary must resolve persisted ui.locale itself.
   return resolveLocale(configResult.config.ui.locale, options.detectedLocale);
 }

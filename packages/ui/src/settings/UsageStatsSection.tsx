@@ -1,13 +1,34 @@
 import { AppUsagePanel } from "@/settings/usage-stats/AppUsagePanel.js";
-import { CodingPlanQuotaPanel } from "@/settings/usage-stats/CodingPlanQuotaPanel.js";
+import {
+  CodingPlanUsagePanel,
+  type CodingPlanUsageSource,
+} from "@/settings/usage-stats/CodingPlanUsagePanel.js";
 
-export function UsageStatsSection() {
-  // 使用统计由 Agent 本地记录提供；剩余额度用用户自己填的 Coding Plan API Key 查询，
-  // 两者都不依赖账号登录，也不互相覆盖各自的加载与失败状态。
+export type UsageStatsSectionTab = "app" | "codingPlan" | `codingPlan:${string}`;
+
+export function UsageStatsSection({
+  activeTab,
+  providerSourcesLoading,
+  workspaceIdentity,
+  workspacePath,
+  selectedCodingPlanSource,
+}: {
+  activeTab: UsageStatsSectionTab;
+  providerSourcesLoading: boolean;
+  workspaceIdentity?: string;
+  workspacePath?: string;
+  selectedCodingPlanSource?: CodingPlanUsageSource | null;
+}) {
+  if (activeTab === "app") {
+    return <AppUsagePanel />;
+  }
+
   return (
-    <div className="space-y-6">
-      <CodingPlanQuotaPanel />
-      <AppUsagePanel />
-    </div>
+    <CodingPlanUsagePanel
+      loadingSources={providerSourcesLoading}
+      workspaceIdentity={workspaceIdentity}
+      workspacePath={workspacePath}
+      selectedSource={selectedCodingPlanSource}
+    />
   );
 }

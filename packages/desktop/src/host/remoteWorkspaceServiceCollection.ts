@@ -1,8 +1,8 @@
 /* eslint-disable max-lines -- 远程 workspace 服务注册需集中维护，以保持依赖注入顺序 */
 import {
   ServiceCollection,
-  buildHostSessionRuntimePreferences,
   IFileService,
+  IMediaPreviewService,
   IGitService,
   IGitCheckpointService,
   ISystemService,
@@ -14,9 +14,8 @@ import {
   IZCodeAgentService,
   IZCodeSessionService,
   IConversationShareService,
-  IProjectService,
-  IBotsService,
   IFileWatcherService,
+  IOAuthService,
   IModelSelectionService,
   IProviderSettingsService,
   IUsageStatsService,
@@ -38,6 +37,7 @@ import {
   type IServiceAccessor,
 } from "@zcode/services";
 import {
+  ConversationShareHttpClient,
   ConversationShareService,
   createSettingService,
   createCredentialService,
@@ -45,21 +45,32 @@ import {
   createNodeApiClient,
   createHostApiNetworkTransport,
   registerHostApiNetworkTransportForDispose,
+  createOAuthService,
+  createOAuthProviderLogoutHandler,
+  createAccountProviderCredentialStore,
+  createAccountProviderCredentialService,
+  createAccountProviderRequestAuthService,
+  createAccountRequestAuthService,
+  resolveCurrentAccountAccess,
+  resolveAccountTeamPlanRuntimeApiKey,
   createSettingsSyncService,
-  createBotsService,
   createUsageStatsService,
+  createMediaPreviewService,
   createCodingPlanSubscriptionService,
   createClientScenesService,
   createServiceLogger,
   createSubagentsService,
   createMemoryService,
   createRemoteConversationShareArtifactSource,
-  createLegacySingleRootProjectService,
+  OAuthCredentialRepo,
 } from "@zcode/services/node";
 import {
-  buildServerRemoteWorkspaceIdentity,
-  remoteHostIdFromWorkspaceIdentity,
+  BIGMODEL_PROVIDER_ID,
+  buildRuntimeZCodeApiUrl,
+  DEFAULT_ZCODE_MODEL_CONTEXT_BUDGET_STRATEGY,
+  type ProviderFamilyDomain,
   type ZCodeSessionRuntimePreferencesResult,
+  ZAI_PROVIDER_ID,
 } from "@zcode/shared";
 import { assertLegacyRemoteWorkspaceRpcContract } from "./legacyRemoteWorkspaceRpcContract.js";
 import {
@@ -67,54 +78,8 @@ import {
   registerRemoteProviderProvisioningExecutor,
 } from "./remoteProviderProvisioningService.js";
 
-/**
- * Source Server 的项目事实归远端 Host（远端 SQLite 是唯一权威）。
- *
- * - 握手声明 virtualProjects：直接使用远端 Project channel 代理；
- * - 旧 Server 缺失该能力：构造显式 legacy single-root 只读适配（真实服务，不是假 undefined proxy），
- *   树查询只读远端 file/task/setting，绝不启动 Agent。
- */
-export function resolveServerProjectService(params: {
-  serverId: string;
-  virtualProjects?: boolean;
-  services: {
-    project?: IProjectService;
-    system: ISystemService;
-    file: IFileService;
-    settings: ISettingService;
-    tasks: IZCodeTaskService;
-  };
-}): IProjectService {
-  if (params.virtualProjects) {
-    if (!params.services.project)
-      throw new Error("Remote virtual-project RPC registration incomplete");
-    return params.services.project;
-  }
-  const hostId = remoteHostIdFromWorkspaceIdentity(
-    buildServerRemoteWorkspaceIdentity({ serverId: params.serverId, workspacePath: "/" }),
-  );
-  if (!hostId) throw new Error("Invalid Source Server workspace identity");
-  return createLegacySingleRootProjectService({
-    hostId,
-    directories: {
-      info: () => params.services.system.info(),
-      read: (input) => params.services.file.readdir(input),
-    },
-    readSettings: () => params.services.settings.get(),
-    readTasks: ({ workspacePath, kind }) => {
-      const tasks = params.services.tasks;
-      const scope = { workspacePath };
-      return kind === "pinned"
-        ? tasks.listPinnedTasks(scope)
-        : kind === "archived"
-          ? tasks.listArchivedTasks(scope)
-          : tasks.listTasks(scope);
-    },
-    ensureConversation: async () => (await params.services.file.ensureConversationWorkspace()).path,
-  });
-}
-
 const runtimePreferencesLogger = createServiceLogger("remote-runtime-preferences");
+const ZCODE_JWT_TOKEN_KEY = "zcodejwttoken";
 
 export function createRemoteWorkspaceServiceCollection(params: {
   clientConfigService: IClientConfigService;
@@ -125,9 +90,6 @@ export function createRemoteWorkspaceServiceCollection(params: {
   createRemotePromptAttachmentTaskService: <T extends object>(service: T) => T;
   createRemotePromptAttachmentSessionService: <T extends object>(service: T) => T;
   promptAttachmentTransferService: IPromptAttachmentTransferService;
-  /** 握手得到的 Source 身份与能力；缺失时保持旧的 connectionServices 行为。 */
-  sourceServerId?: string;
-  virtualProjects?: boolean;
   runtimePreferencesBridge: {
     onError: (error: unknown) => void;
   };
@@ -135,6 +97,9 @@ export function createRemoteWorkspaceServiceCollection(params: {
   assertLegacyRemoteWorkspaceRpcContract(params.connectionServices);
   const localSettingService = createSettingService();
   const localCredentialService = createCredentialService();
+  const localAccountProviderCredentialStore = createAccountProviderCredentialStore({
+    credentialService: localCredentialService,
+  });
   const hostApiNetworkTransport = createHostApiNetworkTransport(async () => {
     const settings = await localSettingService.get();
     return {
@@ -147,11 +112,81 @@ export function createRemoteWorkspaceServiceCollection(params: {
     fetchImpl: hostApiNetworkTransport.fetch,
   });
   const localBroadcastService = createBroadcastService(params.parentPort);
+  let handleOAuthProviderLogout: ReturnType<typeof createOAuthProviderLogoutHandler> | null = null;
+  const localOAuthCredentialRepo = new OAuthCredentialRepo(localCredentialService, {
+    onCorruptOAuthSessionCleared: async (providers) => {
+      // remote workspace host 读写的是本机 OAuth 凭据。
+      // 损坏恢复必须和 local host 一样清理 Start/Coding Plan 派生 provider，避免手机 remote 残留旧 key。
+      await Promise.all(
+        providers.map((provider) => handleOAuthProviderLogout?.(provider) ?? Promise.resolve()),
+      );
+    },
+  });
+  const localAccountProviderCredentialService = createAccountProviderCredentialService({
+    credentialStore: localAccountProviderCredentialStore,
+    async loadOAuthAccessToken(family) {
+      const providerId = family === "zai" ? ZAI_PROVIDER_ID : BIGMODEL_PROVIDER_ID;
+      return (await localOAuthCredentialRepo.loadTokenSet(providerId))?.accessToken ?? null;
+    },
+    // desktop-attached remote 只复用本机已解析或旧存储中的 Key；远端刷新仍由本机正式账号链负责。
+    resolveProviderApiKey: async () => null,
+  });
+  const readLocalAccountProviderSettings = async () => {
+    const settings = await localSettingService.get();
+    return {
+      providerFamilyDomain: settings.providerFamilyDomain ?? null,
+      selections: settings.providerFamilyConnectionSelections ?? {},
+    };
+  };
+  const loadLocalAccountIdentity = async (family: ProviderFamilyDomain) => {
+    const providerId = family === "zai" ? ZAI_PROVIDER_ID : BIGMODEL_PROVIDER_ID;
+    return (await localOAuthCredentialRepo.loadUserProfile(providerId))?.id ?? null;
+  };
+  const localAccountRequestAuthService = createAccountRequestAuthService(
+    createAccountProviderRequestAuthService({
+      resolveCurrentAccountAccess: (access) =>
+        resolveCurrentAccountAccess({
+          access,
+          readSettings: readLocalAccountProviderSettings,
+          loadAccountIdentity: loadLocalAccountIdentity,
+        }),
+      loadOAuthTokenSet: (providerId) => localOAuthCredentialRepo.loadTokenSet(providerId),
+      async loadIndividualPlanApiKey(providerId, family) {
+        const oauthProviderId = family === "zai" ? ZAI_PROVIDER_ID : BIGMODEL_PROVIDER_ID;
+        const accountIdentity = (await localOAuthCredentialRepo.loadUserProfile(oauthProviderId))
+          ?.id;
+        if (!accountIdentity) return null;
+        return localAccountProviderCredentialService.loadCodingPlanApiKey({
+          providerId,
+          family,
+          accountIdentity,
+        });
+      },
+      resolveTeamPlanApiKey: (access) =>
+        resolveAccountTeamPlanRuntimeApiKey({
+          apiClient: localApiClient,
+          credentialService: localCredentialService,
+          access,
+        }),
+    }),
+  );
   const localCodingPlanSubscriptionService = createCodingPlanSubscriptionService({
     apiClient: localApiClient,
+    credentialService: localCredentialService,
+  });
+  handleOAuthProviderLogout = createOAuthProviderLogoutHandler({
+    accountProviderCredentialStore: localAccountProviderCredentialStore,
+  });
+  const conversationShareClient = new ConversationShareHttpClient({
+    // 远端 workspace 的分享也必须使用真实 API；本地 Mock 仅用于单测，不生成无法跨进程访问的链接。
+    apiClient: localApiClient,
+    baseUrl: buildRuntimeZCodeApiUrl(process.env, "/api/v1"),
+    tokenProvider: async () =>
+      (await localCredentialService.load(ZCODE_JWT_TOKEN_KEY))?.trim() || null,
   });
   const conversationShareService = new ConversationShareService({
     zcodeAgentService: params.connectionServices.zcodeAgentService,
+    client: conversationShareClient,
     artifactSource: createRemoteConversationShareArtifactSource(
       params.connectionServices.fileService,
     ),
@@ -223,10 +258,20 @@ export function createRemoteWorkspaceServiceCollection(params: {
         try {
           // 与本地 Host 同源：固定预算不依赖配置网关，远程/手机偏好响应不再串行等待网络。
           const settings = await trackStage("settings", localSettingService.get());
+          const modelContextBudgetStrategy = DEFAULT_ZCODE_MODEL_CONTEXT_BUDGET_STRATEGY;
           resolution = {
             status: "resolved",
-            // remote workspace 与本地 Host 保持同一 scope 边界，首次执行不得再次等待 client config。
-            preferences: buildHostSessionRuntimePreferences({ settings, scope: request.scope }),
+            preferences: {
+              askUserQuestionAutoResolutionEnabled:
+                settings.askUserQuestionAutoResolutionEnabled !== false,
+              nativeSearchEnhancementsEnabled: settings.nativeSearchEnhancementsEnabled !== false,
+              memoryEnabled: settings.memoryEnabled === true,
+              modelContextBudgetStrategy,
+              // remote workspace 与本地 Host 保持同一 scope 边界，首次执行不得再次等待 client config。
+              ...(request.scope === "user-execution" && settings.integratedTerminalShell
+                ? { integratedTerminalShell: settings.integratedTerminalShell }
+                : {}),
+            },
           };
         } catch (error) {
           resolution = {
@@ -263,7 +308,7 @@ export function createRemoteWorkspaceServiceCollection(params: {
   // Web 手机远控进入 SSH task 时只连到 remote workspace host，
   // 没有桌面 renderer 那层 `baseServices + remoteServices` 合并。
   // 因此这里为 remote workspace host 补齐本地全局 channel；文件、终端、ZCode Agent 仍来自远端，
-  // 设置、凭据、模型供应商和 settings-sync 继续读写本机配置。
+  // 设置、凭据、OAuth、模型供应商和 settings-sync 继续读写本机配置。
   const services = new ServiceCollection()
     .register(IFileService, params.connectionServices.fileService)
     .register(IGitService, params.connectionServices.gitService)
@@ -277,20 +322,14 @@ export function createRemoteWorkspaceServiceCollection(params: {
     .register(IZCodeAgentService, params.connectionServices.zcodeAgentService)
     .register(IZCodeSessionService, remoteZCodeSessionService)
     .register(IConversationShareService, conversationShareService)
+    .register(IFileWatcherService, params.connectionServices.fileWatcherService)
     .register(
-      IBotsService,
-      createBotsService({
-        credentialService: localCredentialService,
-        zcodeTaskService: remoteZCodeTaskService,
-        broadcastService: localBroadcastService,
-        settingService: localSettingService,
-        modelSelectionService: params.connectionServices.modelSelectionService,
-        // 修复原因：remote workspace host 首屏只需要远端文件/agent 能力；
-        // bot 启动后台任务如果立即轮询或 getAll，会重复拉本机 preset 并放大 SSH/Docker 连接耗时。
-        runStartupBackgroundTasks: false,
+      IOAuthService,
+      createOAuthService(localCredentialService, {
+        apiClient: localApiClient,
+        onProviderLogout: handleOAuthProviderLogout,
       }),
     )
-    .register(IFileWatcherService, params.connectionServices.fileWatcherService)
     // Provider/Model 事实属于目标 Environment。远端 workspace 的选择和设置视图
     // 必须直接读取远端 Registry，不能继续显示 Desktop 本地 Provider。
     .register(IModelSelectionService, params.connectionServices.modelSelectionService)
@@ -298,12 +337,15 @@ export function createRemoteWorkspaceServiceCollection(params: {
     .register(
       IUsageStatsService,
       createUsageStatsService({
+        apiClient: localApiClient,
+        accountRequestAuthService: localAccountRequestAuthService,
+        credentialService: localCredentialService,
         zcodeAgentService: params.connectionServices.zcodeAgentService,
       }),
     )
     .register(ICodingPlanSubscriptionService, localCodingPlanSubscriptionService)
     .register(IClientConfigService, params.clientConfigService)
-    .register(IClientScenesService, createClientScenesService())
+    .register(IClientScenesService, createClientScenesService({ apiClient: localApiClient }))
     // 远端 workspace 的项目级 skills/plugins/commands 位于 SSH/Docker 文件系统。
     // 这里必须透出远端服务，避免本机服务拿远端 workspacePath 去本机目录扫描。
     .register(ISkillsService, params.connectionServices.skillsService)
@@ -324,27 +366,5 @@ export function createRemoteWorkspaceServiceCollection(params: {
     .register(IPromptAttachmentTransferService, params.promptAttachmentTransferService);
   registerHostApiNetworkTransportForDispose(services, hostApiNetworkTransport);
   registerRemoteProviderProvisioningExecutor(services, remoteProviderProvisioningService);
-  // 只有握手声明 virtualProjects 的远端才注册 Project channel 代理；旧远端保留 workspace/reconnect 行，
-  // 由显式 legacy single-root 只读适配承接，不创建本机假项目，也不隐式升级组织能力。
-  if (params.virtualProjects) {
-    if (!params.connectionServices.projectService)
-      throw new Error("Remote virtual-project RPC registration incomplete");
-    services.register(IProjectService, params.connectionServices.projectService);
-  } else if (params.sourceServerId) {
-    services.register(
-      IProjectService,
-      resolveServerProjectService({
-        serverId: params.sourceServerId,
-        services: {
-          system: params.connectionServices.systemService,
-          file: params.connectionServices.fileService,
-          settings: params.connectionServices.settingService,
-          tasks: remoteZCodeTaskService,
-        },
-      }),
-    );
-  } else if (params.connectionServices.projectService) {
-    services.register(IProjectService, params.connectionServices.projectService);
-  }
   return services;
 }

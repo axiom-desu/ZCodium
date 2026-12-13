@@ -7,11 +7,12 @@ import { randomUUID } from "node:crypto";
 import { existsSync, mkdirSync, writeFileSync } from "node:fs";
 import { dirname, isAbsolute, join, resolve } from "node:path";
 import { Emitter } from "@zcode/rpc";
-import { GEN_UI_OUTPUT_DIRECTORY, GEN_UI_OUTPUT_ROOT_ENV } from "@zcode/shared/node";
-import { getAppConfigDir } from "../paths.js";
 import {
   parseZCodeProcessDiagnostic,
   ZCODE_AGENT_LIFECYCLE_LOG_MARKER,
+  ZCODE_PROCESS_DIAGNOSTIC_NAME_MAX_CHARS,
+  ZCODE_PROCESS_DIAGNOSTIC_MESSAGE_MAX_CHARS,
+  ZCODE_PROCESS_DIAGNOSTIC_STACK_MAX_CHARS,
 } from "@zcode/shared/process-diagnostic";
 import {
   ZCODE_AGENT_RUNTIME,
@@ -20,14 +21,10 @@ import {
   resolveWorkspaceKey,
   resolveZCodeRuntimeEnv,
   sanitizeZCodeRuntimeEnv,
-  safeDiagnosticFrames,
-  DiagnosticRecordSchema,
 } from "@zcode/shared";
 import {
-  findDevZCodeCliRustBinary,
   findZCodeAgentRuntimeBinary,
   findZCodeAgentRuntimeNodeBundle,
-  findZCodeCliRustBinary,
 } from "../runtime-tools/providerRuntimeResolver.js";
 import { isEffectiveDevelopmentNodeEnv } from "#src/runtime-tools/nodeEnv.js";
 import { createServiceLogger } from "#src/logger/serviceLogger.js";
@@ -39,18 +36,9 @@ import { shouldSpawnInDetachedProcessGroup } from "../process/processTreeTermina
 import type { RuntimeProcessLifecycleReporter } from "../process/runtimeProcessLifecycle.js";
 import { buildAgentWorkspaceIdentityEnv } from "../runtime-tools/agentProxyEnv.js";
 
-/**
- * 存储准备 transport 的唯一描述。Host 据此选择 Worker 还是原生进程，不再有第二份能力字段。
- * - node-worker：运行同一 CLI bundle 的存储 Worker（已知 JS runtime）。
- * - native-process：复用 resolved command/args/cwd/env 启动原生进程。
- */
-export type ZCodeAgentStoragePreparation =
-  | { kind: "node-worker"; entry: string }
-  | { kind: "native-process" };
-
 export interface ZCodeAgentCommand {
-  /** 存储准备 transport；未知自定义/旧部署命令不设置。 */
-  storagePreparation?: ZCodeAgentStoragePreparation;
+  /** 本地配套 CLI bundle 的存储专用 Worker 入口；远端/自定义命令不推断能力。 */
+  storagePreparationEntry?: string;
   /** 本次部署的 Agent 支持迁移前的启动通知；旧自定义命令保持原协议。 */
   supportsStorageStartup?: boolean;
   command: string;
@@ -78,16 +66,13 @@ export interface ZCodeAgentProcessManagerOptions {
   /**
    * 进程泳道标识。同一 workspace 的不同泳道各走独立 manager 实例；lane 会写入
    * runtimeIdentity 与 spawn/exit 日志，便于排障区分。
-   * 缺省为 chat 主泳道，不追加任何标记。泳道标签同时决定资源遥测的角色归属：不传会被
-   * resolveCliProcessResourceRole 判成 chat，把控制面样本误计入 cli_chat。控制面 lane
-   * 必须显式传标签，见 .agents/specs/cli-lane-idle-reclaim.md。
+   * 缺省为 chat 主泳道，不追加任何标记。
    */
   lane?: string;
   /**
    * 空闲回收阈值：连接上没有请求在飞持续超过该时长，就主动回收整棵进程树，
    * 下次 getClient 透明重新拉起。只给 mcp-status 这类“按需探测、进程内挂着 MCP 子进程”
-   * 的控制面 lane 使用；chat 缺省不回收——会话在飞时回收会打断用户正在进行的对话。
-   * 见 .agents/specs/cli-lane-idle-reclaim.md。
+   * 的控制面 lane 使用；chat / plugin 缺省不回收。
    */
   idleTimeoutMs?: number;
   /**
@@ -258,12 +243,55 @@ const log = (...args: unknown[]) => serviceLog.info(undefined, ...args);
 const warnLog = (...args: unknown[]) => serviceLog.warn(undefined, ...args);
 const errorLog = (...args: unknown[]) => serviceLog.error(undefined, ...args);
 
+const AGENT_STDERR_TAIL_MAX_LINES = 20;
+const AGENT_STDERR_LINE_MAX_CHARS = 1_000;
+const AGENT_STDERR_SENSITIVE_ASSIGNMENT_PATTERN =
+  /(["']?(?:api[-_]?key|authorization|cookie|credential|password|secret|token)["']?\s*[:=]\s*)(?:"[^"]*"|'[^']*'|[^\s,;}]+)/gi;
+const AGENT_STDERR_AUTH_SCHEME_PATTERN = /\b(Bearer|Basic)\s+[A-Za-z0-9._~+/=-]+/gi;
+const AGENT_STDERR_API_KEY_PATTERN = /\b(sk-)[A-Za-z0-9_-]{16,}\b/gi;
+
+function redactAgentDiagnostic(value: string): string {
+  return (
+    value
+      .replace(AGENT_STDERR_SENSITIVE_ASSIGNMENT_PATTERN, "$1<redacted>")
+      .replace(AGENT_STDERR_AUTH_SCHEME_PATTERN, "$1 <redacted>")
+      // 裸 key 也必须在跨进程诊断和生产日志之前遮盖。
+      .replace(AGENT_STDERR_API_KEY_PATTERN, "$1<redacted>")
+  );
+}
+
 const debugLog = (...args: unknown[]) => {
   if (!isEffectiveDevelopmentNodeEnv()) {
     return;
   }
   serviceLog.debug(undefined, ...args);
 };
+
+function createAgentStderrTail(): {
+  append(line: string): void;
+  snapshot(): { lineCount: number; tail: string[] };
+} {
+  const tail: string[] = [];
+  let lineCount = 0;
+
+  return {
+    append(line) {
+      lineCount += 1;
+      const redacted = redactAgentDiagnostic(line);
+      const bounded =
+        redacted.length > AGENT_STDERR_LINE_MAX_CHARS
+          ? `${redacted.slice(0, AGENT_STDERR_LINE_MAX_CHARS)}…[truncated]`
+          : redacted;
+      tail.push(bounded);
+      if (tail.length > AGENT_STDERR_TAIL_MAX_LINES) {
+        tail.shift();
+      }
+    },
+    snapshot() {
+      return { lineCount, tail: [...tail] };
+    },
+  };
+}
 
 function parseArgsJson(raw: string | undefined): string[] | undefined {
   const trimmed = raw?.trim();
@@ -340,7 +368,7 @@ function resolveBundledWorkspaceZCodeAgentCommand(
       command: process.execPath,
       args: [entrypoint, "app-server", "--stdio"],
       // Worker 与 Electron Node 子进程的 V8 snapshot 可不同；临时存储准备继续用 JS。
-      storagePreparation: { kind: "node-worker", entry: distEntrypoint },
+      storagePreparationEntry: distEntrypoint,
       cwd: context.workspacePath,
       // 桌面端 host 运行在 Electron utility process 中，process.execPath 指向 Electron Helper。
       // 这里显式启用 Node 运行模式，避免内置 zcode-agent 被当成 Electron/Chromium 子进程启动并卡在 GPU 初始化。
@@ -364,11 +392,11 @@ function resolveDeployedZCodeAgentBinaryCommand(
   context: ZCodeAgentCommandResolverContext,
 ): ZCodeAgentCommand | null {
   // 旧 resolver 只识别 ZCODE_AGENT_SERVER_COMMAND env 和 monorepo 源码树。
-  // SSH 远端把 zcode-server.cjs 单文件部署到 ~/.zcodium/server/，宿主进程的 cwd 不在仓库内、
-  // env 也不会被 ssh exec 继承，即使 zcode-agent 已经部署到 ~/.zcodium/server/agents/glm/，
+  // SSH 远端把 zcode-server.cjs 单文件部署到 ~/.zcode/server/，宿主进程的 cwd 不在仓库内、
+  // env 也不会被 ssh exec 继承，即使 zcode-agent 已经部署到 ~/.zcode/server/agents/glm/，
   // resolver 也找不到，第一次 getClient 就抛 "ZCode agent server command is not configured"。
   // 这里复用 findZCodeAgentRuntimeBinary 的候选链（含 GLM_BINARY_PATH env、
-  // packagedResourcesPath、~/.zcodium/server/agents/glm、bundled-agents 等），
+  // packagedResourcesPath、~/.zcode/server/agents/glm、bundled-agents 等），
   // 把已部署的原生 binary 当成最终兜底，远端/桌面打包形态都能命中。
   const binaryPath = findZCodeAgentRuntimeBinary();
   if (!binaryPath) {
@@ -378,32 +406,6 @@ function resolveDeployedZCodeAgentBinaryCommand(
     command: binaryPath,
     args: ZCODE_AGENT_RUNTIME.spawnArgs,
     cwd: context.workspacePath,
-  };
-}
-
-/**
- * 解析显式选择的 Rust CLI runtime（`ZCODE_AGENT_SERVER_RUNTIME=zcode-cli-rust`）。
- *
- * 打包态优先随包 resources/rust；开发态再从仓库锚点的 Cargo target/debug（后备 release）
- * 发现。显式选择后缺 binary 必须 fail-closed——不回退 TS bundle，只有撤销选择或设为 ts
- * 才是回退（见 .agents/specs/cli-rust-m8-resolver.md）。
- */
-function resolveRustZCodeCliRuntimeCommand(
-  context: ZCodeAgentCommandResolverContext,
-): ZCodeAgentCommand {
-  const binaryPath = findZCodeCliRustBinary() ?? findDevZCodeCliRustBinary();
-  if (!binaryPath) {
-    throw new Error(
-      "ZCODE_AGENT_SERVER_RUNTIME=zcode-cli-rust 已显式选择 Rust runtime，但未找到 zcode-cli-rust binary（packaged resources 或开发态 Cargo target）；显式选择不会回退 TS。",
-    );
-  }
-  return {
-    command: binaryPath,
-    args: [...ZCODE_AGENT_RUNTIME.spawnArgs],
-    cwd: context.workspacePath,
-    // Rust 是独立可执行文件：native transport，且不需要 ELECTRON_RUN_AS_NODE。
-    storagePreparation: { kind: "native-process" },
-    supportsStorageStartup: true,
   };
 }
 
@@ -426,47 +428,16 @@ function resolveElectronRuntimeZCodeAgentCommand(
   return {
     command: process.execPath,
     args: [bundlePath, ...ZCODE_AGENT_RUNTIME.spawnArgs],
-    storagePreparation: { kind: "node-worker", entry: bundlePath },
+    storagePreparationEntry: bundlePath,
     cwd: context.workspacePath,
     // 关键：必须以纯 Node 模式启动，否则子进程会被当成 Electron/Chromium 子进程卡在 GPU 初始化。
     env: { ELECTRON_RUN_AS_NODE: "1" },
   };
 }
 
-/**
- * 解析 `ZCODE_AGENT_SERVER_RUNTIME`：未设置/空/`ts` → TS，`zcode-cli-rust` → Rust。
- * 未知值明确失败，不静默按 TS 处理（避免把拼写错误当成回退）。
- */
-export type ZCodeAgentRuntimeKind = "ts" | "zcode-cli-rust";
-
-/** 公开的 runtime 选择解析：引擎能力等只读事实也从这里取，不各自复制一份 env 判断。 */
-export function resolveZCodeAgentRuntimeKind(
-  env: Record<string, string | undefined> = process.env,
-): ZCodeAgentRuntimeKind {
-  // 显式自定义命令沿用「这是 ZCode CLI」的既有假设；过去也按 TS 语义工作，
-  // 收窄会静默关掉现存部署的功能。
-  if (env.ZCODE_AGENT_SERVER_COMMAND?.trim()) return "ts";
-  return resolveZCodeAgentRuntimeSelection(env.ZCODE_AGENT_SERVER_RUNTIME);
-}
-
-function resolveZCodeAgentRuntimeSelection(raw: string | undefined): ZCodeAgentRuntimeKind {
-  const normalized = raw?.trim().toLowerCase();
-  if (!normalized || normalized === "ts") {
-    return "ts";
-  }
-  if (normalized === "zcode-cli-rust") {
-    return "zcode-cli-rust";
-  }
-  throw new Error(
-    `未知的 ZCODE_AGENT_SERVER_RUNTIME 值 ${JSON.stringify(raw)}；只接受 "ts" 或 "zcode-cli-rust"。`,
-  );
-}
-
 export function resolveDefaultZCodeAgentCommand(
   context: ZCodeAgentCommandResolverContext,
 ): ZCodeAgentCommand | null {
-  // 显式 ZCODE_AGENT_SERVER_COMMAND 保持最高优先级与既有自定义命令语义。
-  // 未知自定义命令不推断存储能力：不设置 storagePreparation 与 supportsStorageStartup。
   const command = process.env.ZCODE_AGENT_SERVER_COMMAND?.trim();
   if (command) {
     return applyPresentationSurfaceToCommand(
@@ -479,17 +450,8 @@ export function resolveDefaultZCodeAgentCommand(
     );
   }
 
-  const runtime = resolveZCodeAgentRuntimeKind();
-  if (runtime === "zcode-cli-rust") {
-    // 显式 Rust 分支：不再走 TS bundle，缺 binary 由 resolveRust... 抛错。
-    return applyPresentationSurfaceToCommand(
-      resolveRustZCodeCliRuntimeCommand(context),
-      context.presentationSurface,
-    );
-  }
-
-  // 默认 TS：monorepo dev 源码/dist → 桌面打包态 Electron Node 跑 zcode.cjs
-  // → 已部署 native binary（远端 SSH 兜底）。不再按 Preview 文件存在自动启用 Rust。
+  // 顺序：env 显式覆盖 → monorepo dev 源码/dist（dev 改源码立刻生效，不会被远端历史装的 native binary
+  // 抢先匹配）→ 桌面打包态 Electron Node runtime 跑 zcode.cjs → 已部署 native binary（远端 SSH 兜底）。
   const bundled =
     resolveBundledWorkspaceZCodeAgentCommand(context) ??
     resolveElectronRuntimeZCodeAgentCommand(context);
@@ -535,8 +497,7 @@ function applyPresentationSurfaceToCommand(
   };
 }
 
-/** 仅供 startClient 使用；导出以便测试验证包装后能力描述不丢失。 */
-export function wrapZCodeAgentCommandWithStdioTapDevProxy(
+function wrapZCodeAgentCommandWithStdioTapDevProxy(
   command: ZCodeAgentCommand,
   workspaceKey: string,
 ): ZCodeAgentCommand {
@@ -553,11 +514,8 @@ export function wrapZCodeAgentCommandWithStdioTapDevProxy(
 
   // 开发态 raw stdio 帧数据量和消息流同级，不能打进普通 info 日志。
   // 这里只在显式开关打开时用旁路 proxy 写盘，生产构建和默认开发路径都不受影响。
-  // Bug 背景：重建命令时漏掉 storagePreparation 会让被代理命令失去存储能力；
-  // 这里原样透传能力描述，只替换 transport 包装。
   return {
     supportsStorageStartup: command.supportsStorageStartup,
-    ...(command.storagePreparation ? { storagePreparation: command.storagePreparation } : {}),
     command: process.execPath,
     args: [
       tapScript,
@@ -764,6 +722,7 @@ export class ZCodeAgentProcessManager {
         pid: managed.child.pid!,
         provider: ZCODE_AGENT_PROVIDER,
         ...(this.lane ? { lane: this.lane } : {}),
+        workspacePath: managed.workspace.workspacePath,
         readyAt: managed.readyAt!,
         startupDurationMs: Math.max(0, managed.readyAt! - managed.startedAt),
         runtimeGeneration: managed.runtimeIdentity.generation,
@@ -1067,8 +1026,6 @@ export class ZCodeAgentProcessManager {
         [ZCODE_RUNTIME_ENV_KEY]: runtimeEnv,
         ...spawnEnv,
         ...effectiveCommand.env,
-        // 生成文件根目录由执行端 Host 唯一决定，保证 Agent 写入与 Host 读取授权一致。
-        [GEN_UI_OUTPUT_ROOT_ENV]: join(getAppConfigDir(), GEN_UI_OUTPUT_DIRECTORY),
         // 身份/隔离语义使用 workspaceIdentity；cwd 继续使用 workspacePath。
         ...buildAgentWorkspaceIdentityEnv(params.workspaceIdentity),
         ...buildE2EAgentCoverageEnv(),
@@ -1076,8 +1033,7 @@ export class ZCodeAgentProcessManager {
       stdio: ["pipe", "pipe", "pipe"],
     });
     const startedAt = Date.now();
-    // stderr只计行数；历史tail会复制模型或工具原文，不能作为诊断缓存。
-    let stderrLineCount = 0;
+    const stderrTail = createAgentStderrTail();
     const transport = new ZCodeStdioTransport(child, {
       onStderrLine: (line) => {
         const diagnostic = parseZCodeProcessDiagnostic(line);
@@ -1089,14 +1045,34 @@ export class ZCodeAgentProcessManager {
               pid: child.pid!,
               provider: ZCODE_AGENT_PROVIDER,
               ...(this.lane ? { lane: this.lane } : {}),
+              workspacePath: params.workspacePath,
               runtimeGeneration,
               runtimeInstanceId,
-              diagnostic,
+              diagnostic: {
+                ...diagnostic,
+                // 脱敏占位符可能比原文长，必须再次限长，避免 IPC schema 拒绝合法异常。
+                name: redactAgentDiagnostic(diagnostic.name).slice(
+                  0,
+                  ZCODE_PROCESS_DIAGNOSTIC_NAME_MAX_CHARS,
+                ),
+                message: redactAgentDiagnostic(diagnostic.message).slice(
+                  0,
+                  ZCODE_PROCESS_DIAGNOSTIC_MESSAGE_MAX_CHARS,
+                ),
+                ...(diagnostic.stack !== undefined
+                  ? {
+                      stack: redactAgentDiagnostic(diagnostic.stack).slice(
+                        0,
+                        ZCODE_PROCESS_DIAGNOSTIC_STACK_MAX_CHARS,
+                      ),
+                    }
+                  : {}),
+              },
             }),
           );
           return;
         }
-        stderrLineCount++;
+        stderrTail.append(line);
         debugLog(line);
       },
       ownedProcessStartedAtMs: spawnRequestedAt,
@@ -1184,6 +1160,8 @@ export class ZCodeAgentProcessManager {
             provider: ZCODE_AGENT_PROVIDER,
             ...(this.lane ? { lane: this.lane } : {}),
             workspacePath: params.workspacePath,
+            command: effectiveCommand.command,
+            args: effectiveCommand.args ?? [],
             startedAt,
             runtimeGeneration,
             runtimeInstanceId,
@@ -1200,19 +1178,31 @@ export class ZCodeAgentProcessManager {
       });
     });
     child.once("error", (error) => {
+      errorLog(
+        `ZCode agent process error${this.processLifecycleReporter?.onError ? ` ${ZCODE_AGENT_LIFECYCLE_LOG_MARKER}` : ""}`,
+        {
+          workspaceKey,
+          pid: child.pid,
+          runtimeIdentity: runtimeIdentity.identity,
+          errorName: error.name,
+          errorMessage: error.message,
+          errorStack: error.stack,
+          spawnPreflight,
+        },
+      );
       const errno = error as NodeJS.ErrnoException;
-      const parsedCode = DiagnosticRecordSchema.shape.errorCode.safeParse(errno.code);
-      const errorCode = parsedCode.success ? parsedCode.data : undefined;
-      const frames = safeDiagnosticFrames(error.stack);
-      // 错误原文与spawn参数可能含用户路径/凭据；生命周期只保留标准码与应用代码位置。
-      errorLog("ZCode agent process error", { errorCode, frames });
       this.reportProcessLifecycle((reporter) =>
         reporter.onError?.({
           pid: typeof child.pid === "number" ? child.pid : null,
           provider: ZCODE_AGENT_PROVIDER,
           ...(this.lane ? { lane: this.lane } : {}),
-          errorCode,
-          frames,
+          workspacePath: params.workspacePath,
+          command: effectiveCommand.command,
+          args: effectiveCommand.args ?? [],
+          errorName: error.name || "Error",
+          ...(typeof errno.code === "string" ? { errorCode: errno.code } : {}),
+          errorMessage: error.message,
+          ...(error.stack ? { errorStack: error.stack } : {}),
           runtimeGeneration,
           runtimeInstanceId,
           occurredAt: Date.now(),
@@ -1233,6 +1223,7 @@ export class ZCodeAgentProcessManager {
       const terminationReason = managed.terminationIntent?.reason ?? managed.firstCleanupReason;
       // 协议已立即失效，但 exit 先于 stderr EOF；保留旧 runtime 闭包身份收齐最后诊断。
       await transport.waitForStderrDrain();
+      const stderr = stderrTail.snapshot();
       const exitContext = {
         workspaceKey,
         pid: child.pid,
@@ -1254,7 +1245,7 @@ export class ZCodeAgentProcessManager {
           `ZCode agent process exited unexpectedly${this.processLifecycleReporter ? ` ${ZCODE_AGENT_LIFECYCLE_LOG_MARKER}` : ""}`,
           {
             ...exitContext,
-            stderrLineCount,
+            stderr,
           },
         );
       }
@@ -1264,6 +1255,7 @@ export class ZCodeAgentProcessManager {
             pid: child.pid!,
             provider: ZCODE_AGENT_PROVIDER,
             ...(this.lane ? { lane: this.lane } : {}),
+            workspacePath: params.workspacePath,
             exitCode: code,
             signal,
             endedAt,
@@ -1273,7 +1265,10 @@ export class ZCodeAgentProcessManager {
             runtimeGeneration,
             runtimeInstanceId,
             uptimeMs: Math.max(0, endedAt - startedAt),
-            stderrLineCount,
+            stderrLineCount: stderr.lineCount,
+            ...(terminationKind === "unexpected" && stderr.tail.length > 0
+              ? { stderrTail: stderr.tail }
+              : {}),
           }),
         );
       }

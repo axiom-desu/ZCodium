@@ -1,4 +1,3 @@
-import { safeLogArgs } from "@zcode/shared";
 import { spawn, execFile } from "node:child_process";
 import { createReadStream } from "node:fs";
 import { stat } from "node:fs/promises";
@@ -64,9 +63,7 @@ export class DockerBackend implements IRemoteBackend {
       // 测试容器里可能通过 wrapper 伪造了 uname 输出，
       // 这里只在发生回退时打一条低频日志，便于排查“为何最终按 Linux 选包”。
       console.warn(
-        ...safeLogArgs([
-          `[docker] detect: uname reported ${reportedPlatform}, but kernel ostype is ${kernelOstype}; fallback to ${platform}`,
-        ]),
+        `[docker] detect: uname reported ${reportedPlatform}, but kernel ostype is ${kernelOstype}; fallback to ${platform}`,
       );
     }
 
@@ -87,7 +84,7 @@ export class DockerBackend implements IRemoteBackend {
     const parentDir = this.dirname(resolvedRemotePath);
 
     // 上传流不会帮我们创建父目录。
-    // 如果直接写入 `~/.zcodium/server/...` 这类首次连接路径，上传会因为目录不存在而失败。
+    // 如果直接写入 `~/.zcode/server/...` 这类首次连接路径，上传会因为目录不存在而失败。
     // 先显式 `mkdir -p`，再由容器当前用户写入目标文件，和 SSH/WSL 保持一致。
     await this.execSimple(`mkdir -p ${quotePosixShellArg(parentDir)}`);
 

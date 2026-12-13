@@ -1,4 +1,3 @@
-import { safeLogArgs, safeDiagnosticFrames } from "@zcode/shared";
 import type { Logger } from "@zcode/contracts";
 import type { listZCodePlugins } from "@zcode/bootstrap";
 import { createInterface } from "node:readline";
@@ -6,7 +5,7 @@ import type { GlobalOptions, RunContext } from "@zcode/shared-types";
 import type { CliEnv } from "./env.js";
 
 export type BootstrapModule = typeof import("@zcode/bootstrap");
-export type PluginListOutcome = Awaited<ReturnType<typeof listZCodePlugins>>;
+export type PluginListOutcome = ReturnType<typeof listZCodePlugins>;
 export type PluginListItem = PluginListOutcome["plugins"][number];
 export type PluginDiagnostic = PluginListOutcome["diagnostics"][number];
 export type PluginScope = "user" | "workspace";
@@ -29,7 +28,8 @@ export const BOOTSTRAP_EXPORTS = {
 } as const satisfies Record<string, keyof BootstrapModule>;
 
 export type PluginDepName = keyof typeof BOOTSTRAP_EXPORTS;
-export type PluginDepFn<K extends PluginDepName> = BootstrapModule[(typeof BOOTSTRAP_EXPORTS)[K]];
+export type PluginDepFn<K extends PluginDepName> =
+  BootstrapModule[(typeof BOOTSTRAP_EXPORTS)[K]];
 
 export type PluginsCommandOverrides = { [K in PluginDepName]?: PluginDepFn<K> };
 
@@ -108,7 +108,7 @@ export async function resolveLoadedPluginId(
   identifier: string,
 ): Promise<string> {
   if (splitPluginIdentifier(identifier).marketplace) return identifier;
-  const outcome = await (await resolveDep(deps, "listPlugins"))(baseOptions(deps));
+  const outcome = (await resolveDep(deps, "listPlugins"))(baseOptions(deps));
   const matches = outcome.plugins.filter((plugin) => plugin.name === identifier);
   if (matches.length === 1 && matches[0]) return matches[0].id;
   if (matches.length > 1) throw ambiguousPluginError(matches.map((plugin) => plugin.id));
@@ -134,10 +134,10 @@ export function reportPluginsError(
   options: GlobalOptions,
   error: unknown,
 ): number {
-  const message = JSON.stringify(safeLogArgs([error]));
+  const message = error instanceof Error ? error.message : String(error);
   ctx.stderr.write(`Error: ${message}\n`);
   if (options.verbose && error instanceof Error && error.stack) {
-    ctx.stderr.write(`${safeDiagnosticFrames(error.stack).join("\n")}\n`);
+    ctx.stderr.write(`${error.stack}\n`);
   }
   return 1;
 }

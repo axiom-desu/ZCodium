@@ -45,17 +45,14 @@ export async function runMemoryAgentLoop(input: {
     options: { abortSignal?: AbortSignal },
   ) => Promise<ToolExecutionResult>;
   maxTurns: number;
-  request: {
-    messages: readonly ModelInputMessage[];
-    tools: readonly ModelToolContract[];
-    toolSearchEnabled: boolean;
-  };
+  messages: readonly ModelInputMessage[];
   model: Model;
   rootDir: string;
+  tools: readonly ModelToolContract[];
   workingDirectory: string;
   workspaceRoot: string;
 }): Promise<MemoryAgentLoopResult> {
-  const messages = input.request.messages.map(cloneModelMessage);
+  const messages = input.messages.map(cloneModelMessage);
   let turns = 0;
 
   for (; turns < input.maxTurns; turns += 1) {
@@ -71,8 +68,7 @@ export async function runMemoryAgentLoop(input: {
       messages: mediaProjection.messages,
       options: auxiliaryModelOptions(input.model),
       // Memory agent 的 provider request 必须保留 Main 的真实工具目录；执行权限只在 tool-use 边界收窄。
-      tools: input.request.tools as ModelToolContract[],
-      toolSearchEnabled: input.request.toolSearchEnabled,
+      tools: input.tools as ModelToolContract[],
     };
     const response = await input.model.generateText(request);
     input.abortSignal?.throwIfAborted();
@@ -89,7 +85,7 @@ export async function runMemoryAgentLoop(input: {
         const decision = evaluateMemoryAgentToolPolicy({
           rootDir: input.rootDir,
           toolCall,
-          tools: input.request.tools,
+          tools: input.tools,
           workingDirectory: input.workingDirectory,
           workspaceRoot: input.workspaceRoot,
         });

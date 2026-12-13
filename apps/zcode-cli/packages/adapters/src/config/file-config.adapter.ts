@@ -1,29 +1,25 @@
 // File Config Adapter - Load and patch JSON configuration files
 
-import { existsSync, readFileSync } from "node:fs";
+import {
+  existsSync,
+  readFileSync,
+  renameSync,
+  unlinkSync,
+  writeFileSync,
+} from "node:fs";
 import { mkdir, readFile, rename, unlink, writeFile } from "node:fs/promises";
 import { homedir } from "node:os";
 import { basename, dirname, join, resolve } from "node:path";
 import type { RuntimeConfigPatch, UiLocale } from "@zcode/contracts";
-import { withFileLock } from "@zcode/shared/node";
 import { z } from "zod";
 import {
+  CANONICAL_CUA_PLUGIN_ID,
   canonicalizePluginId,
+  LEGACY_CUA_PLUGIN_ID,
   parseConfigFileToRuntimePatchWithDiagnostics,
   pluginIdAliases,
   type ConfigDiagnostic,
 } from "./schema.js";
-import {
-  migratePluginConfigInFile,
-  persistPluginConfigMigration,
-} from "./file-config-migration.js";
-import {
-  patchPluginEnabled,
-  patchPluginOptions,
-  patchPluginRemoved,
-  patchUiLocale,
-} from "./file-config-patches.js";
-import { isNodeError, isRecord } from "./json-record.js";
 
 interface FileConfigOptions {
   baseDir?: string;
@@ -63,7 +59,7 @@ export interface PluginRemovePatchResult {
 }
 
 const DEFAULT_CONFIG_FILE = "config.json";
-const DEFAULT_BASE_DIR = "~/.zcodium/cli";
+const DEFAULT_BASE_DIR = "~/.zcode/cli";
 
 /**
  * Resolve path with ~ expansion
@@ -121,6 +117,72 @@ export function loadFileConfig(filePath?: string, options: FileConfigOptions = {
   }
 }
 
+function migratePluginConfigInFile(value: unknown): Record<string, unknown> | undefined {
+  if (!isRecord(value) || !isRecord(value.plugins)) return undefined;
+  const plugins = value.plugins;
+  const nextPlugins = { ...plugins };
+  let changed = false;
+
+  if (isRecord(plugins.enabledPlugins)) {
+    const enabledPlugins = { ...plugins.enabledPlugins };
+    for (const [id, enabled] of Object.entries(plugins.enabledPlugins)) {
+      if (id === LEGACY_CUA_PLUGIN_ID) {
+        const canonicalId = CANONICAL_CUA_PLUGIN_ID;
+        if (enabledPlugins[canonicalId] === undefined) enabledPlugins[canonicalId] = enabled;
+        delete enabledPlugins[id];
+        changed = true;
+      }
+    }
+    if (changed) nextPlugins.enabledPlugins = enabledPlugins;
+  }
+
+  if (Array.isArray(plugins.suppressedBuiltins)) {
+    const suppressedBuiltins = plugins.suppressedBuiltins.map((id) =>
+      id === LEGACY_CUA_PLUGIN_ID ? CANONICAL_CUA_PLUGIN_ID : id,
+    );
+    if (JSON.stringify(suppressedBuiltins) !== JSON.stringify(plugins.suppressedBuiltins)) {
+      nextPlugins.suppressedBuiltins = suppressedBuiltins;
+      changed = true;
+    }
+  }
+
+  if (isRecord(plugins.options)) {
+    const options = { ...plugins.options };
+    for (const [id, pluginOptions] of Object.entries(plugins.options)) {
+      if (id === LEGACY_CUA_PLUGIN_ID) {
+        const canonicalId = CANONICAL_CUA_PLUGIN_ID;
+        if (options[canonicalId] === undefined) options[canonicalId] = pluginOptions;
+        delete options[id];
+        changed = true;
+      }
+    }
+    if (changed) nextPlugins.options = options;
+  }
+
+  return changed ? { ...value, plugins: nextPlugins } : undefined;
+}
+
+function persistPluginConfigMigration(
+  filePath: string,
+  value: Record<string, unknown>,
+): void {
+  const tempPath = `${filePath}.migrate.${process.pid}.${Date.now()}.tmp`;
+  try {
+    writeFileSync(tempPath, `${JSON.stringify(value, null, 2)}\n`, {
+      encoding: "utf-8",
+      mode: 0o600,
+    });
+    renameSync(tempPath, filePath);
+  } catch {
+    // 迁移写回是 best-effort 副作用，失败不能改变合法配置的装载语义。
+    try {
+      unlinkSync(tempPath);
+    } catch {
+      // 临时文件清理失败不影响当前配置装载。
+    }
+  }
+}
+
 function createConfigFileInvalidDiagnostic(error: unknown, filePath: string): ConfigDiagnostic {
   return {
     code: "config_file_invalid",
@@ -162,16 +224,14 @@ export async function updateUiLocaleInFileConfig(
   locale: UiLocale,
 ): Promise<UiLocalePatchResult> {
   const resolvedPath = resolvePath(filePath);
-  // 读改写整体持跨进程锁：config.json 由 Main、Host 与 CLI 共同写入，锁外读会用旧快照覆盖他人字段。
-  return withFileConfigLocked(resolvedPath, async (parsed) => {
-    const next = patchUiLocale(parsed, locale);
+  const parsed = await readJsonConfigFileOrEmpty(resolvedPath);
+  const next = patchUiLocale(parsed, locale);
 
-    await atomicWriteJson(resolvedPath, next);
-    return {
-      locale,
-      path: resolvedPath,
-    };
-  });
+  await atomicWriteJson(resolvedPath, next);
+  return {
+    locale,
+    path: resolvedPath,
+  };
 }
 
 /**
@@ -183,17 +243,15 @@ export async function updatePluginEnabledInFileConfig(
   enabled: boolean,
 ): Promise<PluginEnabledPatchResult> {
   const resolvedPath = resolvePath(filePath);
-  // 读改写整体持跨进程锁：config.json 由 Main、Host 与 CLI 共同写入，锁外读会用旧快照覆盖他人字段。
-  return withFileConfigLocked(resolvedPath, async (parsed) => {
-    const next = patchPluginEnabled(parsed, pluginId, enabled);
+  const parsed = await readJsonConfigFileOrEmpty(resolvedPath);
+  const next = patchPluginEnabled(parsed, pluginId, enabled);
 
-    await atomicWriteJson(resolvedPath, next);
-    return {
-      enabled,
-      path: resolvedPath,
-      pluginId,
-    };
-  });
+  await atomicWriteJson(resolvedPath, next);
+  return {
+    enabled,
+    path: resolvedPath,
+    pluginId,
+  };
 }
 
 /**
@@ -208,29 +266,30 @@ export async function enablePluginsByDefaultInFileConfig(
   pluginIds: readonly string[],
 ): Promise<{ enabledIds: string[]; path: string }> {
   const resolvedPath = resolvePath(filePath);
-  // 读改写整体持跨进程锁：config.json 由 Main、Host 与 CLI 共同写入，锁外读会用旧快照覆盖他人字段。
-  return withFileConfigLocked(resolvedPath, async (parsed) => {
-    const plugins = isRecord(parsed.plugins) ? parsed.plugins : {};
-    const enabledPlugins = isRecord(plugins.enabledPlugins) ? plugins.enabledPlugins : {};
-    const enabledIds = pluginIds.filter(
-      (id) => !Object.prototype.hasOwnProperty.call(enabledPlugins, id),
-    );
-    if (enabledIds.length === 0) {
-      return { enabledIds: [], path: resolvedPath };
-    }
-    const next = {
-      ...parsed,
-      plugins: {
-        ...plugins,
-        enabledPlugins: {
-          ...enabledPlugins,
-          ...Object.fromEntries(enabledIds.map((id) => [id, true])),
-        },
+  if (pluginIds.length === 0) {
+    return { enabledIds: [], path: resolvedPath };
+  }
+  const parsed = await readJsonConfigFileOrEmpty(resolvedPath);
+  const plugins = isRecord(parsed.plugins) ? parsed.plugins : {};
+  const enabledPlugins = isRecord(plugins.enabledPlugins) ? plugins.enabledPlugins : {};
+  const enabledIds = pluginIds.filter(
+    (id) => !Object.prototype.hasOwnProperty.call(enabledPlugins, id),
+  );
+  if (enabledIds.length === 0) {
+    return { enabledIds: [], path: resolvedPath };
+  }
+  const next = {
+    ...parsed,
+    plugins: {
+      ...plugins,
+      enabledPlugins: {
+        ...enabledPlugins,
+        ...Object.fromEntries(enabledIds.map((id) => [id, true])),
       },
-    };
-    await atomicWriteJson(resolvedPath, next);
-    return { enabledIds, path: resolvedPath };
-  });
+    },
+  };
+  await atomicWriteJson(resolvedPath, next);
+  return { enabledIds, path: resolvedPath };
 }
 
 /**
@@ -243,18 +302,16 @@ export async function updatePluginOptionsInFileConfig(
   clearOptionKeys: string[] = [],
 ): Promise<PluginOptionsPatchResult> {
   const resolvedPath = resolvePath(filePath);
-  // 读改写整体持跨进程锁：config.json 由 Main、Host 与 CLI 共同写入，锁外读会用旧快照覆盖他人字段。
-  return withFileConfigLocked(resolvedPath, async (parsed) => {
-    const next = patchPluginOptions(parsed, pluginId, options, clearOptionKeys);
+  const parsed = await readJsonConfigFileOrEmpty(resolvedPath);
+  const next = patchPluginOptions(parsed, pluginId, options, clearOptionKeys);
 
-    await atomicWriteJson(resolvedPath, next);
-    return {
-      clearedOptionKeys: clearOptionKeys,
-      options,
-      path: resolvedPath,
-      pluginId,
-    };
-  });
+  await atomicWriteJson(resolvedPath, next);
+  return {
+    clearedOptionKeys: clearOptionKeys,
+    options,
+    path: resolvedPath,
+    pluginId,
+  };
 }
 
 /**
@@ -270,20 +327,18 @@ export async function removePluginFromFileConfig(
   pluginId: string,
 ): Promise<PluginRemovePatchResult> {
   const resolvedPath = resolvePath(filePath);
-  // 读改写整体持跨进程锁：config.json 由 Main、Host 与 CLI 共同写入，锁外读会用旧快照覆盖他人字段。
-  return withFileConfigLocked(resolvedPath, async (parsed) => {
-    const { next, removedEnabled, removedOptions } = patchPluginRemoved(parsed, pluginId);
+  const parsed = await readJsonConfigFileOrEmpty(resolvedPath);
+  const { next, removedEnabled, removedOptions } = patchPluginRemoved(parsed, pluginId);
 
-    if (removedEnabled || removedOptions) {
-      await atomicWriteJson(resolvedPath, next);
-    }
-    return {
-      path: resolvedPath,
-      pluginId,
-      removedEnabled,
-      removedOptions,
-    };
-  });
+  if (removedEnabled || removedOptions) {
+    await atomicWriteJson(resolvedPath, next);
+  }
+  return {
+    path: resolvedPath,
+    pluginId,
+    removedEnabled,
+    removedOptions,
+  };
 }
 
 /**
@@ -297,29 +352,27 @@ export async function removePluginEnabledFromFileConfig(
   pluginId: string,
 ): Promise<{ path: string; pluginId: string; removedEnabled: boolean }> {
   const resolvedPath = resolvePath(filePath);
-  // 读改写整体持跨进程锁：config.json 由 Main、Host 与 CLI 共同写入，锁外读会用旧快照覆盖他人字段。
-  return withFileConfigLocked(resolvedPath, async (parsed) => {
-    const plugins = isRecord(parsed.plugins) ? parsed.plugins : {};
-    const enabledPlugins = isRecord(plugins.enabledPlugins) ? plugins.enabledPlugins : {};
-    const aliases = pluginIdAliases(pluginId);
-    const removedEnabled = aliases.some((id) =>
-      Object.prototype.hasOwnProperty.call(enabledPlugins, id),
-    );
-    if (!removedEnabled) {
-      return { path: resolvedPath, pluginId, removedEnabled: false };
-    }
+  const parsed = await readJsonConfigFileOrEmpty(resolvedPath);
+  const plugins = isRecord(parsed.plugins) ? parsed.plugins : {};
+  const enabledPlugins = isRecord(plugins.enabledPlugins) ? plugins.enabledPlugins : {};
+  const aliases = pluginIdAliases(pluginId);
+  const removedEnabled = aliases.some((id) =>
+    Object.prototype.hasOwnProperty.call(enabledPlugins, id),
+  );
+  if (!removedEnabled) {
+    return { path: resolvedPath, pluginId, removedEnabled: false };
+  }
 
-    const nextEnabled = { ...enabledPlugins };
-    for (const id of aliases) delete nextEnabled[id];
-    await atomicWriteJson(resolvedPath, {
-      ...parsed,
-      plugins: {
-        ...plugins,
-        enabledPlugins: nextEnabled,
-      },
-    });
-    return { path: resolvedPath, pluginId, removedEnabled: true };
+  const nextEnabled = { ...enabledPlugins };
+  for (const id of aliases) delete nextEnabled[id];
+  await atomicWriteJson(resolvedPath, {
+    ...parsed,
+    plugins: {
+      ...plugins,
+      enabledPlugins: nextEnabled,
+    },
   });
+  return { path: resolvedPath, pluginId, removedEnabled: true };
 }
 
 export interface SuppressedBuiltinPatchResult {
@@ -338,25 +391,23 @@ export async function addSuppressedBuiltinInFileConfig(
   pluginId: string,
 ): Promise<SuppressedBuiltinPatchResult> {
   const resolvedPath = resolvePath(filePath);
-  // 读改写整体持跨进程锁：config.json 由 Main、Host 与 CLI 共同写入，锁外读会用旧快照覆盖他人字段。
-  return withFileConfigLocked(resolvedPath, async (parsed) => {
-    const plugins = isRecord(parsed.plugins) ? parsed.plugins : {};
-    const canonicalPluginId = canonicalizePluginId(pluginId);
-    const aliases = pluginIdAliases(canonicalPluginId);
-    const current = Array.isArray(plugins.suppressedBuiltins)
-      ? (plugins.suppressedBuiltins as unknown[]).filter((v): v is string => typeof v === "string")
-      : [];
-    const retained = current.filter((id) => !aliases.includes(id));
-    if (retained.length === current.length && current.includes(canonicalPluginId)) {
-      return { path: resolvedPath, pluginId, suppressed: true };
-    }
-    const next = {
-      ...parsed,
-      plugins: { ...plugins, suppressedBuiltins: [...retained, canonicalPluginId] },
-    };
-    await atomicWriteJson(resolvedPath, next);
+  const parsed = await readJsonConfigFileOrEmpty(resolvedPath);
+  const plugins = isRecord(parsed.plugins) ? parsed.plugins : {};
+  const canonicalPluginId = canonicalizePluginId(pluginId);
+  const aliases = pluginIdAliases(canonicalPluginId);
+  const current = Array.isArray(plugins.suppressedBuiltins)
+    ? (plugins.suppressedBuiltins as unknown[]).filter((v): v is string => typeof v === "string")
+    : [];
+  const retained = current.filter((id) => !aliases.includes(id));
+  if (retained.length === current.length && current.includes(canonicalPluginId)) {
     return { path: resolvedPath, pluginId, suppressed: true };
-  });
+  }
+  const next = {
+    ...parsed,
+    plugins: { ...plugins, suppressedBuiltins: [...retained, canonicalPluginId] },
+  };
+  await atomicWriteJson(resolvedPath, next);
+  return { path: resolvedPath, pluginId, suppressed: true };
 }
 
 /**
@@ -368,24 +419,22 @@ export async function removeSuppressedBuiltinInFileConfig(
   pluginId: string,
 ): Promise<SuppressedBuiltinPatchResult> {
   const resolvedPath = resolvePath(filePath);
-  // 读改写整体持跨进程锁：config.json 由 Main、Host 与 CLI 共同写入，锁外读会用旧快照覆盖他人字段。
-  return withFileConfigLocked(resolvedPath, async (parsed) => {
-    const plugins = isRecord(parsed.plugins) ? parsed.plugins : {};
-    const aliases = pluginIdAliases(pluginId);
-    const current = Array.isArray(plugins.suppressedBuiltins)
-      ? (plugins.suppressedBuiltins as unknown[]).filter((v): v is string => typeof v === "string")
-      : [];
-    const nextSuppressedBuiltins = current.filter((id) => !aliases.includes(id));
-    if (nextSuppressedBuiltins.length === current.length) {
-      return { path: resolvedPath, pluginId, suppressed: false };
-    }
-    const next = {
-      ...parsed,
-      plugins: { ...plugins, suppressedBuiltins: nextSuppressedBuiltins },
-    };
-    await atomicWriteJson(resolvedPath, next);
+  const parsed = await readJsonConfigFileOrEmpty(resolvedPath);
+  const plugins = isRecord(parsed.plugins) ? parsed.plugins : {};
+  const aliases = pluginIdAliases(pluginId);
+  const current = Array.isArray(plugins.suppressedBuiltins)
+    ? (plugins.suppressedBuiltins as unknown[]).filter((v): v is string => typeof v === "string")
+    : [];
+  const nextSuppressedBuiltins = current.filter((id) => !aliases.includes(id));
+  if (nextSuppressedBuiltins.length === current.length) {
     return { path: resolvedPath, pluginId, suppressed: false };
-  });
+  }
+  const next = {
+    ...parsed,
+    plugins: { ...plugins, suppressedBuiltins: nextSuppressedBuiltins },
+  };
+  await atomicWriteJson(resolvedPath, next);
+  return { path: resolvedPath, pluginId, suppressed: false };
 }
 
 /**
@@ -424,23 +473,6 @@ async function readJsonConfigFile(filePath: string): Promise<Record<string, unkn
   return parsed;
 }
 
-/**
- * 在跨进程锁内完成 config.json 的读-改-写。
- *
- * Bug 原因：config.json 由 Main、Host 与 CLI 三个进程共同写入，CLI 侧原先锁外读、锁外写，
- * 后写的一方用旧快照整文件覆盖其他进程刚写入的字段（跨进程丢更新）。
- * 修复依据：与 credentialService 相同，让跨进程锁覆盖读取、合并和原子替换的全过程。
- *
- * 读取沿用 readJsonConfigFileOrEmpty：ENOENT 视为空配置，其他错误（含 JSON 损坏）上抛，
- * 不把损坏文件静默当成空配置后整文件写回。
- */
-async function withFileConfigLocked<T>(
-  filePath: string,
-  operation: (parsed: Record<string, unknown>) => T | Promise<T>,
-): Promise<T> {
-  return withFileLock(filePath, async () => operation(await readJsonConfigFileOrEmpty(filePath)));
-}
-
 async function readJsonConfigFileOrEmpty(filePath: string): Promise<Record<string, unknown>> {
   try {
     return await readJsonConfigFile(filePath);
@@ -451,6 +483,116 @@ async function readJsonConfigFileOrEmpty(filePath: string): Promise<Record<strin
     }
     throw error;
   }
+}
+
+function patchUiLocale(parsed: Record<string, unknown>, locale: UiLocale): Record<string, unknown> {
+  const currentUi = isRecord(parsed.ui) ? parsed.ui : {};
+
+  return {
+    ...parsed,
+    ui: {
+      ...currentUi,
+      locale,
+    },
+  };
+}
+
+function patchPluginEnabled(
+  parsed: Record<string, unknown>,
+  pluginId: string,
+  enabled: boolean,
+): Record<string, unknown> {
+  const plugins = isRecord(parsed.plugins) ? parsed.plugins : {};
+  const enabledPlugins = isRecord(plugins.enabledPlugins) ? plugins.enabledPlugins : {};
+  const canonicalPluginId = canonicalizePluginId(pluginId);
+  const nextEnabledPlugins = { ...enabledPlugins };
+  for (const id of pluginIdAliases(canonicalPluginId)) delete nextEnabledPlugins[id];
+
+  return {
+    ...parsed,
+    plugins: {
+      ...plugins,
+      enabledPlugins: {
+        ...nextEnabledPlugins,
+        [canonicalPluginId]: enabled,
+      },
+    },
+  };
+}
+
+function patchPluginOptions(
+  parsed: Record<string, unknown>,
+  pluginId: string,
+  options: Record<string, string | number | boolean>,
+  clearOptionKeys: string[],
+): Record<string, unknown> {
+  const plugins = isRecord(parsed.plugins) ? parsed.plugins : {};
+  const currentOptions = isRecord(plugins.options) ? plugins.options : {};
+  const canonicalPluginId = canonicalizePluginId(pluginId);
+  const aliases = pluginIdAliases(canonicalPluginId);
+  const legacyPluginId = aliases.length > 1 ? aliases[1] : undefined;
+  const currentPluginOptions = isRecord(currentOptions[canonicalPluginId])
+    ? currentOptions[canonicalPluginId]
+    : legacyPluginId && isRecord(currentOptions[legacyPluginId])
+      ? currentOptions[legacyPluginId]
+      : {};
+  const nextOptions = { ...currentOptions };
+  for (const id of aliases) delete nextOptions[id];
+  const clearedOptionKeySet = new Set(clearOptionKeys);
+  const retainedPluginOptions = Object.fromEntries(
+    Object.entries(currentPluginOptions).filter(([key]) => !clearedOptionKeySet.has(key)),
+  );
+
+  return {
+    ...parsed,
+    plugins: {
+      ...plugins,
+      options: {
+        ...nextOptions,
+        // 敏感字段按脱敏合同不会回传 UI，二次保存普通字段时请求中自然缺少
+        // 已存 secret。这里按 option key 合并，避免整对象替换把同 scope 的密钥静默清空。
+        // 显式清除走 clearOptionKeys，先删除指定键，再合并本次输入；不会连带删除启用状态
+        // 或同插件的其他配置。
+        [canonicalPluginId]: {
+          ...retainedPluginOptions,
+          ...options,
+        },
+      },
+    },
+  };
+}
+
+function patchPluginRemoved(
+  parsed: Record<string, unknown>,
+  pluginId: string,
+): { next: Record<string, unknown>; removedEnabled: boolean; removedOptions: boolean } {
+  const plugins = isRecord(parsed.plugins) ? parsed.plugins : {};
+  const enabledPlugins = isRecord(plugins.enabledPlugins) ? plugins.enabledPlugins : {};
+  const options = isRecord(plugins.options) ? plugins.options : {};
+  const aliases = pluginIdAliases(pluginId);
+  const removedEnabled = aliases.some((id) => id in enabledPlugins);
+  const removedOptions = aliases.some((id) => id in options);
+  if (!removedEnabled && !removedOptions) {
+    return { next: parsed, removedEnabled, removedOptions };
+  }
+
+  const nextEnabled = { ...enabledPlugins };
+  for (const id of aliases) delete nextEnabled[id];
+  const nextOptions = { ...options };
+  for (const id of aliases) delete nextOptions[id];
+
+  return {
+    next: {
+      ...parsed,
+      plugins: {
+        ...plugins,
+        enabledPlugins: nextEnabled,
+        options: nextOptions,
+      },
+    },
+    removedEnabled,
+    removedOptions,
+  };
 }
 
 async function atomicWriteJson(filePath: string, value: Record<string, unknown>): Promise<void> {
@@ -471,4 +613,12 @@ async function atomicWriteJson(filePath: string, value: Record<string, unknown>)
     await unlink(tempPath).catch(() => undefined);
     throw new Error(`Unable to write config file: ${filePath}`, { cause: error });
   }
+}
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+function isNodeError(value: unknown): value is NodeJS.ErrnoException {
+  return value instanceof Error && "code" in value;
 }

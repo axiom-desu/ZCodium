@@ -1,16 +1,31 @@
 import type { Logger, ModelStatusSink, ModelTextResult } from "@zcode/contracts";
 import {
   ModelErrorCode,
+  ModelProtocolError,
   ModelRetryReason,
   ModelTransportKind as ModelTransportKindValue,
 } from "@zcode/contracts";
 import { classifyModelFailure, inspectProviderFailure } from "./failure-classifier.js";
+import type { ClassifiedModelFailure } from "./failure-classifier.js";
 import { getResponseHeaders, unwrapRetryError } from "./failure-inspection.js";
+import { offPeakTicketExpiredMessage, resolveOffPeakFailureDecision } from "./offpeak-retry.js";
 import { AiSdkModelAdapterError } from "./errors.js";
+import { resolveAnthropicRequestMetadataUserId } from "./anthropic-request-metadata.js";
 import { createGenerateTextOptions } from "./runner-options.js";
 import { detectProviderBusinessFinishError } from "./provider-finish-business-error.js";
 import {
-  createEmptyContextExceededError,
+  normalizeReasoning,
+  normalizeSources,
+  normalizeToolCalls,
+  normalizeToolResults,
+  normalizeUsage,
+} from "./runner-normalization.js";
+import {
+  isDevelopmentModelIOEnv,
+  recordGenerateTextDebug,
+  shouldRecordModelIO,
+} from "./runner-debug.js";
+import {
   getGenerateTextResultMetadata,
   isZeroOutputModelCompletion,
   logGenerateTextDiagnostics,
@@ -36,8 +51,9 @@ import type {
   AiSdkModelTextRequest,
   ResolvedAiSdkModel,
 } from "./runner-runtime.js";
+import { resolveModelForAttempt, RuntimeHeadersRefreshError } from "./runner-runtime-headers.js";
 import { retryAllowedByFailurePolicy } from "./workflow-model-failure-policy.js";
-import { failureUsageFields, modelFailureStatusFields } from "./runner-failure-status.js";
+import { modelFailureStatusFields, providerRequestIdFromHeaders } from "./runner-telemetry.js";
 import { repairReasoningHistoryAfterSignatureRejection } from "./reasoning-history-normalization.js";
 import { admitAttempt, type AttemptAdmission } from "./request-admission.js";
 import {
@@ -45,18 +61,9 @@ import {
   retryBudgetAllows,
   retryBudgetMaxAttempts,
 } from "./retry-budget.js";
-import {
-  normalizeGenerateTextOutput,
-  publishGenerateTextCompleted,
-  waitForGenerateTextOrAbort,
-} from "./runner-generate-support.js";
-import {
-  publishRetryBackoffCancellation,
-  publishRetryScheduledStatus,
-  statusPublishOptions,
-} from "./runner-status-publish.js";
 
 export async function runGenerateText(input: {
+  debugDir?: string;
   env: EnvRecord;
   logger?: Logger;
   request: AiSdkModelTextRequest;
@@ -65,6 +72,7 @@ export async function runGenerateText(input: {
   retry: ResolvedAiSdkModelRetryOptions;
   runtime: AiSdkModelRuntime;
   statusSink?: ModelStatusSink;
+  modelIoFullRetentionEnabled: boolean;
 }): Promise<ModelTextResult> {
   // 重试预算档位：workflow actor 的请求带 unbounded，
   // 只放宽瞬态失败的放弃条件；状态事件里的 maxAttempts 以 0 表示无上限。
@@ -77,6 +85,9 @@ export async function runGenerateText(input: {
     resolved: input.resolved,
     transport: ModelTransportKindValue.Http,
   });
+  const recordModelIO =
+    input.request.metadata?.skipTranscript !== true && shouldRecordModelIO(input.env);
+  const isDev = isDevelopmentModelIOEnv(input.env);
   let requestMessages = input.request.messages;
   let signatureRepairAttempted = false;
   let emptyCompletionRetryCount = 0;
@@ -90,14 +101,17 @@ export async function runGenerateText(input: {
     );
     attempt += 1
   ) {
-    const retryBudgetAttempt = attempt - Number(signatureRepairAttempted);
+    const retryBudgetAttempt =
+      attempt - Number(signatureRepairAttempted);
     const attemptRequest = { ...input.request, messages: requestMessages };
     const startedAt = Date.now();
     let resolved = input.resolved;
     let statusContext = createAttemptStatusContext(
       {
         ...baseStatusContext,
-        maxAttempts: statusMaxAttempts(Number(signatureRepairAttempted)),
+        maxAttempts: statusMaxAttempts(
+          Number(signatureRepairAttempted),
+        ),
       },
       attempt,
     );
@@ -135,6 +149,7 @@ export async function runGenerateText(input: {
         },
         {
           ...statusPublishOptions(input),
+          failureError: unwrapRetryError(admitError),
         },
       );
       throw toAdapterError(admitError, admitFailure, statusContext, attempt, {
@@ -143,12 +158,23 @@ export async function runGenerateText(input: {
     }
 
     try {
-      attemptRequest.abortSignal?.throwIfAborted();
-      resolved = input.resolveModel();
-      options = createGenerateTextOptions({
+      resolved = await resolveModelForAttempt({
+        attempt,
+        request: attemptRequest,
+        resolveModel: input.resolveModel,
+      });
+      const anthropicMetadataUserId = await resolveAnthropicRequestMetadataUserId({
         env: input.env,
+        providerKind: resolved.providerKind,
+        sessionId: statusContext.sessionId,
+      });
+      options = createGenerateTextOptions({
+        anthropicMetadataUserId,
+        env: input.env,
+        includeModelIO: recordModelIO,
         request: attemptRequest,
         resolved,
+        statusContext,
       });
       requestHeaders = sanitizeModelNetworkHeaders(options.headers);
       requestHeaderCount = Object.keys(requestHeaders).length;
@@ -189,21 +215,14 @@ export async function runGenerateText(input: {
       if (providerBusinessFinishError) {
         throw providerBusinessFinishError;
       }
-      const { usage, toolCalls, toolResults, sources, text, reasoning } =
-        normalizeGenerateTextOutput(result, input.request, input.logger);
-      const contextError = createEmptyContextExceededError({
-        finishReason: result.finishReason,
-        rawFinishReason: result.rawFinishReason ?? result.providerMetadata?.rawFinishReason,
-        // 空文本但带签名的 reasoning 仍算有效输出，不能当成空超窗。
-        hasAssistantContent:
-          text.length > 0 ||
-          (reasoning ?? []).some(
-            (block) => block.text.length > 0 || Object.keys(block.providerOptions ?? {}).length > 0,
-          ),
-        toolCallCount: toolCalls?.length ?? 0,
-        usage,
-      });
-      if (contextError) throw contextError;
+      const usage = normalizeUsage(result.totalUsage ?? result.usage);
+      const toolCalls = normalizeToolCalls(result, input.logger);
+      const toolResults = normalizeToolResults(result, toolCalls);
+      const sources = normalizeSources(result);
+      const text = input.request.responseJsonSchema
+        ? serializeStructuredOutput(result)
+        : result.text;
+      const reasoning = normalizeReasoning(result.reasoning);
       const reasoningLength = (reasoning ?? []).reduce(
         (total, block) => total + block.text.length,
         0,
@@ -212,9 +231,6 @@ export async function runGenerateText(input: {
         input.request.preserveProviderStreamBoundaries !== true &&
         isZeroOutputModelCompletion({
           finishReason: result.finishReason,
-          rawFinishReason:
-            result.rawFinishReason ??
-            (result.providerMetadata as Record<string, unknown> | undefined)?.rawFinishReason,
           reasoningLength,
           textLength: text.length,
           toolCallCount: toolCalls?.length ?? 0,
@@ -260,22 +276,47 @@ export async function runGenerateText(input: {
       }
       const completedAt = Date.now();
 
-      await publishGenerateTextCompleted({
-        admission,
+      recordGenerateTextDebug({
+        modelIoFullRetentionEnabled: input.modelIoFullRetentionEnabled,
+        attempt,
+        debugDir: input.debugDir,
+        isDev,
+        normalizedToolCalls: toolCalls,
+        options,
+        recordModelIO,
+        request: attemptRequest,
+        requestId: statusContext.requestId,
+        resolved,
+        result,
+        startedAt,
+      });
+      logGenerateTextDiagnostics({
         attempt,
         completedAt,
         logger: input.logger,
-        request: input.request,
-        requestHeaderCount,
-        requestHeaders,
-        responseHeaders,
         result,
-        startedAt,
         statusContext,
-        statusSink: input.statusSink,
+        startedAt,
         toolCallCount: toolCalls?.length ?? 0,
         usage,
       });
+      await publishModelStatus(
+        {
+          ...statusContext,
+          attempt,
+          durationMs: completedAt - startedAt,
+          finishReason: result.finishReason,
+          requestHeaderCount,
+          requestHeaders,
+          responseHeaderCount: Object.keys(responseHeaders).length,
+          responseHeaders,
+          providerRequestId: providerRequestIdFromHeaders(responseHeaders),
+          timestamp: new Date(completedAt).toISOString(),
+          type: "model_request_completed",
+          usage,
+        },
+        statusPublishOptions(input, admission),
+      );
 
       return {
         text,
@@ -288,8 +329,35 @@ export async function runGenerateText(input: {
         providerMetadata: result.providerMetadata as Record<string, unknown> | undefined,
       };
     } catch (error) {
+      // 合并后鉴权解析进入 attempt try；与 stream 一致保留网络前凭据缺失的类型化错误。
+      if (
+        error instanceof ModelProtocolError &&
+        error.code === ModelErrorCode.ModelRequestAuthMissing
+      )
+        throw error;
       const completedAt = Date.now();
-      const failure = classifyModelFailure(error, input.request.abortSignal);
+      const classified = classifyModelFailure(error, input.request.abortSignal);
+      if (error instanceof RuntimeHeadersRefreshError) {
+        classified.message = error.message;
+        classified.retryable = false;
+      }
+      // off-peak 特判（仅 idle plan provider，见 offpeak-retry.ts）：排队 429 豁免预算、
+      // 3102（兼容旧 3001）以稳定标记落败触发 desktop 侧续跑。
+      const offPeak = resolveOffPeakFailureDecision({
+        offPeak: resolved.accountAccess?.mode === "off-peak",
+        failure: classified,
+        error: unwrapRetryError(error),
+      });
+      const failure: ClassifiedModelFailure =
+        offPeak?.kind === "ticketExpired"
+          ? {
+              ...classified,
+              retryable: false,
+              message: offPeakTicketExpiredMessage(classified.message),
+            }
+          : offPeak?.kind === "queued"
+            ? { ...classified, retryable: true, retryReason: ModelRetryReason.OffpeakQueued }
+            : classified;
       const responseHeaders = sanitizeModelNetworkHeaders(
         getResponseHeaders(unwrapRetryError(error)),
       );
@@ -310,15 +378,33 @@ export async function runGenerateText(input: {
         };
       }
       const canRetryWithFailurePolicy =
-        retryBudgetAllows(retryBudget, retryBudgetAttempt, input.retry.maxAttempts) &&
-        // workflow 流量（无上限预算）读策略表而不是分类器的 retryable；有界预算逐字不变。
-        retryAllowedByFailurePolicy(
-          failure,
-          retryBudget,
-          inspectProviderFailure(error).providerErrorCode,
-        );
+        offPeak?.kind === "queued"
+          ? true
+          : retryBudgetAllows(retryBudget, retryBudgetAttempt, input.retry.maxAttempts) &&
+            // workflow 流量（无上限预算）读策略表而不是分类器的 retryable；有界预算逐字不变。
+            retryAllowedByFailurePolicy(
+              failure,
+              retryBudget,
+              inspectProviderFailure(error).providerErrorCode,
+            );
       const canRetry = retryWithRepairedHistory || canRetryWithFailurePolicy;
 
+      if (options) {
+        recordGenerateTextDebug({
+          modelIoFullRetentionEnabled: input.modelIoFullRetentionEnabled,
+          attempt,
+          debugDir: input.debugDir,
+          error,
+          isDev,
+          normalizedToolCalls: undefined,
+          options,
+          recordModelIO,
+          request: attemptRequest,
+          requestId: statusContext.requestId,
+          resolved,
+          startedAt,
+        });
+      }
       await publishModelStatus(
         {
           ...statusContext,
@@ -333,13 +419,12 @@ export async function runGenerateText(input: {
           retryable: canRetry,
           statusCode: failure.statusCode,
           ...modelFailureStatusFields(error, failure, options ? "response" : "prepare"),
-          // 失败响应里已报告的用量随终止失败结算一次（成功路径仍只有 ModelComplete）。
-          ...failureUsageFields(error),
           timestamp: new Date(completedAt).toISOString(),
           type: "model_request_failed",
         },
         {
           ...statusPublishOptions(input, admission),
+          failureError: unwrapRetryError(error),
         },
       );
 
@@ -382,7 +467,10 @@ export async function runGenerateText(input: {
         continue;
       }
 
-      const delayMs = calculateRetryDelay(input.retry, retryBudgetAttempt, failure.retryAfterMs);
+      const delayMs =
+        offPeak?.kind === "queued"
+          ? offPeak.delayMs
+          : calculateRetryDelay(input.retry, retryBudgetAttempt, failure.retryAfterMs);
       logRetryDelayDecision({
         attempt,
         canRetry,
@@ -409,17 +497,39 @@ export async function runGenerateText(input: {
       try {
         await sleep(delayMs, input.request.abortSignal);
       } catch (sleepError) {
-        // 退避期间票据已归还：这次取消不属于任何一次尝试，不转投票据。
-        const sleepFailure = await publishRetryBackoffCancellation({
-          attempt,
-          error: sleepError,
-          input,
-          requestHeaders,
-          statusContext,
-        });
+        const sleepFailure = classifyModelFailure(sleepError, input.request.abortSignal);
+        const sleepResponseHeaders = sanitizeModelNetworkHeaders(
+          getResponseHeaders(unwrapRetryError(sleepError)),
+        );
+        await publishModelStatus(
+          {
+            ...statusContext,
+            attempt,
+            message: sleepFailure.message,
+            reason: sleepFailure.reason,
+            requestHeaderCount,
+            requestHeaders,
+            responseHeaderCount: Object.keys(sleepResponseHeaders).length,
+            responseHeaders: sleepResponseHeaders,
+            retryable: false,
+            statusCode: sleepFailure.statusCode,
+            ...modelFailureStatusFields(sleepError, sleepFailure, "connect"),
+            timestamp: new Date().toISOString(),
+            type: "model_request_failed",
+          },
+          {
+            // 退避期间票据已归还：这次取消不属于任何一次尝试，不转投票据。
+            ...statusPublishOptions(input),
+            failureError: unwrapRetryError(sleepError),
+          },
+        );
         throw toAdapterError(sleepError, sleepFailure, statusContext, attempt, {
           errorPhase: "connect",
         });
+      }
+      if (offPeak?.kind === "queued") {
+        // 排队等待不消耗重试预算：回退计数让 for 自增后原地重试，无限探测。
+        attempt -= 1;
       }
     } finally {
       admission.release();
@@ -430,5 +540,110 @@ export async function runGenerateText(input: {
     ModelErrorCode.ModelRequestFailed,
     "Model request failed before an attempt could complete",
     { context: { requestId: baseStatusContext.requestId } },
+  );
+}
+
+function serializeStructuredOutput(result: unknown): string {
+  const output = (result as { output?: unknown }).output;
+  if (output === undefined) {
+    throw new Error("Structured output is unavailable");
+  }
+  const serialized = JSON.stringify(output);
+  if (serialized === undefined) {
+    throw new Error("Structured output is unavailable");
+  }
+  return serialized;
+}
+
+function waitForGenerateTextOrAbort<T>(
+  pending: Promise<T>,
+  abortSignal: AbortSignal | undefined,
+): Promise<T> {
+  if (!abortSignal) {
+    return pending;
+  }
+
+  return new Promise<T>((resolve, reject) => {
+    const cleanup = (): void => {
+      abortSignal.removeEventListener("abort", onAbort);
+    };
+    const onAbort = (): void => {
+      cleanup();
+      reject(
+        abortSignal.reason instanceof Error
+          ? abortSignal.reason
+          : new Error("Model request was cancelled."),
+      );
+    };
+
+    if (abortSignal.aborted) {
+      onAbort();
+      return;
+    }
+
+    abortSignal.addEventListener("abort", onAbort, { once: true });
+    pending.then(
+      (value) => {
+        cleanup();
+        resolve(value);
+      },
+      (error: unknown) => {
+        cleanup();
+        reject(error);
+      },
+    );
+  });
+}
+
+function statusPublishOptions(
+  input: {
+    logger?: Logger;
+    request: AiSdkModelTextRequest;
+    statusSink?: ModelStatusSink;
+  },
+  admission?: AttemptAdmission,
+) {
+  return {
+    logger: input.logger,
+    requestStatusSink: input.request.statusSink,
+    statusSink: input.statusSink,
+    // 本次尝试的准入票据也是它的状态事件汇。
+    ...(admission?.ticket === undefined ? {} : { admissionTicket: admission.ticket }),
+  };
+}
+
+async function publishRetryScheduledStatus(
+  input: {
+    logger?: Logger;
+    request: AiSdkModelTextRequest;
+    statusSink?: ModelStatusSink;
+  },
+  statusContext: ReturnType<typeof createStatusContext>,
+  attempt: number,
+  delayMs: number,
+  failure: ReturnType<typeof classifyModelFailure>,
+  requestHeaders: Record<string, string>,
+  responseHeaders: Record<string, string>,
+  admission?: AttemptAdmission,
+): Promise<void> {
+  await publishModelStatus(
+    {
+      ...statusContext,
+      attempt,
+      delayMs,
+      message: failure.message,
+      nextAttempt: attempt + 1,
+      reason: failure.retryReason,
+      requestHeaderCount: Object.keys(requestHeaders).length,
+      requestHeaders,
+      responseHeaderCount: Object.keys(responseHeaders).length,
+      responseHeaders,
+      statusCode: failure.statusCode,
+      errorCode: failure.code,
+      retryAfterMs: failure.retryAfterMs,
+      timestamp: new Date().toISOString(),
+      type: "model_retry_scheduled",
+    },
+    statusPublishOptions(input, admission),
   );
 }

@@ -1,10 +1,20 @@
 import { traceContextToLogContext } from "../deps.js";
 import type { RuntimeCommand, TaskNotificationRuntimeCommand } from "../command-queue.js";
+import { uuidv7 } from "@zcode/shared";
 import type { AgentRuntimeInternal } from "../internal.js";
-import { runRuntimeCommand, runTaskNotificationBatch } from "./runtime-command-execution.js";
-import { noteWorkflowReminderCommandStarted } from "./dynamic-workflow-blocked-reminder.js";
+import {
+  persistBackgroundTaskNotificationBatch,
+  shouldSuppressTaskNotificationRuntimeCommand,
+} from "./background-notifications.js";
+import { persistSubagentMessageCommand } from "./subagent-messages.js";
+import { runControlOnlyTurnCommand } from "./control-only-turn.js";
+import { createTurnCancelledError } from "../helpers/index.js";
+import { executeTargetContinuationCommand } from "./target.js";
+import { runActiveTargetContinuationLoop } from "./target-continuation-loop.js";
+import { isStaleBranchRuntimeCommand } from "./runtime-command-generation.js";
 import type {
   AcquireForegroundPromotionLeaseResult,
+  ActiveForegroundExecutionState,
   ForegroundPromotionLeaseMode,
   StopActiveForegroundExecutionOptions,
   StopActiveForegroundExecutionResult,
@@ -34,7 +44,6 @@ export async function drainRuntimeCommandQueue(this: AgentRuntimeInternal): Prom
     while ((commands = dequeueNextRunnableBatch.call(this)).length > 0) {
       const firstCommand = commands[0];
       if (!firstCommand) continue;
-      noteWorkflowReminderCommandStarted(this, firstCommand);
       if (firstCommand.mode === "task-notification") {
         const notificationCommands = commands.filter(
           (command): command is TaskNotificationRuntimeCommand =>
@@ -57,11 +66,7 @@ export async function drainRuntimeCommandQueue(this: AgentRuntimeInternal): Prom
 
   if (this.runtimeCommandQueue.hasPending() && this.foregroundPromotionLease === undefined) {
     await this.drainRuntimeCommandQueue();
-    return;
   }
-  // 空闲沿：队列排空，且没有任何在跑 / 排着 / 预留的回合（持着晋升租约、或 prompt 已预留未入队时不算，
-  // 那一轮自己排空时会再走到这里）。「run 还欠着决定」的提醒钟从这里起算。
-  if (!hasActiveOrQueuedTurnWork.call(this)) this.workflowBlockedReminder?.sessionIdle();
 }
 
 function dequeueNextRunnableBatch(this: AgentRuntimeInternal): readonly RuntimeCommand[] {
@@ -143,6 +148,299 @@ export function releaseForegroundPromotionLease(
   // 启动前失败时 B 可能已在 lease 后等待；释放必须主动恢复 drain，不能等下一条 enqueue。
   void this.drainRuntimeCommandQueue();
   return true;
+}
+
+async function runPostCommandActiveTargetLoop(
+  this: AgentRuntimeInternal,
+  command: RuntimeCommand,
+  abortSignal: AbortSignal,
+): Promise<Awaited<ReturnType<AgentRuntimeInternal["continueActiveTargetLoop"]>> | null> {
+  if (command.mode === "prompt" && command.options?.continueActiveTargetAfterTurn === true) {
+    return await runActiveTargetContinuationLoop.call(this, {
+      abortSignal,
+      inputId: command.options.inputId,
+      traceContext: command.options.traceContext ?? command.traceContext,
+      trigger: "user-prompt",
+      verifyBeforeFirstContinue: true,
+    });
+  }
+  if (command.mode === "task-notification") {
+    try {
+      return await runActiveTargetContinuationLoop.call(this, {
+        abortSignal,
+        traceContext: command.traceContext,
+        trigger: "task-notification",
+        verifyBeforeFirstContinue: true,
+      });
+    } catch (error) {
+      this.logger?.warn("Post-command goal continuation failed", {
+        ...traceContextToLogContext(command.traceContext),
+        errorMessage: error instanceof Error ? error.message : String(error),
+        event: "target.continuation.after_command_failed",
+        module: "core.runtime",
+      });
+    }
+  }
+  return null;
+}
+
+async function runRuntimeCommand(
+  this: AgentRuntimeInternal,
+  command: RuntimeCommand,
+): Promise<void> {
+  if (command.mode === "task-notification") {
+    await runTaskNotificationBatch.call(this, [command]);
+    return;
+  }
+  if (isStaleBranchRuntimeCommand(this, command)) return;
+  const foregroundExecution = beginForegroundExecution.call(this, command);
+  try {
+    if (command.mode === "prompt") {
+      if (this.runtimeCommandQueue.consumeCancelPending(command.id)) {
+        if (command.startReservation) this.releaseTurnStart(command.startReservation.turnId);
+        command.reject(createTurnCancelledError(command.options?.abortSignal?.reason));
+        return;
+      }
+      try {
+        const result = await this.executeTurnCommand(
+          command.input,
+          command.attachments,
+          {
+            ...command.options,
+            abortSignal: foregroundExecution.controller.signal,
+          },
+          command.startReservation,
+        );
+        const continuationResult = await runPostCommandActiveTargetLoop.call(
+          this,
+          command,
+          foregroundExecution.controller.signal,
+        );
+        command.resolve(continuationResult ?? result);
+      } finally {
+        this.runtimeCommandQueue.clearCancelPending(command.id);
+      }
+      return;
+    }
+    if (command.mode === "target-continuation") {
+      if (this.runtimeCommandQueue.consumeCancelPending(command.id)) {
+        command.reject(createTurnCancelledError(command.options.abortSignal?.reason));
+        return;
+      }
+      try {
+        const result = await executeTargetContinuationCommand.call(this, {
+          ...command.options,
+          abortSignal: foregroundExecution.controller.signal,
+        });
+        command.resolve(result);
+      } finally {
+        this.runtimeCommandQueue.clearCancelPending(command.id);
+      }
+      return;
+    }
+    if (command.mode === "target-continuation-loop") {
+      if (this.runtimeCommandQueue.consumeCancelPending(command.id)) {
+        command.reject(createTurnCancelledError(command.options.abortSignal?.reason));
+        return;
+      }
+      try {
+        const result = await runActiveTargetContinuationLoop.call(this, {
+          ...command.options,
+          abortSignal: foregroundExecution.controller.signal,
+          yieldBeforeFirstContinue: false,
+        });
+        command.resolve(result);
+      } finally {
+        this.runtimeCommandQueue.clearCancelPending(command.id);
+      }
+      return;
+    }
+    if (command.mode === "subagent-message") {
+      this.logger?.debug("Subagent response command started", {
+        ...traceContextToLogContext(command.traceContext),
+        agentId: command.agentId,
+        commandId: command.id,
+        event: "subagent.response.command_started",
+        messageLength: command.messageLength,
+        module: "core.runtime",
+        queueSize: this.runtimeCommandQueue.size(),
+        responseId: command.responseId,
+        summary: command.summary.slice(0, 200),
+      });
+      const messageId = await persistSubagentMessageCommand.call(this, command);
+      await this.executeTurnCommand(command.text, undefined, {
+        abortSignal: foregroundExecution.controller.signal,
+        inputSource: "subagent_message",
+        inputVisibility: "model-only",
+        recordedInputMessageId: messageId,
+        skipInputRecord: true,
+        skipUserPromptSubmitHooks: true,
+        traceContext: command.traceContext,
+      });
+      this.logger?.debug("Subagent response command completed", {
+        ...traceContextToLogContext(command.traceContext),
+        agentId: command.agentId,
+        commandId: command.id,
+        event: "subagent.response.command_completed",
+        messageId,
+        module: "core.runtime",
+        queueSize: this.runtimeCommandQueue.size(),
+        responseId: command.responseId,
+      });
+      return;
+    }
+    if (command.mode === "control-only-turn") {
+      await runControlOnlyTurnCommand.call(this, command);
+      return;
+    }
+  } catch (error) {
+    if (
+      command.mode === "prompt" ||
+      command.mode === "target-continuation" ||
+      command.mode === "target-continuation-loop"
+    ) {
+      command.reject(error);
+      return;
+    }
+    this.logger?.warn("Runtime command failed", {
+      ...traceContextToLogContext(command.traceContext),
+      commandMode: command.mode,
+      errorMessage: error instanceof Error ? error.message : String(error),
+      event: "runtime_command.failed",
+      module: "core.runtime",
+    });
+  } finally {
+    finishForegroundExecution.call(this, foregroundExecution);
+  }
+}
+
+async function runTaskNotificationBatch(
+  this: AgentRuntimeInternal,
+  commands: readonly TaskNotificationRuntimeCommand[],
+): Promise<void> {
+  const eligibleCommands = commands.filter(
+    (command) =>
+      !isStaleBranchRuntimeCommand(this, command) &&
+      !shouldSuppressTaskNotificationRuntimeCommand.call(this, command),
+  );
+  const firstCommand = eligibleCommands[0];
+  if (!firstCommand) return;
+
+  const foregroundExecution = beginForegroundExecution.call(this, firstCommand);
+  const commandIds = eligibleCommands.map((command) => command.id);
+  try {
+    const persisted = await persistBackgroundTaskNotificationBatch.call(
+      this,
+      eligibleCommands as [TaskNotificationRuntimeCommand, ...TaskNotificationRuntimeCommand[]],
+    );
+    this.logger?.info?.("Background task notification batch started", {
+      ...traceContextToLogContext(firstCommand.traceContext),
+      batchSize: eligibleCommands.length,
+      commandId: firstCommand.id,
+      commandIds,
+      event: "background_task.notification.batch_started",
+      messageId: persisted.messageId,
+      module: "core.runtime",
+    });
+    await this.executeTurnCommand(persisted.text, undefined, {
+      // wake 缺 inputId，telemetry 借用了持久化 msg_*，与普通 main turn 分叉。
+      // 每个独立 batch 使用同一 UUID v7 规则；持久化消息仍使用 recordedInputMessageId。
+      inputId: uuidv7(),
+      abortSignal: foregroundExecution.controller.signal,
+      // 批次展示 metadata 只保留代表任务，composition 必须检查整批，不能被首个 Bash 任务遮蔽。
+      backgroundSubagentResultConsumed: eligibleCommands.some(
+        (command) => command.originMeta?.backgroundSource === "subagent",
+      ),
+      // 同一规则的 workflow 维度：run 的完成 / 提问通知在批里。
+      workflowResultConsumed: eligibleCommands.some(
+        (command) => command.originMeta?.backgroundSource === "workflow",
+      ),
+      ...(persisted.backgroundSource ? { backgroundSource: persisted.backgroundSource } : {}),
+      inputSource: "background_task",
+      inputVisibility: "model-only",
+      ...(persisted.originMeta ? { originMeta: persisted.originMeta } : {}),
+      recordedInputMessageId: persisted.messageId,
+      skipInputRecord: true,
+      skipUserPromptSubmitHooks: true,
+      traceContext: firstCommand.traceContext,
+    });
+    await runPostCommandActiveTargetLoop.call(
+      this,
+      firstCommand,
+      foregroundExecution.controller.signal,
+    );
+    this.logger?.info?.("Background task notification batch completed", {
+      ...traceContextToLogContext(firstCommand.traceContext),
+      batchSize: eligibleCommands.length,
+      commandId: firstCommand.id,
+      commandIds,
+      event: "background_task.notification.batch_completed",
+      messageId: persisted.messageId,
+      module: "core.runtime",
+    });
+  } catch (error) {
+    this.logger?.warn("Background task notification batch failed", {
+      ...traceContextToLogContext(firstCommand.traceContext),
+      batchSize: eligibleCommands.length,
+      commandId: firstCommand.id,
+      commandIds,
+      errorMessage: error instanceof Error ? error.message : String(error),
+      event: "background_task.notification.batch_failed",
+      module: "core.runtime",
+    });
+  } finally {
+    finishForegroundExecution.call(this, foregroundExecution);
+  }
+}
+
+function beginForegroundExecution(
+  this: AgentRuntimeInternal,
+  command: RuntimeCommand,
+): ActiveForegroundExecutionState {
+  const controller = new AbortController();
+  const parentAbortSignal = runtimeCommandAbortSignal(command);
+  const abortFromParent = (): void => {
+    controller.abort(parentAbortSignal?.reason);
+  };
+  if (parentAbortSignal?.aborted) {
+    abortFromParent();
+  } else {
+    parentAbortSignal?.addEventListener("abort", abortFromParent, { once: true });
+  }
+  const state: ActiveForegroundExecutionState = {
+    controller,
+    disposeParentAbort: () => {
+      parentAbortSignal?.removeEventListener("abort", abortFromParent);
+    },
+    foregroundExecutionId: String(command.id),
+    preserveQueueAutoDrainOnCancel: false,
+  };
+  // 旧 Stop 只持有 bootstrap 外层 controller，而 goal verifier/continuation
+  // 已经越过普通 turn 生命周期。取消域必须覆盖整条 runtime command，才能在两个阶段
+  // 的交界处仍命中同一次前台执行。
+  this.activeForegroundExecution = state;
+  return state;
+}
+
+function finishForegroundExecution(
+  this: AgentRuntimeInternal,
+  state: ActiveForegroundExecutionState,
+): void {
+  state.disposeParentAbort();
+  if (this.activeForegroundExecution === state) {
+    this.activeForegroundExecution = undefined;
+  }
+}
+
+function runtimeCommandAbortSignal(command: RuntimeCommand): AbortSignal | undefined {
+  if (
+    command.mode === "prompt" ||
+    command.mode === "target-continuation" ||
+    command.mode === "target-continuation-loop"
+  ) {
+    return command.options?.abortSignal;
+  }
+  return undefined;
 }
 
 export function stopActiveForegroundExecution(

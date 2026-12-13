@@ -1,18 +1,19 @@
+import { existsSync } from "node:fs";
 import { access } from "node:fs/promises";
 import { dirname, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { stageAgentBundle } from "../packages/desktop/scripts/stage-agent-bundle.mjs";
-import { stageDesktopCliTui } from "../packages/desktop/scripts/stage-desktop-cli-tui.mjs";
 import { runCommand } from "./spawn-command.mjs";
 
 // adapters tsc 在内存受限机器上会 OOM（exit 134），给整条构建链路提高堆上限。
 process.env.NODE_OPTIONS = `${process.env.NODE_OPTIONS ? process.env.NODE_OPTIONS + " " : ""}--max-old-space-size=8192`;
-import { resolveBuiltinProviderBuildEnvironment } from "./builtin-provider-config.mjs";
+import {
+  stageBuiltinProviderConfig,
+  resolveBuiltinProviderBuildEnvironment,
+} from "./builtin-provider-config.mjs";
 
 const repoRoot = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 const useTurboBuild = process.env.ZCODE_DESKTOP_AGENT_BUILD_MODE === "turbo";
-// prepare:agent-bundle 自己按目标平台暂存，不能先按宿主平台再重复复制整套 TUI。
-const skipStaging = process.argv.includes("--no-stage");
 const useBootstrapWithRemoteBuild = process.env.ZCODE_BOOTSTRAP_WITH_REMOTE === "1";
 const pnpmRunEnv = {
   ...process.env,
@@ -42,6 +43,7 @@ const cliWorkspaceBuilds = [
   { packageName: "@zcode/core", packageDir: "core" },
   { packageName: "@zcode/adapters", packageDir: "adapters" },
   { packageName: "@zcode/i18n", packageDir: "i18n" },
+  { packageName: "@zcode/telemetry", packageDir: "telemetry" },
   { packageName: "@zcode/bootstrap", packageDir: "bootstrap" },
 ];
 // 官方插件 manifest 可以在 server.js 缺失时被 filesystem seed，直到 session
@@ -58,15 +60,9 @@ const requiredDevPluginRuntimeBuilds = [
     packageName: "@zcode/browser-use-plugin",
     artifactPath: "browser-use-plugin/scripts/browser-client.mjs",
   },
-  // 文档插件的查看面板 server 由 office-runtime 构建；dev 若不构建，面板入口可见但 MCP 启动失败。
-  ...["documents", "pdf", "presentations", "spreadsheets"].map((name) => ({
-    packageName: `@zcode/${name}-plugin`,
-    artifactPath: `${name}-plugin/dist/server.mjs`,
-  })),
 ];
 const defaultBuildFilters = [
   ...cliWorkspaceBuilds.map(({ packageName }) => packageName),
-  "@zcode/tui",
   ...requiredDevPluginRuntimeBuilds.map(({ packageName }) => packageName),
 ];
 
@@ -95,15 +91,24 @@ async function verifyRequiredDevPluginRuntimeArtifacts() {
  *
  * dev 只跑宿主平台，所以 platformKey 直接取 process；打包链的跨平台 target 由它自己解析。
  */
-async function stageDevAgentBundle() {
-  if (skipStaging) return;
-  const platformKey = `${process.platform}-${process.arch}`;
-  await stageAgentBundle({ repoRoot, platformKey });
-  await stageDesktopCliTui({ repoRoot, platformKey });
+function stageDevAgentBundle() {
+  stageAgentBundle({
+    repoRoot,
+    platformKey: `${process.platform}-${process.arch}`,
+  });
 }
 
 async function runBootstrapWithRemoteBuild() {
-  // 仅有旧 bundle 文件不能证明它来自本次源码；远端资源必须重建当前 Agent。
+  if (existsSync(resolve(repoRoot, "apps/zcode-cli/packages/cli/dist/zcode.cjs"))) {
+    await stageBuiltinProviderConfig({
+      root: repoRoot,
+      env: pnpmRunEnv,
+      directory: resolve(repoRoot, "apps/zcode-cli/packages/cli/dist/provider"),
+    });
+    console.log("[build-desktop-agent-cli] reuse existing zcode-cli desktop agent bundle");
+    return;
+  }
+
   for (const { packageDir, prepareScript } of cliWorkspaceBuilds) {
     // bootstrap:with-remote 会在 remote assets 阶段构建 agent bundle。
     // 通过 pnpm 逐包执行 tsc 时会再走 shim/env node 层，低内存本地环境里容易长时间卡住。
@@ -124,11 +129,6 @@ async function runBootstrapWithRemoteBuild() {
     });
   }
 
-  runCommand(process.execPath, ["scripts/build.mjs"], {
-    cwd: "apps/zcode-cli/packages/tui",
-    env: pnpmRunEnv,
-    stdio: "inherit",
-  });
   runCommand(process.execPath, ["scripts/build.mjs", "--desktop-agent"], {
     cwd: "apps/zcode-cli/packages/cli",
     env: pnpmRunEnv,
@@ -138,7 +138,7 @@ async function runBootstrapWithRemoteBuild() {
 
 if (useBootstrapWithRemoteBuild) {
   await runBootstrapWithRemoteBuild();
-  await stageDevAgentBundle();
+  stageDevAgentBundle();
   process.exit(0);
 }
 
@@ -159,7 +159,7 @@ if (!useTurboBuild) {
     env: pnpmRunEnv,
     stdio: "inherit",
   });
-  await stageDevAgentBundle();
+  stageDevAgentBundle();
   process.exit(0);
 }
 
@@ -180,4 +180,4 @@ runCommand(
     stdio: "inherit",
   },
 );
-await stageDevAgentBundle();
+stageDevAgentBundle();

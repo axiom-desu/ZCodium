@@ -11,6 +11,9 @@ import type {
   Logger,
   Model,
   ModelOptions,
+  ModelRequestAuth,
+  ModelRequestDependencies,
+  ModelRequestAuthSourceInput,
   ModelStatusSink,
   ModelStreamEvent,
   ModelTextResult,
@@ -18,6 +21,7 @@ import type {
 import type { RegistryModelConfig, RegistryProviderConfig } from "@zcode/provider";
 import {
   AiSdkModelExecution,
+  type AiSdkResolvedModel,
   type AiSdkNetworkConfig,
   type AiSdkModelExecutionConfig,
   type EnvRecord,
@@ -38,7 +42,6 @@ import {
   type ResolvedAiSdkModel,
 } from "./runner-runtime.js";
 import { createModel, type ModelExecutionRequest } from "./model.js";
-import { resolveToolSearchCapability } from "./tool-search.js";
 
 export type { AiSdkModelRetryOptions } from "./retry-policy.js";
 export type {
@@ -56,10 +59,12 @@ export interface AiSdkModelAdapterOptions {
   network?: AiSdkNetworkConfig;
   runtime?: AiSdkModelRuntime;
   env?: EnvRecord;
+  debugDir?: string;
   logger?: Logger;
   retry?: AiSdkModelRetryOptions;
   statusSink?: ModelStatusSink;
   streamIdleTimeoutMs?: number;
+  modelIoFullRetentionEnabled?: boolean;
 }
 
 export interface CreateAiSdkModelOptions {
@@ -69,16 +74,19 @@ export interface CreateAiSdkModelOptions {
   modelConfig: RegistryModelConfig;
   displayName?: string;
   options?: ModelOptions;
+  requestDependencies?: ModelRequestDependencies;
 }
 
 export class AiSdkModelAdapter {
   private readonly execution: AiSdkModelExecution;
   private readonly runtime: AiSdkModelRuntime;
   private readonly env: EnvRecord;
+  private readonly debugDir?: string;
   private readonly logger?: Logger;
   private readonly retry: ResolvedAiSdkModelRetryOptions;
-  private readonly statusSink?: ModelStatusSink;
+  private statusSink?: ModelStatusSink;
   private readonly streamIdleTimeoutMs: number;
+  private modelIoFullRetentionEnabled: boolean;
 
   constructor(options: AiSdkModelAdapterOptions) {
     this.execution = new AiSdkModelExecution(
@@ -87,14 +95,44 @@ export class AiSdkModelAdapter {
         ...(options.network ? { network: options.network } : {}),
         ...(options.env ? { env: options.env } : {}),
       },
-      options.logger ? { logger: options.logger } : {},
+      {
+        ...(options.logger ? { logger: options.logger } : {}),
+      },
     );
     this.runtime = options.runtime ?? defaultRuntime;
     this.env = options.env ?? process.env;
+    this.debugDir = options.debugDir;
     this.logger = options.logger;
     this.retry = resolveAiSdkModelRetryOptions(options.retry, this.env);
     this.statusSink = options.statusSink;
     this.streamIdleTimeoutMs = options.streamIdleTimeoutMs ?? DEFAULT_MODEL_STREAM_IDLE_TIMEOUT_MS;
+    this.modelIoFullRetentionEnabled = options.modelIoFullRetentionEnabled ?? false;
+  }
+
+  setModelIoFullRetentionEnabled(enabled: boolean): void {
+    this.modelIoFullRetentionEnabled = enabled;
+  }
+
+  addStatusSink(sink: ModelStatusSink): void {
+    const current = this.statusSink;
+    if (!current || current === sink) {
+      this.statusSink = sink;
+      return;
+    }
+    this.statusSink = {
+      async publish(event) {
+        // 多个 sink 必须独立执行：任一 sink 失败不得连带影响其他 sink，
+        // 也不能阻塞原有调用链。
+        const results = await Promise.allSettled([
+          Promise.resolve().then(() => current.publish(event)),
+          Promise.resolve().then(() => sink.publish(event)),
+        ]);
+        const failed = results.find(
+          (result): result is PromiseRejectedResult => result.status === "rejected",
+        );
+        if (failed) throw failed.reason;
+      },
+    };
   }
 
   createModel(options: CreateAiSdkModelOptions): Model {
@@ -106,55 +144,118 @@ export class AiSdkModelAdapter {
       optionSpecs: options.modelConfig.optionSpecs,
     });
     const properties = options.modelConfig.properties;
-    const resolved = { ...boundResolution.resolved, properties };
+    const resolved = {
+      ...boundResolution.resolved,
+      properties,
+      ...(options.providerConfig.access.type === "zhipu-account"
+        ? { accountAccess: options.providerConfig.access }
+        : {}),
+    };
     const optionSpecs = options.modelConfig.optionSpecs;
     const toLegacyRequest = (request: ModelExecutionRequest): AiSdkModelTextRequest => {
       const context = getCurrentModelInvocationContext();
-      const invocationContext = context ?? {};
-      const shouldAttachReasoningObservation = request.options.reasoningLevel !== undefined;
+      const {
+        refreshRuntimeHeadersBeforeAttempt: contextRefreshRuntimeHeadersBeforeAttempt,
+        ...invocationContext
+      } = context ?? {};
+      const shouldAttachReasoningTelemetry = request.options.reasoningLevel !== undefined;
       const selectedReasoningLevel = request.options.reasoningLevel;
+      const requestAuthDependency = options.requestDependencies?.requestAuth;
+      const requestAuthRequired =
+        options.providerConfig.access.type === "zhipu-account" &&
+        options.providerConfig.access.mode === "off-peak";
+      // 调用级 runtime header Port 只服务绑定完整 Account Access 的账号型 Model；
+      // 普通 API-key Model 若也消费该 Port，会把静态鉴权误送到 Host 刷新并在请求前失败。
+      // Off-Peak Model 始终使用创建时注入的执行作用域 Source，不依赖账号服务。
+      const refreshRuntimeHeadersBeforeAttempt = requestAuthRequired
+        ? async (input: ModelRequestAuthSourceInput) => {
+            const requestAuth = await requestAuthDependency?.source?.resolve(input);
+            if (!hasRequestAuth(requestAuth)) {
+              throw new ModelProtocolError(
+                ModelErrorCode.ModelRequestAuthMissing,
+                `Model request auth is unavailable: ${resolved.providerId}/${resolved.modelId}`,
+              );
+            }
+            return { headersApplied: true, requestAuth };
+          }
+        : options.providerConfig.access.type === "zhipu-account"
+          ? (contextRefreshRuntimeHeadersBeforeAttempt ??
+            (async () => {
+              throw new ModelProtocolError(
+                ModelErrorCode.ModelRequestAuthMissing,
+                `Account model request auth is unavailable: ${resolved.providerId}/${resolved.modelId}`,
+              );
+            }))
+          : undefined;
       return {
         messages: request.messages,
         tools: request.tools,
-        // Native 搜索标记只在协议编码边界生效；Local/Off 不从这里扩散。
-        toolSearchEnabled: request.toolSearchEnabled,
         responseJsonSchema: request.responseJsonSchema,
         abortSignal: request.abortSignal,
         maxOutputTokens: request.options.maxOutputTokens,
         ...invocationContext,
-        ...(shouldAttachReasoningObservation
+        ...(shouldAttachReasoningTelemetry
           ? {
               modelCall: {
                 ...invocationContext.modelCall,
                 reasoning: {
                   ...invocationContext.modelCall?.reasoning,
-                  // 过去按 none/off 等档位名称猜测 enabled/disabled，导致本地模型观测
+                  // 过去按 none/off 等档位名称猜测 enabled/disabled，导致 Telemetry
                   // 把 Provider 方言当成统一语义。这里只记录请求实际选择的公开档位。
                   ...(selectedReasoningLevel ? { requestedLevel: selectedReasoningLevel } : {}),
                 },
               },
             }
           : {}),
+        ...(refreshRuntimeHeadersBeforeAttempt
+          ? {
+              refreshRuntimeHeadersBeforeAttempt: (input) =>
+                refreshRuntimeHeadersBeforeAttempt({
+                  ...input,
+                  ...(options.providerConfig.access.type === "zhipu-account"
+                    ? { accountAccess: options.providerConfig.access }
+                    : {}),
+                }),
+            }
+          : {}),
       };
     };
     const resolveForRequest = (
+      request: AiSdkModelTextRequest,
       optionValues: Required<ModelOptions>,
-    ): (() => ResolvedAiSdkModel) => {
+    ): ((requestAuth?: ModelRequestAuth) => ResolvedAiSdkModel) => {
       const maxOutputTokens = requireMaxOutputTokens(optionValues);
-      return () => ({
-        ...boundResolution.resolveRequest({
-          options: { maxOutputTokens, reasoningLevel: optionValues.reasoningLevel },
-        }),
-        properties,
-      });
+      return request.refreshRuntimeHeadersBeforeAttempt
+        ? (requestAuth) => ({
+            ...assertSameBoundModel(
+              resolved,
+              boundResolution.resolveRequest({
+                options: {
+                  maxOutputTokens,
+                  reasoningLevel: optionValues.reasoningLevel,
+                },
+                requestAuth,
+              }),
+            ),
+            properties,
+            ...(options.providerConfig.access.type === "zhipu-account"
+              ? { accountAccess: options.providerConfig.access }
+              : {}),
+          })
+        : () => ({
+            ...boundResolution.resolveRequest({
+              options: {
+                maxOutputTokens,
+                reasoningLevel: optionValues.reasoningLevel,
+              },
+            }),
+            properties,
+            ...(options.providerConfig.access.type === "zhipu-account"
+              ? { accountAccess: options.providerConfig.access }
+              : {}),
+          });
     };
     return createModel({
-      requestCapabilities: {
-        toolSearch: resolveToolSearchCapability(
-          options.providerConfig.api.type,
-          options.providerConfig.access,
-        ),
-      },
       providerId: resolved.providerId,
       modelId: resolved.modelId,
       displayName: options.displayName,
@@ -170,7 +271,7 @@ export class AiSdkModelAdapter {
           return this.generateTextWithResolved(
             legacyRequest,
             resolved,
-            resolveForRequest(request.options),
+            resolveForRequest(legacyRequest, request.options),
           );
         },
         streamText: (request) => {
@@ -178,7 +279,7 @@ export class AiSdkModelAdapter {
           return this.streamTextWithResolved(
             legacyRequest,
             resolved,
-            resolveForRequest(request.options),
+            resolveForRequest(legacyRequest, request.options),
           );
         },
       },
@@ -192,6 +293,7 @@ export class AiSdkModelAdapter {
   ): Promise<ModelTextResult> {
     const projectedRequest = projectRequestHistory(request, resolved);
     return runGenerateText({
+      debugDir: this.debugDir,
       env: this.env,
       logger: this.logger,
       request: projectedRequest,
@@ -200,6 +302,7 @@ export class AiSdkModelAdapter {
       retry: this.retry,
       runtime: this.runtime,
       statusSink: this.statusSink,
+      modelIoFullRetentionEnabled: this.modelIoFullRetentionEnabled,
     });
   }
 
@@ -210,6 +313,7 @@ export class AiSdkModelAdapter {
   ): AsyncGenerator<ModelStreamEvent> {
     const projectedRequest = projectRequestHistory(request, resolved);
     yield* runStreamText({
+      debugDir: this.debugDir,
       env: this.env,
       logger: this.logger,
       request: projectedRequest,
@@ -219,6 +323,7 @@ export class AiSdkModelAdapter {
       runtime: this.runtime,
       statusSink: this.statusSink,
       streamIdleTimeoutMs: this.streamIdleTimeoutMs,
+      modelIoFullRetentionEnabled: this.modelIoFullRetentionEnabled,
     });
   }
 }
@@ -231,6 +336,23 @@ function requireMaxOutputTokens(options: ModelOptions): number {
     );
   }
   return options.maxOutputTokens;
+}
+
+function hasRequestAuth(
+  requestAuth: ModelRequestAuth | undefined,
+): requestAuth is ModelRequestAuth {
+  if (requestAuth?.apiKey?.trim()) return true;
+  return Object.values(requestAuth?.headers ?? {}).some((value) => value.trim().length > 0);
+}
+
+function assertSameBoundModel(
+  bound: ResolvedAiSdkModel,
+  refreshed: AiSdkResolvedModel,
+): AiSdkResolvedModel {
+  if (bound.providerId !== refreshed.providerId || bound.modelId !== refreshed.modelId) {
+    throw new Error("Runtime header refresh changed the bound model identity.");
+  }
+  return refreshed;
 }
 
 function projectRequestHistory(

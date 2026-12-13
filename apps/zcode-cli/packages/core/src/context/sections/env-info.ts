@@ -8,13 +8,14 @@ import { estimateTokens } from "../utils.js";
 
 const ENVIRONMENT_HEADING = "# Environment";
 const WORKING_DIRECTORY_LABEL = "Primary working directory";
-const ADDITIONAL_DIRECTORIES_LABEL = "Additional directories";
 const IS_GIT_REPOSITORY_LABEL = "Is a git repository";
 const PLATFORM_LABEL = "Platform";
 const SHELL_LABEL = "Shell";
 const OS_VERSION_LABEL = "OS Version";
 // const NODE_VERSION_LABEL = "Node version";
 // const OPERATING_SYSTEM_LABEL = "Operating system";
+const GIT_LABEL = "Git";
+const NOT_A_GIT_REPOSITORY = "not a git repository";
 const YES_LABEL = "yes";
 const NO_LABEL = "no";
 const GIT_SYSTEM_CONTEXT_PREFIX =
@@ -28,12 +29,8 @@ const CLEAN_GIT_STATUS = "(clean)";
 const DIRTY_GIT_STATUS = "(dirty)";
 const UNKNOWN_GIT_STATUS = "(unknown)";
 
-export function buildEnvInfoSection(
-  envInfo: EnvInfo,
-  model?: Model,
-  additionalDirectories: readonly string[] = [],
-): ContextSection {
-  const content = buildEnvInfoContent(envInfo, model, additionalDirectories);
+export function buildEnvInfoSection(envInfo: EnvInfo, model?: Model): ContextSection {
+  const content = buildEnvInfoContent(envInfo, model);
 
   return {
     name: "Environment Info",
@@ -66,23 +63,12 @@ export function buildGitSystemContextSection(envInfo: EnvInfo): ContextSection |
   };
 }
 
-function buildEnvInfoContent(
-  info: EnvInfo,
-  model: Model | undefined,
-  additionalDirectories: readonly string[],
-): string {
+function buildEnvInfoContent(info: EnvInfo, model?: Model): string {
   const hasGitRepository = isEnvInfoGitRepository(info);
   const lines: string[] = [
     ENVIRONMENT_HEADING,
     "You have been invoked in the following environment:",
     `- ${WORKING_DIRECTORY_LABEL}: ${info.cwd}`,
-    // 附加目录此前只进入能力发现，模型看不到目录范围；这里只投影本次运行已解析的路径。
-    ...(additionalDirectories.length
-      ? [
-          `- ${ADDITIONAL_DIRECTORIES_LABEL}:`,
-          ...additionalDirectories.map((path) => `  - ${path}`),
-        ]
-      : []),
     `- ${IS_GIT_REPOSITORY_LABEL}: ${hasGitRepository ? YES_LABEL : NO_LABEL}`,
     `- ${PLATFORM_LABEL}: ${info.platform}`,
     `- ${SHELL_LABEL}: ${info.shell}`,

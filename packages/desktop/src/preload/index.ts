@@ -1,4 +1,3 @@
-import { installPluginSandboxHostBridge } from "./pluginSandbox/hostBridge.js";
 import {
   databaseStartupControlSchema,
   databaseStartupStateSchema,
@@ -6,12 +5,29 @@ import {
 } from "@zcode/shared";
 /* eslint-disable max-lines -- preload bridge 集中暴露桌面平台 IPC，拆散会让 contextBridge 权限边界更难审计。 */
 import { contextBridge, ipcRenderer, webFrame, webUtils } from "electron";
+import {
+  installArmsRumBridgeIpcForward,
+  scheduleArmsEventBridgePatch,
+} from "../shared/armsRumBridgeForward.js";
+
+// ARMS frame preload 闭包内的 send 不会随后序 ipcRenderer.send 补丁生效，须同步包装 Bridge.send
+installArmsRumBridgeIpcForward(ipcRenderer);
+scheduleArmsEventBridgePatch();
+
+/** 从 command-line 参数中解析 --device-id= */
+function parseDeviceIdFromArgs(): string {
+  for (const arg of process.argv) {
+    if (arg.startsWith("--device-id=")) {
+      return arg.slice("--device-id=".length);
+    }
+  }
+  return "";
+}
+
+// 在 contextBridge 建立之前就暴露同步值，让 renderer 在 React 渲染前就能读到
+contextBridge.exposeInMainWorld("__ZCODE_DEVICE_ID__", parseDeviceIdFromArgs());
+
 import type {
-  WebRemoteControlResetPairingRequest,
-  WebRemoteControlStartRequest,
-  WebRemoteControlStatusSnapshot,
-  WebRemoteControlTaskSync,
-  WebRemoteControlWorkspaceSync,
   AppSettings,
   ApplicationIconRequest,
   BrowserViewOperationPayload,
@@ -33,12 +49,16 @@ import type {
   DesktopTitleBarTheme,
   EmbeddedBrowserOpenUrlRequest,
   Locale,
+  OAuthStateRegistration,
   OpenInEditorOptions,
   RemoteTarget,
   TaskNotificationPayload,
+  TelemetryRendererContext,
+  RendererActionTraceBatchV1,
+  RendererActionTraceConfigV1,
+  RendererHeapSample,
   PostUpdateReleaseNotesPayload,
   RemoteSessionClosedEvent,
-  BotRemoteWorkspaceReconnectedEvent,
   UpdateCheckResultPayload,
   UpdateStatePayload,
   ZCodeStdioTapDevState,
@@ -54,8 +74,26 @@ import type {
   WindowControlsOverlayReadyPayload,
   CreateTempTextAttachmentRequest,
   OpenCuaPermissionOnboardingOptions,
+  ConfigureFinalArmsCustomEventE2ERequest,
+  FinalArmsCustomEventE2EEntry,
 } from "@zcode/shared";
-import { InternalChannels, PlatformChannels, formatZCodeRendererProcessName } from "@zcode/shared";
+import {
+  InternalChannels,
+  PlatformChannels,
+  formatZCodeRendererProcessName,
+  shouldEnableE2ETestBridge,
+} from "@zcode/shared";
+import { createOAuthCallbackHandler } from "./oauthCallbackBridge.js";
+
+if (shouldEnableE2ETestBridge(process.env)) {
+  contextBridge.exposeInMainWorld("__zcodeFinalArmsCustomEventsE2E", {
+    read: (): Promise<FinalArmsCustomEventE2EEntry[]> =>
+      ipcRenderer.invoke(PlatformChannels.ReadFinalArmsCustomEventsE2E),
+    clear: (): Promise<void> => ipcRenderer.invoke(PlatformChannels.ClearFinalArmsCustomEventsE2E),
+    configure: (request: ConfigureFinalArmsCustomEventE2ERequest): Promise<void> =>
+      ipcRenderer.invoke(PlatformChannels.ConfigureFinalArmsCustomEventsE2E, request),
+  });
+}
 
 const updateReadyCallbacks = new Set<(version: string) => void>();
 const updateStateCallbacks = new Set<(payload: UpdateStatePayload) => void>();
@@ -65,6 +103,8 @@ let latestReadyUpdateVersion: string | null = null;
 let latestUpdateState: UpdateStatePayload | null = null;
 let latestPostUpdateReleaseNotes: PostUpdateReleaseNotesPayload | null = null;
 const pendingOpenWorkspacePaths: string[] = [];
+const shareImportCallbacks = new Set<(payload: { shareCode: string }) => void>();
+const pendingShareImports: { shareCode: string }[] = [];
 const MACOS_WINDOW_CONTROLS_BASE_LEFT_PADDING_PX = 96;
 const WINDOWS_WINDOW_CONTROLS_BASE_RIGHT_PADDING_PX = 136;
 const WINDOWS_TITLE_BAR_HEIGHT_PX = 48;
@@ -153,6 +193,14 @@ ipcRenderer.on(PlatformChannels.OpenWorkspacePath, (_event: unknown, path: strin
   }
 });
 
+ipcRenderer.on(PlatformChannels.ShareImport, (_event: unknown, payload: { shareCode: string }) => {
+  if (shareImportCallbacks.size === 0) {
+    pendingShareImports.push(payload);
+    return;
+  }
+  for (const callback of shareImportCallbacks) callback(payload);
+});
+
 function updateRendererProcessTitle(): void {
   process.title = formatZCodeRendererProcessName(document.title);
 }
@@ -214,9 +262,6 @@ contextBridge.exposeInMainWorld("zcode", {
     ipcRenderer.invoke(PlatformChannels.CancelPendingRemoteConnection, {
       requestId,
     }),
-  /** 为已在线 Source 请求配置专用 attachment（端口随后经 window message 投递） */
-  requestSourceSettingsAttachment: (sourceServerId: string): Promise<{ attachmentId: string }> =>
-    ipcRenderer.invoke(PlatformChannels.RequestSourceSettingsAttachment, { sourceServerId }),
   bindRemoteWorkspaceSessionContext: (context: {
     remoteSessionId: string;
     workspacePath: string;
@@ -225,59 +270,6 @@ contextBridge.exposeInMainWorld("zcode", {
     ipcRenderer.invoke(PlatformChannels.BindRemoteWorkspaceSessionContext, context),
   disposeRemoteSession: (sessionId: string): Promise<void> =>
     ipcRenderer.invoke(PlatformChannels.DisposeRemoteSession, sessionId),
-  /** 开启当前窗口的手机远控（默认仅同网可达；跨网由用户自备端点） */
-  startWebRemoteControl: (
-    request: WebRemoteControlStartRequest,
-  ): Promise<WebRemoteControlStatusSnapshot> =>
-    ipcRenderer.invoke(PlatformChannels.StartWebRemoteControl, request),
-  /** 停止当前窗口的手机远控并作废配对 */
-  stopWebRemoteControl: (): Promise<void> =>
-    ipcRenderer.invoke(PlatformChannels.StopWebRemoteControl),
-  /** 查询当前窗口的手机远控状态 */
-  getWebRemoteControlStatus: (): Promise<WebRemoteControlStatusSnapshot> =>
-    ipcRenderer.invoke(PlatformChannels.GetWebRemoteControlStatus),
-  /** 刷新配对：作废旧二维码/链接并重新注册 */
-  refreshWebRemoteControlPairing: (
-    request: WebRemoteControlResetPairingRequest,
-  ): Promise<WebRemoteControlStatusSnapshot> =>
-    ipcRenderer.invoke(PlatformChannels.ResetWebRemoteControlPairing, request),
-  /** 同步窗口内已打开的工作区清单给远控运行时 */
-  syncWebRemoteControlWorkspaces: (payload: WebRemoteControlWorkspaceSync): Promise<void> =>
-    ipcRenderer.invoke(PlatformChannels.SyncWebRemoteControlWorkspaces, payload),
-  /** 同步窗口内任务清单给远控运行时 */
-  syncWebRemoteControlTasks: (payload: WebRemoteControlTaskSync): Promise<void> =>
-    ipcRenderer.invoke(PlatformChannels.SyncWebRemoteControlTasks, payload),
-  /** 订阅手机远控状态变化，返回 disposer */
-  onWebRemoteControlStatusChanged: (
-    callback: (snapshot: WebRemoteControlStatusSnapshot) => void,
-  ) => {
-    const handler = (_event: unknown, payload: unknown) =>
-      callback(payload as WebRemoteControlStatusSnapshot);
-    ipcRenderer.on(PlatformChannels.WebRemoteControlStatusChanged, handler);
-    return () => {
-      ipcRenderer.removeListener(PlatformChannels.WebRemoteControlStatusChanged, handler);
-    };
-  },
-  /**
-   * 订阅桌面端下发的重连请求（手机触发 workspace-reconnect-request）。
-   * renderer 完成重连后经 invoke 回填结果；main 侧 120s 超时。
-   */
-  onWebRemoteControlReconnectWorkspace: (
-    callback: (request: {
-      requestId: string;
-      workspaceKey: string;
-    }) => Promise<{ requestId: string; success: boolean; error?: string }>,
-  ) => {
-    const handler = (_event: unknown, request: { requestId: string; workspaceKey: string }) => {
-      void callback(request).then((response) => {
-        ipcRenderer.invoke(PlatformChannels.WebRemoteControlReconnectWorkspace, response);
-      });
-    };
-    ipcRenderer.on(PlatformChannels.WebRemoteControlReconnectWorkspace, handler);
-    return () => {
-      ipcRenderer.removeListener(PlatformChannels.WebRemoteControlReconnectWorkspace, handler);
-    };
-  },
   isDockerAvailable: (): Promise<boolean> => ipcRenderer.invoke(PlatformChannels.IsDockerAvailable),
   listWSLDistros: () => ipcRenderer.invoke(PlatformChannels.ListWSLDistros),
   listDockerContainers: () => ipcRenderer.invoke(PlatformChannels.ListDockerContainers),
@@ -328,16 +320,6 @@ contextBridge.exposeInMainWorld("zcode", {
       callback(payload as RemoteSessionClosedEvent);
     ipcRenderer.on(PlatformChannels.RemoteSessionClosed, handler);
     return () => ipcRenderer.removeListener(PlatformChannels.RemoteSessionClosed, handler);
-  },
-  /** 订阅 Bot 触发的远程 workspace 重连成功事件，返回 disposer */
-  onBotRemoteWorkspaceReconnected: (
-    callback: (event: BotRemoteWorkspaceReconnectedEvent) => void,
-  ) => {
-    const handler = (_event: unknown, payload: unknown) =>
-      callback(payload as BotRemoteWorkspaceReconnectedEvent);
-    ipcRenderer.on(PlatformChannels.BotRemoteWorkspaceReconnected, handler);
-    return () =>
-      ipcRenderer.removeListener(PlatformChannels.BotRemoteWorkspaceReconnected, handler);
   },
   /** 检查目录是否已在其他窗口打开 */
   activateOrSetWorkspace: (path: string): Promise<{ activated: boolean }> =>
@@ -518,6 +500,16 @@ contextBridge.exposeInMainWorld("zcode", {
     }
     return () => openWorkspacePathCallbacks.delete(callback);
   },
+  onOpenFeedbackDialog: (callback: () => void): (() => void) => {
+    const handler = () => callback();
+    ipcRenderer.on(PlatformChannels.OpenFeedbackDialog, handler);
+    return () => ipcRenderer.removeListener(PlatformChannels.OpenFeedbackDialog, handler);
+  },
+  onOpenTicketsPanel: (callback: () => void): (() => void) => {
+    const handler = () => callback();
+    ipcRenderer.on(PlatformChannels.OpenTicketsPanel, handler);
+    return () => ipcRenderer.removeListener(PlatformChannels.OpenTicketsPanel, handler);
+  },
   /** 注册窗口全屏状态变化回调，返回 disposer */
   onWindowFullscreenChanged: (callback: (isFullscreen: boolean) => void): (() => void) => {
     const handler = (_event: unknown, isFullscreen: boolean) => callback(isFullscreen);
@@ -584,9 +576,6 @@ contextBridge.exposeInMainWorld("zcode", {
   openInFileManager: (path: string) => ipcRenderer.invoke(PlatformChannels.OpenInFileManager, path),
   /** 使用系统默认应用打开本地文件 */
   openExternalFile: (path: string) => ipcRenderer.invoke(PlatformChannels.OpenExternalFile, path),
-  /** 查询当前生效的 Provider 配置物化副本 */
-  getBuiltinProviderConfigFile: () =>
-    ipcRenderer.invoke(PlatformChannels.GetBuiltinProviderConfigFile, undefined),
   /** 打开 ZCode Computer Use 完整权限引导 */
   openCuaPermissionOnboarding: (options?: OpenCuaPermissionOnboardingOptions) =>
     ipcRenderer.invoke(PlatformChannels.OpenCuaPermissionOnboarding, options),
@@ -595,30 +584,88 @@ contextBridge.exposeInMainWorld("zcode", {
     ipcRenderer.send(PlatformChannels.CancelCuaPermissionOnboarding, {
       operationId,
     }),
-  /** 申请 macOS TCC 授权（辅助功能 / 屏幕录制）；由 main 进程触发，授权归属 ZCode.app */
-  requestCuaPermissions: () => ipcRenderer.invoke(PlatformChannels.RequestCuaPermissions),
-  /** 打开 macOS「屏幕录制」系统设置面板 */
-  openCuaPermissionSystemSettings: () =>
-    ipcRenderer.invoke(PlatformChannels.OpenCuaPermissionSystemSettings),
   /** 预热并缓存已验证的 Helper 路径，使 dragstart 能同步 startDrag（避免异步 I/O 错过手势） */
   prepareCuaHelperPermissionDrag: () =>
     ipcRenderer.invoke(PlatformChannels.PrepareCuaHelperPermissionDrag),
   /** 从权限浮窗拖拽 Helper.app 到 macOS 权限列表。必须是 send —— invoke 的往返会错过手势。 */
   startCuaHelperPermissionDrag: () =>
     ipcRenderer.send(PlatformChannels.StartCuaHelperPermissionDrag),
+  /** 上报 OAuth state 用于 deep link 路由 */
+  registerOAuthState: (payload: OAuthStateRegistration) =>
+    ipcRenderer.send(PlatformChannels.OAuthRegisterState, payload),
+  /** 注册 OAuth deep link 回调，返回 disposer */
+  onOAuthCallback: (cb: (url: string) => void): (() => void) => {
+    const handler = createOAuthCallbackHandler(cb, () => {
+      ipcRenderer.send(PlatformChannels.OAuthCallbackHandled);
+    });
+    ipcRenderer.on(PlatformChannels.OAuthCallback, handler);
+    return () => ipcRenderer.removeListener(PlatformChannels.OAuthCallback, handler);
+  },
+  /** 注册支付 deep link 回调，返回 disposer */
+  onPaymentCallback: (callback: (url: string) => void): (() => void) => {
+    const handler = (_event: unknown, url: string) => callback(url);
+    ipcRenderer.on(PlatformChannels.PaymentCallback, handler);
+    return () => ipcRenderer.removeListener(PlatformChannels.PaymentCallback, handler);
+  },
+  onShareImport: (callback: (payload: { shareCode: string }) => void): (() => void) => {
+    shareImportCallbacks.add(callback);
+    while (pendingShareImports.length > 0) {
+      const payload = pendingShareImports.shift();
+      if (payload) callback(payload);
+    }
+    return () => shareImportCallbacks.delete(callback);
+  },
   /** 通知 main process renderer 已就绪 */
   notifyRendererReady: () => ipcRenderer.send(PlatformChannels.RendererReady),
-  /** 发送本地诊断记录；使用 send 避免 IPC 往返阻塞业务。 */
-  reportDiagnostic: (record: import("@zcode/shared").DiagnosticRecordInput): void =>
-    ipcRenderer.send(PlatformChannels.ReportDiagnostic, record),
-  reportRendererHeapSample: (sample: import("@zcode/shared").RendererHeapSample): void =>
-    ipcRenderer.send(PlatformChannels.ReportRendererHeapSample, sample),
+  /** 同步 renderer telemetry 上下文到 main process */
+  syncTelemetryContext: (context: TelemetryRendererContext) =>
+    ipcRenderer.send(PlatformChannels.SyncTelemetryContext, context),
+  /** 通过 main process 统一上报业务 telemetry 事件 */
+  reportTelemetryEvent: (payload: {
+    context: TelemetryRendererContext;
+    elementName: string;
+    eventRegion: string;
+    eventType: string;
+    eventText?: string;
+    eventExtraDetail: Record<string, string>;
+    userId?: string;
+    talkId?: string;
+    messageId?: string;
+  }) => ipcRenderer.invoke(PlatformChannels.ReportTelemetryEvent, payload),
+  /** 通过 main process 统一上报 ARMS 自定义事件 */
+  reportArmsCustomEvent: (payload: {
+    name: string;
+    group: string;
+    value?: number;
+    properties?: Record<string, string | number | boolean | undefined>;
+  }) => ipcRenderer.invoke(PlatformChannels.ReportArmsCustomEvent, payload),
+  /** 读取 Renderer 用户操作 Trace 灰度配置。 */
+  getRendererActionTraceConfig: (): Promise<RendererActionTraceConfigV1> =>
+    ipcRenderer.invoke(PlatformChannels.GetRendererActionTraceConfig),
+  /** 订阅 Main 推送的 Renderer 用户操作 Trace 配置变化。 */
+  onRendererActionTraceConfigChanged: (
+    callback: (config: RendererActionTraceConfigV1) => void,
+  ): (() => void) => {
+    const handler = (_event: unknown, config: RendererActionTraceConfigV1) => callback(config);
+    ipcRenderer.on(PlatformChannels.RendererActionTraceConfigChanged, handler);
+    return () =>
+      ipcRenderer.removeListener(PlatformChannels.RendererActionTraceConfigChanged, handler);
+  },
+  /** 发送已结束 Span；使用 send 避免遥测往返阻塞业务。 */
   reportLocalTtftBatch: (batch: import("@zcode/shared").LocalTtftBatch): void =>
     ipcRenderer.send(PlatformChannels.ReportLocalTtftBatch, batch),
+  reportRendererActionTraceBatch: (batch: RendererActionTraceBatchV1): void =>
+    ipcRenderer.send(PlatformChannels.ReportRendererActionTraceBatch, batch),
+  /**
+   * 主窗口 renderer 的 60 秒 heap 读数。
+   * 只提供单向 send：main 不回执，renderer 也不能靠它反查 main 的进程事实。
+   */
+  reportRendererHeapSample: (sample: RendererHeapSample): void =>
+    ipcRenderer.send(PlatformChannels.ReportRendererHeapSample, sample),
   /** 通过 main process 触发原生任务通知 */
   showTaskNotification: (payload: TaskNotificationPayload) =>
     ipcRenderer.send(PlatformChannels.ShowTaskNotification, payload),
-  /** 导出日志：打包 ~/.zcodium/v2 及外部 agent 日志为 zip 并在 Finder 中显示 */
+  /** 导出日志：打包 ~/.zcode/v2 及外部 agent 日志为 zip 并在 Finder 中显示 */
   exportLogs: (): Promise<{
     success: boolean;
     path?: string;
@@ -761,9 +808,9 @@ contextBridge.exposeInMainWorld("zcode", {
   /** 同步标题栏亮暗色 */
   setTitleBarTheme: (theme: DesktopTitleBarTheme) =>
     ipcRenderer.invoke(PlatformChannels.SetTitleBarTheme, theme),
+  /** 获取桌面端设备标识符（deviceMid） */
+  getDeviceId: () => ipcRenderer.invoke(PlatformChannels.GetDeviceId),
 });
-
-installPluginSandboxHostBridge();
 
 /**
  * MessagePort 不能通过 contextBridge 传递（contextBridge 会把它包成 Proxy，
@@ -777,27 +824,6 @@ ipcRenderer.on(InternalChannels.ServicePort, (event, payload: unknown) => {
     window.postMessage({ type: InternalChannels.ServicePort, ...parsed.data }, "*", [port]);
   else port?.close();
 });
-
-ipcRenderer.on(
-  InternalChannels.SourceSettingsServicePort,
-  (event, payload: { attachmentId?: string; sourceServerId?: string }) => {
-    const [port] = event.ports;
-    if (!port) return;
-    if (!payload?.attachmentId || !payload.sourceServerId) {
-      port.close();
-      return;
-    }
-    window.postMessage(
-      {
-        type: InternalChannels.SourceSettingsServicePort,
-        attachmentId: payload.attachmentId,
-        sourceServerId: payload.sourceServerId,
-      },
-      "*",
-      [port],
-    );
-  },
-);
 
 ipcRenderer.on(
   InternalChannels.ScopedServicePort,
@@ -869,6 +895,9 @@ ipcRenderer.on(
     notifyPostUpdateReleaseNotesCallbacks(payload);
   },
 );
+
+// dom-ready autoInject 之后 Bridge 若被重置，再尝试一次包装
+scheduleArmsEventBridgePatch();
 
 // 启动控制面先于普通 RPC；reload 从 Main 的通知镜像补齐，不触发新迁移。
 ipcRenderer.on(InternalChannels.DatabaseStartupState, (_event, raw: unknown) => {

@@ -31,15 +31,12 @@ export type GlobalOptions = {
   browserExecutable?: string;
   browserUse?: "headless";
   detectedLocale?: GlobalDetectedLocale;
-  enableWorkflow?: boolean;
   force: boolean;
   json: boolean;
   locale?: GlobalLocale;
   memoryBench?: boolean;
   noColor: boolean;
   outputFormat?: GlobalOutputFormat;
-  /** --toolsearch-mode 的启动覆盖；缺省 off，只影响本次调用。 */
-  toolSearchMode?: "auto" | "native" | "local" | "off";
   verbose: boolean;
 };
 

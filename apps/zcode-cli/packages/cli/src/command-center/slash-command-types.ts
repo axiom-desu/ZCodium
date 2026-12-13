@@ -37,13 +37,19 @@ export type SlashCommand =
     }
   | {
       args: string;
-      name: "workflow";
+      name: "locale";
       rawName: string;
       type: "known";
     }
   | {
       args: string;
-      name: "locale";
+      name: "login";
+      rawName: string;
+      type: "known";
+    }
+  | {
+      args: string;
+      name: "logout";
       rawName: string;
       type: "known";
     }

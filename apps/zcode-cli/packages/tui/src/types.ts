@@ -22,13 +22,7 @@ export type TuiContextUsage = Pick<SessionProjection, "contextUsed" | "contextWi
 
 export type TuiSessionMetadata = Pick<
   TuiSubmitPromptResult,
-  | "locale"
-  | "model"
-  | "theme"
-  | "thoughtLevel"
-  | "modelOptions"
-  | "effortOptions"
-  | "modelSetupRequired"
+  "locale" | "model" | "theme" | "thoughtLevel" | "modelOptions" | "effortOptions" | "loginRequired"
 >;
 
 export type TuiSwitchableMode = Extract<CollaborationMode, "plan" | "build" | "edit" | "yolo">;
@@ -156,7 +150,7 @@ export type TuiSubmitPromptResult = {
   effortOptions?: readonly TuiEffortOption[];
   modelOptions?: readonly TuiModelOption[];
   locale?: SupportedLocale;
-  modelSetupRequired?: boolean;
+  loginRequired?: boolean;
   mode?: CollaborationMode;
   model?: string;
   theme?: UiThemePreference;
@@ -308,7 +302,7 @@ export type TuiOptions = {
   initialModel?: string;
   initialResult?: TuiSubmitPromptResult;
   initialThoughtLevel?: string;
-  modelSetupRequired?: boolean;
+  loginRequired?: boolean;
   locale?: SupportedLocale;
   theme?: UiThemePreference;
   initialThemeMode?: UiThemeMode;
@@ -348,7 +342,7 @@ export type TuiStartupOptions = Pick<
   | "initialMode"
   | "initialModel"
   | "initialThoughtLevel"
-  | "modelSetupRequired"
+  | "loginRequired"
   | "locale"
   | "theme"
   | "modelOptions"

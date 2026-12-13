@@ -17,8 +17,6 @@ import {
   type JsonSchema,
 } from "@zcode/contracts";
 import type { ToolEntry } from "../types.js";
-import { deferredToolCallEntry } from "./deferred-tool-call.js";
-import { toolSearchToolEntry } from "./tool-search.js";
 import type { AgentProfile } from "../../subagent/profile.js";
 import { readToolEntry } from "./read.js";
 import { writeToolEntry } from "./write.js";
@@ -45,6 +43,7 @@ import {
   cronListToolEntry,
   cronUpdateToolEntry,
 } from "./cron.js";
+import { offPeakCreateToolEntry, offPeakListToolEntry } from "./off-peak.js";
 import {
   createEnterPlanModeToolEntry,
   enterPlanModeToolEntry,
@@ -60,7 +59,6 @@ import { taskOutputToolEntry } from "./task-output.js";
 import { taskStopToolEntry } from "./task-stop.js";
 import { readSessionContextToolEntry } from "./read-session-context.js";
 import { amendWorkflowToolEntry } from "./amend-workflow.js";
-import { fillWorkflowHoleToolEntry } from "./fill-workflow-hole.js";
 import { createWorkflowToolEntry } from "./create-workflow.js";
 import { saveWorkflowToolEntry } from "./save-workflow.js";
 import { listSavedWorkflowsToolEntry } from "./list-saved-workflows.js";
@@ -76,9 +74,6 @@ import { createToolRuleNameSet } from "../tool-visibility.js";
 // 统一隐藏 Glob/Grep，并通过 Bash find/grep 接管搜索。
 
 export const builtInTools: ToolEntry[] = [
-  // 搜索控制入口始终注册；是否对模型暴露由请求投影按模式、目录与能力决定。
-  toolSearchToolEntry,
-  deferredToolCallEntry,
   readToolEntry,
   writeToolEntry,
   editToolEntry,
@@ -94,6 +89,8 @@ export const builtInTools: ToolEntry[] = [
   cronListToolEntry,
   cronUpdateToolEntry,
   cronDeleteToolEntry,
+  offPeakCreateToolEntry,
+  offPeakListToolEntry,
   enterPlanModeToolEntry,
   exitPlanModeToolEntry,
   askUserQuestionToolEntry,
@@ -114,8 +111,6 @@ export const builtInTools: ToolEntry[] = [
   jsToolEntry,
   createWorkflowToolEntry,
   amendWorkflowToolEntry,
-  // 留白补全：与 AmendWorkflow 同族的执行工具（run_id 键、alwaysAsk），但不启动任何东西。
-  fillWorkflowHoleToolEntry,
   // 保存的定义：写侧 gate 与 CreateWorkflow 同档（alwaysAsk），读侧无 gate。
   saveWorkflowToolEntry,
   // workflow 创作的实验通道：同步、只读（v1）、完全瞬态。
@@ -161,11 +156,6 @@ const DYNAMIC_WORKFLOW_TOOL_NAMES: ReadonlySet<string> = new Set([
   RESOLVE_WORKFLOW_QUESTION_TOOL_NAME,
 ]);
 
-/** 冷恢复历史扫描用的唯一工具名判定；与注册门共用同一份名单。 */
-export function isDynamicWorkflowToolName(name: string): boolean {
-  return DYNAMIC_WORKFLOW_TOOL_NAMES.has(name);
-}
-
 interface RegisterBuiltInToolsOptions {
   bashTimeoutPolicy?: BashTimeoutPolicy;
   includeSkill?: boolean;
@@ -182,6 +172,8 @@ interface RegisterBuiltInToolsOptions {
   includeEscalate?: boolean;
   includeWorkflow?: boolean;
   includeAutomation?: boolean;
+  /** Off-Peak 会话内创建工具面；由 host 的 offPeakToolEnabled flag（灰度/远程门）驱动。 */
+  includeOffPeak?: boolean;
   /**
    * 动态工作流灰度门。**只有显式 false
    * 才下架** DYNAMIC_WORKFLOW_TOOL_NAMES：缺席代表调用方不参与灰度（TUI、headless、
@@ -252,6 +244,12 @@ export function registerBuiltInTools(
         entry.metadata.name === "CronUpdate" ||
         entry.metadata.name === "CronDelete") &&
       options.includeAutomation !== true
+    ) {
+      continue;
+    }
+    if (
+      (entry.metadata.name === "OffPeakCreate" || entry.metadata.name === "OffPeakList") &&
+      options.includeOffPeak !== true
     ) {
       continue;
     }

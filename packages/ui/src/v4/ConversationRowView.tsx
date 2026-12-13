@@ -1,4 +1,3 @@
-import { GenUiMessageResponse } from "@/gen-ui/index.js";
 /* oxlint-disable eslint(max-lines) -- v4 逐行 row 渲染分发集中收口（每种 row 一个 memo 叶子 + timelineMarker 分隔线），拆分会打散行类型对照。 */
 import { useIsOfficeMode } from "@/hooks/useInterfaceMode.js";
 import { memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
@@ -62,7 +61,11 @@ import {
   type ChatMediaAttachmentPreviewTarget,
 } from "@/ChatMediaAttachmentPreviewDialog.js";
 import type { PdfViewerRangeSource } from "@/components/ui/pdf-viewer.js";
-import { MessageAction, MessageActions } from "@/components/ai-elements/message.js";
+import {
+  MessageAction,
+  MessageActions,
+  MessageResponse,
+} from "@/components/ai-elements/message.js";
 import {
   Reasoning,
   ReasoningContent,
@@ -72,20 +75,15 @@ import { cn } from "@/components/lib/utils.js";
 import { Button } from "@/components/ui/button.js";
 import { ControlHintTooltip } from "@/ControlHintTooltip.js";
 import { WorkflowToolSummary } from "@/v4/WorkflowToolSummary.js";
-import {
-  readWorkflowName,
-  readWorkflowRetuneCall,
-} from "@/ToolCallBlocks/renderers/createWorkflowInput.js";
-import { WorkflowRetuneRow } from "@/ToolCallBlocks/renderers/WorkflowRetuneRow.js";
-import { workflowRunSettingsCeiling } from "@/components/workflow-timeline/workflowRunSettings.js";
+import { readWorkflowName } from "@/ToolCallBlocks/renderers/createWorkflowInput.js";
 import { isAmendWorkflowToolCall } from "@/lib/workflowToolNames.js";
 import { ToolCallBlock } from "@/ToolCallBlocks.js";
 import { resolveWorkflowRunOpenToolCallId } from "@/v4/workflowRunCardJoin.js";
 import { useZCodeIntl } from "@/i18n/IntlProvider.js";
 import { useOptionalPlatform } from "@/hooks/usePlatform.js";
-
+import { reportAppTelemetryEvent } from "@/lib/appTelemetry.js";
+import { runUserAction, runUserActionAsync } from "@/lib/userActionTelemetry.js";
 import { logger } from "@/logger.js";
-import { PluginUiModelContextChip, formatPluginDisplayName } from "@/plugin-ui/index.js";
 import type { AssistantPreviewCard } from "@/lib/assistantPreviewCards.js";
 import {
   FileDisplayIcon,
@@ -179,7 +177,12 @@ const CopyRowAction = memo(function CopyRowAction({
   const [copied, setCopied] = useState(false);
   const handleCopy = useCallback(() => {
     if (!text || !navigator.clipboard) return;
-    void navigator.clipboard.writeText(text).then(() => {
+    void runUserActionAsync({
+      input: { featureId: "conversation.history.feedback", action: "copy", trigger: "button" },
+      operation: () => navigator.clipboard.writeText(text),
+      completed: { resultSource: "platform_result" },
+      failureStage: "clipboard_write",
+    }).then(() => {
       setCopied(true);
       window.setTimeout(() => setCopied(false), 1200);
     });
@@ -920,15 +923,13 @@ const UserInputRowView = memo(function UserInputRowView({
         !attachment.mime.startsWith("image/") && !attachment.mime.startsWith("video/"),
     ) ?? false;
   const hasVisibleText = visibleText.trim().length > 0;
-  const pluginUiContexts = parsedPrompt.pluginUiContexts;
   // nudge 轮整条都是引擎文本：正文为空但气泡仍要画，里面只有那一枚披露。
   const hasBubble = hasVisibleText || epilogue !== undefined;
   const hasContextReferences =
     codeCommentContexts.length > 0 ||
     webElementContexts.length > 0 ||
     pptxElementReferences.length > 0 ||
-    conversationSelections.length > 0 ||
-    pluginUiContexts.length > 0;
+    conversationSelections.length > 0;
   const hasAttachmentArea = hasAttachments || hasContextReferences;
   const hasAttachmentPills = hasFileAttachments || hasContextReferences;
   const openPptxElementReference = useOpenPptxElementReference({
@@ -1240,7 +1241,6 @@ const UserInputRowView = memo(function UserInputRowView({
                 references={conversationSelections}
                 contentAlign="end"
               />
-              <PluginUiModelContextChip contexts={pluginUiContexts} contentAlign="end" />
             </div>
           ) : null}
         </div>
@@ -1263,26 +1263,6 @@ const UserInputRowView = memo(function UserInputRowView({
             </ConversationUserInputBody>
           ) : null}
           {epilogue === undefined ? null : <ConversationUserInputEpilogue text={epilogue} />}
-        </div>
-      ) : null}
-      {row.source?.kind === "genUi" && (
-        <div
-          className="mt-1 text-right text-ui-sm text-foreground-subtlest"
-          data-v4-user-input-source="genUi"
-        >
-          {intl.formatMessage({ id: "genUi.from" }, { name: row.source.title || "Gen UI" })}
-        </div>
-      )}
-      {row.source?.kind === "pluginUi" ? (
-        // 插件 UI 代发：来源标记来自 CLI 持久化的 intent.source，不由 renderer 推断。
-        <div
-          data-v4-user-input-source={row.source.pluginId}
-          className="mt-1 text-right text-ui-sm text-foreground-subtlest"
-        >
-          {intl.formatMessage(
-            { id: "pluginUi.fromPlugin" },
-            { name: formatPluginDisplayName(row.source.pluginId) },
-          )}
         </div>
       ) : null}
       {status ? (
@@ -1391,12 +1371,31 @@ export const ConversationAssistantTextActions = memo(function ConversationAssist
           },
         );
       }
+      if (platform && entityId) {
+        void reportAppTelemetryEvent(
+          platform,
+          {
+            elementName: "assistant_message_feedback",
+            eventRegion: "chat",
+            eventType: "ck",
+            eventExtraDetail: { reaction: resolvedFeedback ?? "none" },
+            ...(sessionId ? { talkId: sessionId } : {}),
+            messageId: entityId,
+          },
+          "ConversationRowView",
+        );
+      }
     },
     [entityId, localFeedback, onFeedbackChange, platform, rowId, sessionId],
   );
   const handleFork = useCallback(() => {
     if (entityId) {
-      onFork?.({ rowId, entityId });
+      runUserAction({
+        input: { featureId: "conversation.history.branch", action: "fork", trigger: "button" },
+        operation: () => onFork?.({ rowId, entityId }),
+        completed: { resultSource: "optimistic_projection" },
+        failureStage: "fork",
+      });
     }
   }, [entityId, onFork, rowId]);
   return (
@@ -1517,9 +1516,7 @@ const AssistantTextRowView = memo(function AssistantTextRowView({
           导致 assistant 正文虽然在 JSX 上标了 selectable，框选逻辑却永远找不到该区域。
           selectable 语义必须放在稳定的 DOM 包装层上，完成态和 streaming 共用同一路径。 */}
       <div data-conversation-selectable="true" className="w-full text-ui-base">
-        <GenUiMessageResponse
-          completed={row.state === "complete"}
-          messageKey={`${row.rowId}:${row.entityId ?? ""}`}
+        <MessageResponse
           renderZCodeFileCitations
           streaming={streaming}
           workspacePath={context.workspacePath}
@@ -1535,7 +1532,7 @@ const AssistantTextRowView = memo(function AssistantTextRowView({
           readAttachment={context.readAttachment}
         >
           {visibleText}
-        </GenUiMessageResponse>
+        </MessageResponse>
       </div>
       {codeCommentCardsEnabled && codeCommentCards && codeCommentCards.length > 0 ? (
         <div className="mt-3">
@@ -1940,47 +1937,7 @@ const ToolCallRowView = memo(function ToolCallRowView({
       </RowShell>
     );
   }
-  // 就地生效的修订：只改并发上限、run 又在飞时这次调用
-  // 不编译、不铸新 run，结果只有一句话。判据全在已经上线的字段上——入参的形状、**没有** display、
-  // 成功且非错误；工具的结构化输出不过 v4，而三处 create_workflow display schema 都是冻结字段集
-  // 的 `.strict()`，多一个键会让旧端把整条工具结果丢掉，所以这条路不新增任何协议字段。
-  // 退回真修订的那一条（run 已结算）两条判据都不成立：它有 display，也铸出一条按 toolCallId
-  // 联接得上的 run，上面那个分支先接走它。
-  const retune = isAmendWorkflowToolCall(row) ? readWorkflowRetuneCall(row.input) : undefined;
-  if (
-    retune !== undefined &&
-    row.status === "success" &&
-    (row.output?.display ?? row.display) === undefined &&
-    !context.workflowRunByToolCallId?.has(row.toolCallId)
-  ) {
-    const sessionId = context.sessionId;
-    // 被调整那条 run 的投影：只为两件事——本机天花板（措辞据它不念出一个大于上限的数）与
-    // 打开请求里那条 run 的发起行 id。它不进上面的 `workflowRun`：那个变量回答的是「这一行是不是
-    // 某条 run 的发起行」，而这一行不是。
-    const retuned = context.workflowRunByRunId?.get(retune.runId);
-    const ceiling =
-      retuned?.run === undefined ? undefined : workflowRunSettingsCeiling(retuned.run);
-    return (
-      <RowShell rowId={row.rowId} className="py-0">
-        <WorkflowRetuneRow
-          requested={retune.requested}
-          runId={retune.runId}
-          {...(ceiling === undefined ? {} : { ceiling })}
-          {...(context.onOpenWorkflowRun && sessionId
-            ? {
-                onOpen: () =>
-                  context.onOpenWorkflowRun?.({
-                    parentSessionId: sessionId,
-                    toolCallId: resolveWorkflowRunOpenToolCallId(row.toolCallId, retuned),
-                    runId: retune.runId,
-                  }),
-              }
-            : {})}
-        />
-      </RowShell>
-    );
-  }
-  // 工具行去掉纵向内边距（对齐 z-code-2 无 per-tool padding）；连续工具间距由
+  // 工具行去掉纵向内边距（对齐旧版无 per-tool padding）；连续工具间距由
   // ConversationAssistantWorkItems 的 gap-4 组容器统一给。
   return (
     <RowShell rowId={row.rowId} className="py-0">

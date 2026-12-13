@@ -203,11 +203,14 @@ export function createDefaultSubagentPort(
           ? childModel
           : baseChildModelFactory(target);
       const parentToolCallId = traceStringAttribute(request.traceContext, "parentToolCallId");
-      // 权限交互端口（permission broker）：与 dwf actor、legacy
+      // 对外交互端口（permission broker + provider runtime headers）：与 dwf actor、legacy
       // workflow child 共用同一条派生，路由身份统一落到本 runtime 的会话。
       const childClientPorts = deriveChildClientPorts(
         {
           permissionBroker: this.permissionBroker,
+          ...(this.providerRuntimeHeadersPort === undefined
+            ? {}
+            : { providerRuntimeHeadersPort: this.providerRuntimeHeadersPort }),
         },
         {
           agentId: request.agentId,
@@ -221,15 +224,6 @@ export function createDefaultSubagentPort(
             : { parentTurnId: request.traceContext.turnId }),
         },
       );
-      // Browser Use：子代理与当前对话共用 tab（tabOwner: "parent"），用户能在面板里看到它开的 tab，
-      // 它也能看到对话里已有的 tab；workspace / clientMode 经 forChildSession 登记回父会话解析。
-      // 子代理结束只撤销登记，不关 tab。端口没有 forChildSession（CLI headless）时退回子会话自己的 scope。
-      const childBrowserControlPort =
-        this.browserControlPort?.forChildSession?.({
-          childSessionId: request.sessionId,
-          parentSessionId: this.sessionId,
-          tabOwner: "parent",
-        }) ?? this.browserControlPort;
       const mirroredToolNameByChildToolCallId = new Map<string, string>();
       let sessionReadyNotified = false;
       const notifySessionReady = async () => {
@@ -280,10 +274,6 @@ export function createDefaultSubagentPort(
           // 父 registry 可见的工具名）本来就够，但**自定义 agent profile 显式写
           // `allowedTools: ["CreateWorkflow"]` 时会跳过那次交集**，只剩这一道能挡住。
           dynamicWorkflowEnabled: this.config.dynamicWorkflowEnabled,
-          // onDemand 的 child 也不提前注册：父会话尚未激活时保持延迟；已激活后 child 才继承工具面。
-          dynamicWorkflowToolsOnDemand:
-            this.config.dynamicWorkflowToolsOnDemand === true &&
-            !this.dynamicWorkflowToolsActivated,
           // 默认 subagent 已从 Explore 调整为 general-purpose。
           // toolset 不能再依赖 DEFAULT_SUBAGENT_TYPE，否则默认通用 agent 会被误降级为只读搜索工具面。
           toolset: builtInExplore ? "explore" : "main",
@@ -298,9 +288,11 @@ export function createDefaultSubagentPort(
           mcp: childMcpAccess.config,
         },
         {
+          agentTelemetry: this.agentTelemetry.port,
+          agentTelemetryCausation: this.agentTelemetry.captureCausation(),
           // 前台 child 的生命周期被父 Agent Tool await，使用真实父子 Span；后台 child
           // 可能晚于父 Tool/Turn 结束，只能作为独立 Trace 用 Link 保留因果关系。
-
+          agentTelemetryCausationMode: request.background ? "linked_root" : "child",
           eventStore: this.eventStore,
           sessionStore: deps.sessionStore,
           // 子 runtime 继承父的模型请求准入端口：subagent 的请求 provider 同样看得见，
@@ -309,13 +301,10 @@ export function createDefaultSubagentPort(
           modelFactory: childModelFactory,
           resolveEffectiveModelSelection: deps.resolveEffectiveModelSelection,
           // 子 runtime 自己仍使用 request.sessionId 做事件持久化和 trace 归档；对外阻塞交互
-          // （permission / AskUserQuestion）一律路由回父 session——
+          // （permission / AskUserQuestion / provider runtime headers）一律路由回父 session——
           // 桌面 UI 只认识父 task 的 sessionId。派生收敛在 deriveChildClientPorts 一处，
           // dwf actor 与 legacy workflow child 走同一条。
           ...childClientPorts,
-          ...(childBrowserControlPort === undefined
-            ? {}
-            : { browserControlPort: childBrowserControlPort }),
           coordinatorResponsePort: createCoordinatorResponsePort({
             agentId: request.agentId,
             agentType: request.agentType,
@@ -427,16 +416,6 @@ export function createDefaultSubagentPort(
             traceContext: request.traceContext,
           });
         }
-        // 子代理结束只撤销 Browser 子会话登记：tab 归父会话（tabOwner: "parent"），
-        // 收尾由父会话自己的 turnEnded / closeSession 负责。
-        await childBrowserControlPort
-          ?.closeSession?.({ sessionId: request.sessionId, traceContext: request.traceContext })
-          .catch((error: unknown) => {
-            this.logger?.warn("Subagent browser session cleanup failed", {
-              error: error instanceof Error ? error.message : String(error),
-              event: "browser.session_cleanup.failed",
-            });
-          });
       }
     },
   });
@@ -486,6 +465,7 @@ function createSubagentOverrideModelFactory(
     return fallbackFactory({
       ...target,
       selection: override.selection,
+      requestDependencies: override.requestDependencies,
     });
   };
 }

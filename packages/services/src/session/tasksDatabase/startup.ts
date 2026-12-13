@@ -1,4 +1,4 @@
-import type { AppSettings, DatabaseMigrationFacts } from "@zcode/shared";
+import type { DatabaseMigrationFacts } from "@zcode/shared";
 import { mkdir } from "node:fs/promises";
 import { dirname } from "node:path";
 import { createRequire } from "node:module";
@@ -8,6 +8,7 @@ const { DatabaseSync } = createRequire(import.meta.url)(
 ) as typeof import("node:sqlite");
 import { TaskIndexRepo } from "#src/session/taskIndexRepo.js";
 import { AutomationRepo } from "#src/session/automationRepo.js";
+import { OffPeakTaskRepo } from "#src/session/offPeakTaskRepo.js";
 import {
   runTasksDatabaseMigrations,
   inspectTasksMigrationKind,
@@ -26,34 +27,19 @@ type TasksStoragePhase =
   | "ready";
 const LOCK_WAIT_MS = 60 * 60_000;
 
-/** 真实准备结果；迁移与迁移后修复与旧 Repo 共用，只有获取写锁异步等待。 */
-interface TasksStoragePreparationResult {
-  /** tasks 原始迁移与项目迁移两阶段合并的真实结果。 */
-  backupSkipped: boolean;
-  /** 只写阶段名，不写路径/用户信息。 */
-  backupSkippedPhases: string[];
-}
-
-/** 由 Host Worker 调用；真实返回备份跳过结果，调用方必须提示而不是静默。 */
+/** 由 Host Worker 调用，SQL 和迁移后修复与旧 Repo 共用，只有获取写锁异步等待。 */
 export async function prepareTasksIndexStorage(
   path: string,
   onProgress: (phase: TasksStoragePhase, migration?: DatabaseMigrationFacts) => void,
-  settings: Pick<AppSettings, "lastWorkspaceSession" | "recentProjects">,
-  hostId?: string,
-): Promise<TasksStoragePreparationResult> {
+): Promise<void> {
   // 回调拿到的是当时事实，不共享后续执行会继续递增的内部对象。
   const report = (phase: TasksStoragePhase, migration?: DatabaseMigrationFacts) =>
     onProgress(phase, migration ? { ...migration } : undefined);
   report("checking");
   await mkdir(dirname(path), { recursive: true });
   const db = new DatabaseSync(path);
-  // 数据库关闭失败不能覆盖迁移首因；用显式标记记录清理异常，等 finally 结束再传播。
-  let cleanupFailed = false;
-  let cleanupError: unknown;
-  let prepCleanupFailed = false;
-  let prepCleanupError: unknown;
+  let failure: unknown;
   let migration: DatabaseMigrationFacts | undefined;
-  let tasksBackupSkipped = false;
   try {
     db.exec("PRAGMA busy_timeout = 25");
     db.exec("PRAGMA foreign_keys = ON");
@@ -88,16 +74,11 @@ export async function prepareTasksIndexStorage(
     });
     report("checking", migration);
     await acquire("BEGIN IMMEDIATE");
-    const tasksMigration = await runTasksDatabaseMigrations(db, {
-      transactionOpen: true,
-      migration,
-      onProgress: report,
-      dbPath: path,
-    });
-    tasksBackupSkipped = tasksMigration.backupSkipped;
+    runTasksDatabaseMigrations(db, { transactionOpen: true, migration, onProgress: report });
     // COMMIT 已成功，先发布事实；后续 close 失败不能把已提交误报为未提交。
     report("maintaining", migration);
   } catch (error) {
+    failure = error;
     // 失败事实随原异常交给 Worker，不倒退发布 checking/migrating，也不覆盖首因。
     if (migration && error && typeof error === "object") {
       try {
@@ -111,37 +92,33 @@ export async function prepareTasksIndexStorage(
     try {
       db.close();
     } catch (error) {
-      cleanupFailed = true;
-      cleanupError = error;
+      if (!failure) throw error;
     }
   }
-  if (cleanupFailed) throw cleanupError;
   markTasksStorageMigrated(path);
-  const taskIndexRepo = new TaskIndexRepo(path, LOCK_WAIT_MS, {
-    settings,
-    ...(hostId ? { hostId } : {}),
-  });
-  const repos = [taskIndexRepo, new AutomationRepo(path, LOCK_WAIT_MS)];
+  const repos = [
+    new TaskIndexRepo(path, LOCK_WAIT_MS),
+    new AutomationRepo(path, LOCK_WAIT_MS),
+    new OffPeakTaskRepo(path, LOCK_WAIT_MS),
+  ];
+  let preparationFailure: unknown;
   try {
     // 这些是原本就在初始化时执行的修复，不创建新的迁移或改变已有事务边界。
     for (const repo of repos) await repo.ensureReady();
+  } catch (error) {
+    preparationFailure = error;
+    throw error;
   } finally {
-    // 原准备异常天然优先（finally 内不再抛）；repo 关闭失败只在准备成功时才是首因，
-    // 否则 throw null/0/"" 这类 falsy 首因会被旧的真值判断丢掉。
+    let closeFailure: unknown;
     for (const repo of repos) {
       try {
         repo.close({ throwOnError: true });
       } catch (error) {
-        prepCleanupFailed = true;
-        prepCleanupError ??= error;
+        closeFailure ??= error;
       }
     }
+    if (!preparationFailure && closeFailure) throw closeFailure;
   }
-  if (prepCleanupFailed) throw prepCleanupError;
   markTasksStoragePrepared(path);
   report("ready", migration);
-  const backupSkippedPhases: string[] = [];
-  if (tasksBackupSkipped) backupSkippedPhases.push("tasks_schema");
-  if (taskIndexRepo.migrationBackupSkipped) backupSkippedPhases.push("projects");
-  return { backupSkipped: backupSkippedPhases.length > 0, backupSkippedPhases };
 }

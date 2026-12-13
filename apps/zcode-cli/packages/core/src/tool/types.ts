@@ -1,74 +1,68 @@
-import type { ModelCallWrapper, ToolSearchExecutionContext } from "@zcode/contracts";
-import type { McpToolUiDescriptor } from "@zcode/shared/mcp-apps";
 // ============================================================
 // Tool Types - Core tool types for registry and executor
 // ============================================================
 
 import type {
+  ExecutionShellSelection,
   AutomationPort,
-  BrowserControlPort,
-  CoordinatorResponsePort,
-  DynamicWorkflowRunPort,
-  DynamicWorkflowSnippetPort,
+  OffPeakPort,
   EmbeddedSearchBackend,
   ExecutionPort,
-  ExecutionShellSelection,
+  BrowserControlPort,
   FileSystemPort,
   HttpClientPort,
   ImageProcessorPort,
-  JsonSchema,
-  Model,
-  ModelCatalogPort,
-  ModelContentProtection,
-  ModelMessageContent,
-  ModelToolSideEffectScope,
   PdfDocumentPort,
+  ModelMessageContent,
+  ModelContentProtection,
+  Model,
+  CoordinatorResponsePort,
+  DynamicWorkflowRunPort,
+  DynamicWorkflowSnippetPort,
+  ModelCatalogPort,
+  RiskLevel,
+  SessionId,
+  SessionEvent,
+  SessionModePort,
+  SessionStorePort,
+  SkillPort,
+  SkillTelemetryMetadata,
+  SubagentRunOptions,
+  SubagentPort,
+  ToolArtifactStorePort,
+  TraceContext,
+  TraceId,
+  TurnId,
+  WorkflowPort,
+  WorkflowEscalatePort,
+  WorkflowSubmitPort,
+} from "@zcode/contracts";
+import type {
+  JsonSchema,
+  ModelToolSideEffectScope,
   PermissionBrokerReasonSource,
   PermissionCapabilityGroup,
   PermissionRuleBehavior,
   PermissionRuleValue,
   PermissionUpdate,
   ProviderNativeToolSpec,
-  RiskLevel,
-  SessionEvent,
-  SessionId,
-  SessionModePort,
-  SessionStorePort,
-  SkillPort,
-  SubagentPort,
-  SubagentRunOptions,
-  ToolArtifactStorePort,
+  ToolExecutionMode,
   ToolCancellationPolicy,
   ToolContractDeclaration,
-  ToolExecutionMode,
-  ToolExecutionPerformance,
   ToolResultBudgetStrategy,
   ToolResultDisplayPayload,
   ToolTimeoutPolicy,
-  TraceContext,
-  TraceId,
-  TurnId,
-  WorkflowEscalatePort,
-  WorkflowPort,
-  WorkflowSubmitPort,
+  ToolExecutionSpanWriter,
+  ToolExecutionTelemetry,
 } from "@zcode/contracts";
+import type { PersistedReadFileStateMetadata } from "./read-file-state-metadata.js";
 import type { RuntimeTaskRegistry } from "../runtime-task/registry.js";
-import type {
-  PersistedReadFileStateMetadata,
-  PersistedReadFileStateTool,
-} from "./read-file-state-metadata.js";
 
 // -----------------------------------------------
 // Tool Metadata
 // -----------------------------------------------
 
 export interface ToolMetadata {
-  /** 模型请求中延迟加载的定义：首轮只公告名称，搜索发现后才展开 schema。 */
-  shouldDefer?: boolean;
-  /** 常驻声明：该工具永不进入延迟目录；MCP 来自 server 配置或 `anthropic/alwaysLoad`。 */
-  alwaysLoad?: boolean;
-  /** ToolSearch 的检索材料；不改 provider description，也不进入常驻工具。 */
-  searchHint?: string;
   name: string;
   description?: string;
   modelInstructions?: readonly string[];
@@ -96,10 +90,6 @@ export interface ToolMetadata {
     description?: string;
     /** 来自声明 zcode_official 鉴权的 MCP server；仅用于信任其结果里的结构化标识。 */
     official?: boolean;
-    /** 该 server 所属插件的稳定 id（`${name}@${marketplace}`）；非插件 MCP 为空。 */
-    pluginId?: string;
-    /** 工具 `_meta` 归一化后的 MCP App 描述；存在即投影 display.ui（pluginId 缺省时用 serverName 顶替）。 */
-    ui?: McpToolUiDescriptor;
   };
 }
 
@@ -136,11 +126,15 @@ export interface BackgroundTaskControlPort {
 }
 
 export interface ToolExecutionContext {
-  /** 本次请求的搜索上下文；缺席即搜索未启用（ToolSearch 失败且不产生引用）。 */
-  toolSearch?: ToolSearchExecutionContext;
   toolCallId: string;
+  /**
+   * 当前 Tool 的实时观测写入器。Handler 只能通过窄接口写事实，不能接触原始 OTel Span。
+   */
+  telemetry?: ToolExecutionSpanWriter;
   /** 当前工具调用是否属于 automation 派发轮；写工具 handler 用它做最终权限校验。 */
   automationTurn?: boolean;
+  /** 当前工具调用是否属于闲时任务派发轮；OffPeakCreate handler 用它做最终拒绝。 */
+  offPeakTurn?: boolean;
   traceContext?: TraceContext;
   traceId: TraceId;
   spanId?: string;
@@ -169,6 +163,7 @@ export interface ToolExecutionContext {
   workflowEscalatePort?: WorkflowEscalatePort;
   artifactStore?: ToolArtifactStorePort;
   automationPort?: AutomationPort;
+  offPeakPort?: OffPeakPort;
   sessionStore?: SessionStorePort;
   sessionModePort?: SessionModePort;
   workflowPort?: WorkflowPort;
@@ -181,6 +176,8 @@ export interface ToolExecutionContext {
   runtimeTaskRegistry?: RuntimeTaskRegistry;
   readFileState?: ReadFileStateMap;
   recordReadFileStateMetadata?: (metadata: PersistedReadFileStateMetadata) => void;
+  /** 记录 Skill resolved metadata；仅用于 telemetry，不改变模型可见结果。 */
+  recordSkillTelemetryMetadata?: (metadata: SkillTelemetryMetadata) => void;
   bashShellSelection?: ExecutionShellSelection;
   embeddedSearch?: ToolEmbeddedSearchContext;
   setWorkingDirectory?: (cwd: string) => Promise<void> | void;
@@ -210,7 +207,7 @@ export interface ReadFileStateEntry {
   limit?: number;
   isPartialView: boolean;
   readAt: Date;
-  sourceTool?: PersistedReadFileStateTool;
+  sourceTool?: "Read" | "Write" | "Edit";
   revisionId?: string;
   mtimeMs?: number;
   sizeBytes?: number;
@@ -256,12 +253,6 @@ export interface ToolInputResolutionContext {
    */
   modelCatalogPort?: ModelCatalogPort;
   sessionId?: string;
-  /**
-   * 「这个会话此刻加载着某个技能吗」的探针（handlers/workflow-skill-gate.ts）。由 runtime 用
-   * provider 可见历史回答（agent/loaded-skills.ts），所以 compaction 之后答案随历史一起变回
-   * 否。缺席 = 本会话没有 Skill 工具或调用方不参与，门不生效。
-   */
-  hasLoadedSkill?: (skillName: string) => boolean;
 }
 
 export type ToolInputResolutionResult = { result: true; input: unknown } | ToolHandlerFailure;
@@ -276,8 +267,6 @@ export type ToolHandler<TInput = unknown, TOutput = unknown> = (
 // -----------------------------------------------
 
 export interface ToolEntry extends ToolContractDeclaration {
-  /** 宿主资源在审批之前固定归属；所有返回路径均释放，撤销信号进入现有取消链。 */
-  retainExecution?: (callId: string) => { signal: AbortSignal; release(): void };
   aliases?: readonly string[];
   /**
    * Host-issued atomicity policy for model content. Only an authority-verified
@@ -420,7 +409,7 @@ export interface ToolExecutionResult {
   readFileStateMetadata?: PersistedReadFileStateMetadata;
   serialization?: ToolResultSerialization;
   /** Executor 汇总后的内部性能事实；不进入模型可见 Tool Output。 */
-  performance?: ToolExecutionPerformance;
+  performance?: ToolExecutionTelemetry;
   error?: {
     code?: string;
     detail?: string;
@@ -471,8 +460,6 @@ export interface ToolBatchResult {
 // -----------------------------------------------
 
 export interface ExecutableToolCall {
-  /** 内部历史保存目标身份；该标记只用于请求渲染时还原 DeferredToolCall 包装。 */
-  modelCallWrapper?: ModelCallWrapper;
   id: string;
   name: string;
   input: unknown;

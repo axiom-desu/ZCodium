@@ -20,15 +20,19 @@ const StoreContext = createContext<ZCodeStore | null>(null);
 
 export function StoreProvider({
   broadcastService,
+  initialIsRestoringOAuthSession = false,
   children,
 }: {
   broadcastService: IBroadcastService;
+  initialIsRestoringOAuthSession?: boolean;
   children: ReactNode;
 }) {
   // 只在首次渲染时创建 store，避免 HMR 重复订阅
   const storeRef = useRef<ZCodeStore | null>(null);
   if (!storeRef.current) {
-    storeRef.current = createZCodeStore(broadcastService);
+    storeRef.current = createZCodeStore(broadcastService, {
+      initialIsRestoringOAuthSession,
+    });
   }
 
   return <StoreContext.Provider value={storeRef.current}>{children}</StoreContext.Provider>;

@@ -1,5 +1,7 @@
+import { createHash } from "node:crypto";
 import { buildRemoteEnvironmentKey, type RemoteTarget } from "@zcode/shared";
-/** 只用于内部环境路由与跨 Host 去重，不写入诊断记录或导出，不派生身份哈希。 */
+
+/** 同规格远端环境不能合并；只传规范环境身份的哈希，原始地址不进入遥测旁路。 */
 export function resolveResourceTelemetryEnvironmentKey(target: RemoteTarget): string {
-  return buildRemoteEnvironmentKey(target);
+  return createHash("sha256").update(buildRemoteEnvironmentKey(target)).digest("hex");
 }

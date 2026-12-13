@@ -5,9 +5,6 @@ import { pathToFileURL } from "node:url";
 import { defineConfig } from "tsup";
 import { getBuildMetadata } from "./scripts/build-metadata.mjs";
 import { resolveDesktopProductFlavor } from "./scripts/desktop-product-identity.mjs";
-const { copyGenUiRuntimeAssets } = await import(
-  pathToFileURL(resolve(import.meta.dirname, "scripts/gen-ui-runtime-assets.mjs")).href
-);
 // tsup 会先打包配置文件；动态加载构建工具，避免其 import.meta.dirname 被重定位到 desktop。
 const { loadBuiltinProviderConfig } = await import(
   pathToFileURL(resolve(import.meta.dirname, "../../scripts/builtin-provider-config.mjs")).href
@@ -105,27 +102,22 @@ function createSharedDefines() {
     __ZCODE_ENV__: JSON.stringify(zcodeEnv),
     __ZCODE_ENDPOINT_ENV__: JSON.stringify(pickProductEndpointEnv(env)),
     __ZCODE_PRODUCT_FLAVOR__: JSON.stringify(zcodeProductFlavor),
-    // ZCodium 自有更新源。留空表示不检查更新：上游 manifest 分发的是官方 ZCode 安装包，
-    // 沿用会把本仓库构建的客户端覆盖成上游版本。详见 .agents/specs/update-source-ownership.md。
-    __ZCODIUM_UPDATE_ORIGIN__: JSON.stringify(process.env.ZCODIUM_UPDATE_ORIGIN?.trim() ?? ""),
+    // Computer Use Helper build identity — helperInstaller 读它决定下载哪个 Helper bundle。
+    // 缺失时 installer 抛 "Packaged ZCode is missing its embedded Computer Use Helper build identity"。
+    // CI 构建时通过 ZCODE_CUA_HELPER_BUILD_ID env 注入；dev 为空串走兜底（dev helper 不走下载）。
+    __ZCODE_CUA_HELPER_BUILD_ID__: JSON.stringify(
+      process.env.ZCODE_CUA_HELPER_BUILD_ID?.trim() ?? "",
+    ),
     // 客户端只有一个 CDN 配置，与发布端 OSS 目标列表分离。
     __ZCODE_CDN_BASE_URL__: JSON.stringify(env.ZCODE_CDN_BASE_URL?.trim() || ""),
   };
 }
-
-// tsup 默认 removeNodeProtocol:true，其 nodeProtocolPlugin 把所有 `node:*` import 改写成裸模块名。
-// 对 fs/path/crypto 无害，但 `node:sqlite` 是「只能带 node: 前缀」的内置模块：改写成裸
-// `sqlite` 后没有同名 npm 包，Electron 主进程在 ESM import 期就
-// `Cannot find package 'sqlite'` 退出，窗口不会出现。这里在所有 node 侧产物保留前缀。
-// 详见 .agents/specs/desktop-bundle-node-builtins.md。
-export const desktopTsupNodeProtocolOptions = { removeNodeProtocol: false };
 
 const desktopNodeRuntimeExternals = [
   "electron",
   "node-pty",
   "ssh2",
   "undici",
-  "@larksuiteoapi/node-sdk",
   "yaml",
   // node-forge 内部用动态 require("crypto")，内联进 ESM main/host bundle 后 Electron 会报
   // Dynamic require of "crypto" is not supported。和 undici 同样保留为运行时外部依赖。
@@ -145,9 +137,9 @@ export default defineConfig([
   {
     name: "main",
     entry: {
-      "main/index": "src/main/bootstrap.ts",
-      "main/gui": "src/main/gui.ts",
+      "main/index": "src/main/index.ts",
       "main/browserWebmRecorder": "src/main/browserView/electronBrowserWebmRecorder.ts",
+      "main/zcodeDataSizeWorker": "src/main/zcodeDataSizeWorker.ts",
       // 资源管理器「存储」tab 的扫描 Worker：main 持有 StorageService，遍历放独立线程，供 new Worker(new URL()) 解析。
       "main/storageScanWorker": "src/main/storageScanWorker.ts",
     },
@@ -158,8 +150,7 @@ export default defineConfig([
     // undici 如果被 main ESM bundle 直接内联，运行时会落到它内部的 CommonJS require("assert")，
     // Electron 加载 main 产物时会报 Dynamic require of "assert" is not supported。
     // desktop 保持 undici 为外部依赖，remote 单文件 bundle 再单独内联。
-    // bootstrap 的 dynamic import 由入口名映射到同目录 gui.js，保留 specifier 供 tsup 输出入口映射。
-    external: [...desktopNodeRuntimeExternals, "./gui.js"],
+    external: desktopNodeRuntimeExternals,
     noExternal: [
       "@zcode/server",
       "@zcode/shared",
@@ -175,6 +166,7 @@ export default defineConfig([
       // producer 的 JS broker 必须跟随 services 一起内联，原生 addon 仍只存在于独立 Helper。
       "@zcode/zcode-cua",
     ],
+    // OTLP 端点与鉴权只在运行时读取；构建环境中的凭据不能写进公开安装包。
     define: createSharedDefines(),
     // main/host 同时 watch 且共享 out 根目录时，默认 chunk 命名会互相覆盖，
     // 可能让 main 的 import 指向被 host 刚重写的 chunk，触发“缺少命名导出”的偶发启动报错。
@@ -185,17 +177,16 @@ export default defineConfig([
     },
     onSuccess: createDevReadyMarkerHook("main"),
     ...desktopTsupBundleSecurityOptions,
-    ...desktopTsupNodeProtocolOptions,
   },
   {
     name: "preload",
     entry: {
       "preload/embeddedBrowserJavaScriptDialog": "src/preload/embeddedBrowserJavaScriptDialog.ts",
+      "preload/codingPlanWebview": "src/preload/codingPlanWebview.ts",
       "preload/browserVideoRecorder": "src/preload/browserVideoRecorder.ts",
       "preload/index": "src/preload/index.ts",
       "preload/resourceManager": "src/preload/resourceManager.ts",
       "preload/cuaPermissionPanel": "src/preload/cuaPermissionPanel.ts",
-      "preload/pluginSandbox": "src/preload/pluginSandbox/index.ts",
     },
     outDir: "out",
     format: "cjs",
@@ -209,31 +200,6 @@ export default defineConfig([
       applyDesktopTsupEsbuildSecurityOptions(options);
     },
     onSuccess: createDevReadyMarkerHook("preload"),
-    ...desktopTsupBundleSecurityOptions,
-    ...desktopTsupNodeProtocolOptions,
-  },
-  {
-    // 插件 iframe 内的 window.zcode / window.openai 别名脚本（官方 ext-apps `App` 上的薄封装）：IIFE、浏览器平台，
-    // 由 zcode-sandbox:// protocol handler 同源服务。
-    name: "plugin-sandbox-alias",
-    loader: { ".css": "text" },
-    entry: {
-      "plugin-sandbox-alias": "src/renderer/src/plugin-sandbox/alias.ts",
-      "gen-ui": "src/renderer/src/plugin-sandbox/genUi.ts",
-    },
-    // 不能放 out/renderer：vite renderer 构建 emptyOutDir 会把先落盘的别名脚本清掉。
-    outDir: "out/plugin-sandbox",
-    onSuccess: () => copyGenUiRuntimeAssets(resolve("out/plugin-sandbox")),
-    format: "iife",
-    platform: "browser",
-    target: "es2022",
-    // 沙箱页面没有 node_modules：SDK（ext-apps / client / core / zod）必须全部打进 IIFE。
-    noExternal: [/.*/],
-    outExtension: () => ({ js: ".js" }),
-    define: createSharedDefines(),
-    esbuildOptions(options) {
-      applyDesktopTsupEsbuildSecurityOptions(options);
-    },
     ...desktopTsupBundleSecurityOptions,
   },
   {
@@ -267,7 +233,6 @@ export default defineConfig([
     },
     onSuccess: createDevReadyMarkerHook("host"),
     ...desktopTsupBundleSecurityOptions,
-    ...desktopTsupNodeProtocolOptions,
   },
   {
     name: "scheduler",
@@ -296,6 +261,5 @@ export default defineConfig([
     },
     onSuccess: createDevReadyMarkerHook("scheduler"),
     ...desktopTsupBundleSecurityOptions,
-    ...desktopTsupNodeProtocolOptions,
   },
 ]);

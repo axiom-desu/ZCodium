@@ -10,9 +10,10 @@ import {
   ZCodeIntlProvider,
   registerBaseWorkspaceServices,
   registerRemoteWorkspaceSession,
-  registerSourceSettingsServices,
   createRemoteWorkspaceDisconnectedError,
   playTaskNotificationSound,
+  setStreamClientId,
+  setReactErrorArmsReporter,
 } from "@zcode/ui";
 import "@zcode/ui/styles.css";
 import { connectViaMessagePort, createMessagePortServiceConnection } from "@zcode/client";
@@ -20,6 +21,7 @@ import {
   InternalChannels,
   databaseStartupStateSchema,
   type DatabaseStartupControl,
+  collectTelemetryRendererContext,
   parseLaunchMarks,
   LAUNCH_MARKS_QUERY_KEY,
   type LaunchMarks,
@@ -27,15 +29,16 @@ import {
 } from "@zcode/shared";
 import type { Locale } from "@zcode/shared";
 import type { IServiceAccessor } from "@zcode/services";
+import { syncAppTelemetryContext } from "../appTelemetryBridge.js";
 import { createDesktopPlatform } from "./desktopPlatform.js";
 import { startPerformanceTimelineCleanup } from "./performanceTimelineCleanup.js";
+import { initializeDesktopUserActionTrace } from "./userActionTraceBootstrap.js";
 import { buildRemoteWorkspaceSessionServices } from "./remoteWorkspaceSessionServices.js";
 import {
   notifyRemoteWorkspaceServicePortReady,
   parseRemoteWorkspaceServicePortMessage,
   type RemoteWorkspaceServicePortRegistration,
 } from "./remoteWorkspaceServicePortBridge.js";
-import { parseSourceSettingsServicePortMessage } from "./sourceSettingsServicePortBridge.js";
 
 type DesktopRendererImportMetaEnv = {
   VITE_ZCODE_E2E_STORE_BRIDGE?: string;
@@ -139,6 +142,10 @@ const pendingRemoteWorkspaceServicePorts: RemoteWorkspaceServicePortRegistration
 
 const desktopPlatform = createDesktopPlatform({ isLocalDevelopmentRuntime });
 initializeDesktopLocalTtft(desktopPlatform);
+initializeDesktopUserActionTrace({
+  platform: desktopPlatform,
+  isLocalDevelopmentRuntime,
+});
 
 /**
  * 等待 preload 通过 window.postMessage 转发 MessagePort。
@@ -243,6 +250,9 @@ function StartupReadyNotifier() {
     // T5:React 首次 commit。供启动分阶段耗时计算 react_commit 段。
     (window as Window & { __ZCODE_REACT_COMMIT_AT__?: number }).__ZCODE_REACT_COMMIT_AT__ =
       Date.now();
+    // HTML 启动壳的弹出动画结束时，React 首屏可能还没 commit，直接移除壳会露出空白。
+    // 这里在 React commit 后通知 index.html，再由启动壳统一判断动画和 React ready 两个条件后退场。
+    window.dispatchEvent(new Event("zcode-react-startup-ready"));
   }, []);
 
   return null;
@@ -262,19 +272,6 @@ function handleServicePortMessage(event: MessageEvent): void {
 
   if (event.data === InternalChannels.TaskNotificationSound) {
     void playTaskNotificationSound();
-    return;
-  }
-
-  const sourceSettingsPort = parseSourceSettingsServicePortMessage(event);
-  if (sourceSettingsPort) {
-    // Source 级设置只复用该 Source 已有 Host services；attachment 身份换代由 store 判序。
-    const connection = createMessagePortServiceConnection(sourceSettingsPort.port);
-    registerSourceSettingsServices({
-      sourceServerId: sourceSettingsPort.sourceServerId,
-      attachmentId: sourceSettingsPort.attachmentId,
-      services: connection.services,
-      dispose: () => connection.dispose(),
-    });
     return;
   }
 
@@ -311,9 +308,20 @@ function initializeBusinessRoot(port: MessagePort): void {
   flushPendingRemoteWorkspaceServicePorts();
   const settingService = supportsSettings ? services.settingService : undefined;
 
+  syncAppTelemetryContext({
+    bridge: {
+      syncTelemetryContext: (context) => window.zcode.syncTelemetryContext(context),
+    },
+    createRendererContext: collectTelemetryRendererContext,
+  });
+
+  // 初始化稳定的设备 ID，确保所有 hook 在首次渲染前就使用正确的值
+  setStreamClientId(desktopPlatform.getDeviceId());
+
   // React 错误边界捕获的异常不会冒泡到 window.onerror，RUM Browser SDK 默认收不到。
   // 必须在 createRoot 之前注入 reporter：根级 AppErrorBoundary 的职责正是兜住 Root 自身
   // 渲染崩溃，若依赖 Root 的 effect 注入，则 Root 首帧就崩时上报会丢失。
+  setReactErrorArmsReporter(desktopPlatform);
 
   appRoot?.render(
     <AppErrorBoundary isDesktop isMacDesktop={isMacDesktop} isWindowsDesktop={isWindowsDesktop}>

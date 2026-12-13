@@ -18,6 +18,7 @@ export * from "./agent.js";
 export * from "./skill.js";
 export * from "./todo.js";
 export * from "./automation.js";
+export * from "./off-peak.js";
 export * from "./target.js";
 export * from "./plan-mode.js";
 export * from "./ask-user-question.js";
@@ -30,9 +31,6 @@ export * from "./submit-result.js";
 export * from "./websearch.js";
 export * from "./workflow.js";
 export * from "./create-workflow.js";
-// 补全入口：给一个正在等代码的留白补上函数体。名字常量被 core 的分派、权限服务的 owner 规则
-// 与 bootstrap 的 actor 禁用名单读走，漏掉这行消费方拿不到 schema 与 FILL_WORKFLOW_HOLE_TOOL_NAME。
-export * from "./fill-workflow-hole.js";
 // 修订入口：名字常量被 core 的
 // 分派、权限服务的 owner 规则、bootstrap 的 actor 禁用名单与 TUI/headless 旁路读走。
 export * from "./amend-workflow.js";
@@ -54,10 +52,6 @@ export * from "./resume-workflow-run.js";
 export * from "./escalate.js";
 export * from "./resolve-workflow-question.js";
 export * from "./workflow-observation-display.js";
-// ToolSearch 的契约面：名字常量、模式枚举、输入/输出 schema 与引用块由 core 的搜索、
-// 请求投影和 adapter 的 wire 编码共同读取，漏掉这两行这些消费方都拿不到同一份定义。
-export * from "./tool-search.js";
-export * from "./deferred-tool-call.js";
 export * from "./tool-result-metadata.js";
 export * from "./performance.js";
 

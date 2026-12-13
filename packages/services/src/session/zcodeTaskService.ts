@@ -33,7 +33,6 @@ import type {
   ZCodePermissionResponse,
   ModelSelection,
   ZCodeBackgroundTurnAttribution,
-  ZCodeAutomationBotDeliveryTarget,
 } from "@zcode/shared";
 import type {
   SessionMessageDeliveryResult,
@@ -212,47 +211,30 @@ export interface IZCodeTaskService {
   // ---- Task/Session 管理 ----
 
   /** 创建 ZCode session 并同步 task 索引。 */
-  createTask(
-    params: {
-      workspacePath: string;
-      workspaceIdentity?: string;
-      provider?: ZCodeProvider;
-      mode?: ZCodeTaskMode;
-      /** 正式模型选择；产品提交边界固定后不再拆成 model/thoughtLevel。 */
-      modelSelection?: ModelSelection;
-      /** @deprecated 仅供尚未迁移的旧调用边界读取。 */
-      model?: string;
-      /** @deprecated 仅供尚未迁移的旧调用边界读取。 */
-      thoughtLevel?: string;
-      draftSessionId?: string;
-      forkedFromTaskId?: string;
-      mcpServers?: ZCodeAgentMcpServer[];
-      /** 定时任务派发时标记所属 automation，落 tasks-index 的 cron_automation_id 并归入 cron 分组。 */
-      automationId?: string;
-      /** 闲时任务派发时标记所属 off-peak 任务，落 tasks-index 的 off_peak_task_id。 */
-      offPeakTaskId?: string;
-      /**
-       * 无界面派发会先创建空 session，再立即发送首条 V4 输入。此时使用 deferred，
-       * 让输入 admission 在写 session_input 外键账本前先统一持久化 session 主记录。
-       */
-      deferPersistenceUntilFirstPrompt?: boolean;
-      /** Bot/host 使用 v4 原生 createSession 建立 draft，再配置并发送。 */
-      v4Create?: boolean;
-      /** Host 项目组织态 id；显式给出才预占归属，不由 cwd 推断。 */
-      projectId?: string | null;
-      /** 已冻结的附加执行目录；由项目服务 prepareSession 给出。 */
-      additionalDirectories?: string[];
-      remoteSessionId?: string;
-    },
-    admission?: import("../zcode-agent/zcodeAgent.js").ExistingRuntimeAdmission,
-  ): Promise<ZCodeTaskCreateResult>;
-
-  /** Typed non-starting RPC entry; expected runtime is mandatory, never retried. */
-  createTaskExistingRuntime(
-    params: Parameters<IZCodeTaskService["createTask"]>[0],
-    expectedRuntime: import("../zcode-agent/zcodeAgent.js").ZCodeAgentWorkspaceRuntimeIdentity,
-    assertAttachment?: () => void,
-  ): Promise<ZCodeTaskCreateResult>;
+  createTask(params: {
+    workspacePath: string;
+    workspaceIdentity?: string;
+    provider?: ZCodeProvider;
+    mode?: ZCodeTaskMode;
+    /** 正式模型选择；产品提交边界固定后不再拆成 model/thoughtLevel。 */
+    modelSelection?: ModelSelection;
+    /** @deprecated 仅供尚未迁移的旧调用边界读取。 */
+    model?: string;
+    /** @deprecated 仅供尚未迁移的旧调用边界读取。 */
+    thoughtLevel?: string;
+    draftSessionId?: string;
+    forkedFromTaskId?: string;
+    mcpServers?: ZCodeAgentMcpServer[];
+    /** 定时任务派发时标记所属 automation，落 tasks-index 的 cron_automation_id 并归入 cron 分组。 */
+    automationId?: string;
+    /** 闲时任务派发时标记所属 off-peak 任务，落 tasks-index 的 off_peak_task_id。 */
+    offPeakTaskId?: string;
+    /**
+     * 无界面派发会先创建空 session，再立即发送首条 V4 输入。此时使用 deferred，
+     * 让输入 admission 在写 session_input 外键账本前先统一持久化 session 主记录。
+     */
+    deferPersistenceUntilFirstPrompt?: boolean;
+  }): Promise<ZCodeTaskCreateResult>;
 
   /** 发送 prompt 到指定 task */
   sendPrompt(
@@ -269,8 +251,6 @@ export interface IZCodeTaskService {
       clientMode?: ZCodeTaskClientMode;
       /** 当前 turn 额外隐藏的工具；与 session/automation 自带的工具隔离规则合并。 */
       toolDenylist?: string[];
-      /** Bot 来源 turn 的稳定回推地址；由 BotsService 注入，模型不可控。 */
-      botDeliveryTarget?: ZCodeAutomationBotDeliveryTarget;
       /** 标准模型选择；闲时任务同样经 Registry / ModelFactory 创建 Model。 */
       modelSelection?: CommandPayloadMap["sendText"]["modelSelection"];
       /** 单次执行约束与动态鉴权；仅 idle start-now 接受，不进入普通队列。 */
@@ -609,7 +589,7 @@ export interface IZCodeTaskService {
   }>;
 
   /**
-   * 读取 task 对应的模型调用轨迹（来自 ~/.zcodium/cli/{debug,rollout} 的 model-io JSONL）。
+   * 读取 task 对应的模型调用轨迹（来自 ~/.zcode/cli/{debug,rollout} 的 model-io JSONL）。
    * taskId 即 ZCode Agent 的 sessionId，按 sessionId 匹配 model-io 记录。
    */
   getModelTrajectory(params: {
@@ -740,7 +720,7 @@ export interface IZCodeTaskService {
     workspaceIdentity?: string;
     taskId: string;
     clientId?: string;
-    deliveryKind?: "continuous" | "bot-channel-continuous" | "replayable" | "mixed";
+    deliveryKind?: "continuous" | "replayable" | "mixed";
   }): Event<ZCodeStreamEvent>;
 
   /**

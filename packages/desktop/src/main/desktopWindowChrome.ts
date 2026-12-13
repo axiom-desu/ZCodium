@@ -13,6 +13,8 @@ import {
   DEFAULT_LOCALE,
   desktopMenuMessageIds,
   getDesktopMenuMessage,
+  isTrustedCodingPlanWebviewOrigin,
+  resolveZaiBusinessBaseUrl,
   PlatformChannels,
 } from "@zcode/shared";
 import { loadWindow, type WindowBootstrapOptions } from "./desktopHostProcess.js";
@@ -35,7 +37,6 @@ import {
   resolveDesktopWindowSize,
   type DesktopWindowSize,
 } from "./desktopWindowSize.js";
-import { getPluginSandboxHost, isPluginSandboxSrc } from "./pluginSandbox/index.js";
 // CDP-on-guest pivot：内置浏览器改回 `<webview>` 渲染，宿主 BrowserWindow 需重新开 webviewTag，
 // 并在 will/did-attach-webview 里做 guest 硬化 + URL 白名单 + popup 路由回内部 tab。
 const ALLOWED_EMBEDDED_BROWSER_PROTOCOLS = new Set([
@@ -52,6 +53,82 @@ const embeddedBrowserJavaScriptDialogPreloadPath = join(
   import.meta.dirname,
   "../preload/embeddedBrowserJavaScriptDialog.cjs",
 );
+// Coding Plan 官网页专用 preload：挂 window.zcodeBridge 供官网回传购买完成信号。
+const codingPlanWebviewPreloadPath = join(import.meta.dirname, "../preload/codingPlanWebview.cjs");
+
+/**
+ * 判断 webview 是否加载 Coding Plan 官网购买页（/coding-plan?...&embedded=app）。
+ * 用于在 will-attach-webview 里把这种 webview 的 preload 切到 codingPlanWebviewPreloadPath，
+ * 其余 webview（如内置浏览器）仍用 embeddedBrowserJavaScriptDialogPreloadPath。
+ */
+function isCodingPlanEmbeddedWebviewSrc(src: string | undefined): boolean {
+  if (!src) return false;
+  try {
+    const url = new URL(src);
+    if (url.protocol !== "http:" && url.protocol !== "https:") return false;
+    if (
+      !isTrustedCodingPlanWebviewOrigin(url.origin, {
+        e2eStoreBridgeEnabled: process.env.VITE_ZCODE_E2E_STORE_BRIDGE === "1",
+      })
+    ) {
+      return false;
+    }
+    if (url.pathname !== "/coding-plan") return false;
+    const embedded = url.searchParams.get("embedded");
+    return embedded === "app";
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * 宽松判断 webview 当前 URL 是否属于 coding-plan 购买页。
+ *
+ * setWindowOpenHandler 回调触发时 webview 可能已发生 locale 重定向
+ * （/coding-plan → /cn/coding-plan），故 pathname 用 includes 匹配。
+ * embedded=app 仍是硬条件，避免误判内置浏览器的外链。
+ */
+function isCodingPlanWebviewUrl(src: string | undefined): boolean {
+  if (!src) return false;
+  try {
+    const url = new URL(src);
+    if (url.protocol !== "http:" && url.protocol !== "https:") return false;
+    if (
+      !isTrustedCodingPlanWebviewOrigin(url.origin, {
+        e2eStoreBridgeEnabled: process.env.VITE_ZCODE_E2E_STORE_BRIDGE === "1",
+      })
+    ) {
+      return false;
+    }
+    if (!url.pathname.includes("coding-plan")) return false;
+    return url.searchParams.get("embedded") === "app";
+  } catch {
+    return false;
+  }
+}
+
+function isCodingPlanPaymentCallbackUrl(src: string | undefined): boolean {
+  if (!src) return false;
+  try {
+    const url = new URL(src);
+    if (url.protocol !== "http:" && url.protocol !== "https:") return false;
+    if (
+      !isTrustedCodingPlanWebviewOrigin(url.origin, {
+        e2eStoreBridgeEnabled: process.env.VITE_ZCODE_E2E_STORE_BRIDGE === "1",
+      })
+    ) {
+      return false;
+    }
+    if (!url.pathname.endsWith("/coding-plan/payment/callback")) return false;
+    const returnTo = url.searchParams.get("returnTo");
+    if (!returnTo) return false;
+    const target = new URL(returnTo, url.origin);
+    return target.origin === url.origin && isCodingPlanWebviewUrl(target.toString());
+  } catch {
+    return false;
+  }
+}
+
 function isLinuxDesktopWindow() {
   return process.platform === "linux";
 }
@@ -201,6 +278,34 @@ function isAllowedEmbeddedBrowserNewWindowUrl(url: string): boolean {
   }
 }
 
+function isPaypalHostname(hostname: string): boolean {
+  return hostname === "paypal.com" || hostname.endsWith(".paypal.com");
+}
+
+function isCodingPlanPaypalNavigationUrl(url: string): boolean {
+  try {
+    const parsed = new URL(url);
+    if (parsed.protocol !== "https:") return false;
+    if (isPaypalHostname(parsed.hostname)) return true;
+    // 后端下发的 PayPal approveUrl 可能先指向 Z.AI 支付 API 中转地址，
+    // 由该地址再 302 到 PayPal。中转 URL 也必须留在当前 webview，否则会被系统浏览器接管。
+    return (
+      ["https://api.z.ai", resolveZaiBusinessBaseUrl()].includes(parsed.origin) &&
+      parsed.pathname.startsWith("/api/pay/paypal/")
+    );
+  } catch {
+    return false;
+  }
+}
+
+function isAllowedCodingPlanEmbeddedNavigationUrl(url: string): boolean {
+  return (
+    isCodingPlanWebviewUrl(url) ||
+    isCodingPlanPaypalNavigationUrl(url) ||
+    isCodingPlanPaymentCallbackUrl(url)
+  );
+}
+
 function hasExternalBrowserModifier(input: Input): boolean {
   const modifiers = new Set(input.modifiers ?? []);
   return (
@@ -239,6 +344,7 @@ function shouldOpenEmbeddedBrowserRequestExternally(input: {
 function attachEmbeddedBrowserWindowOpenHandler(options: {
   hostWebContents: WebContents;
   guestWebContents: WebContents;
+  isCodingPlanGuest: boolean;
   resolveBrowserViewOwner?: (webContentsId: number) =>
     | {
         workspaceKey: string;
@@ -268,6 +374,42 @@ function attachEmbeddedBrowserWindowOpenHandler(options: {
     const { url, disposition } = details;
     if (!isAllowedEmbeddedBrowserNewWindowUrl(url)) {
       options.logger.warn(`[browser-pane] blocked unsupported webview popup url: ${url}`);
+      return { action: "deny" };
+    }
+
+    // Coding Plan webview 的外链（条款/管理等 target=_blank）直接拉起系统默认浏览器，
+    // 不路由到内部 Browser tab（对齐原生购买面板行为）。回调触发时 webview URL 已
+    // 加载完成，可能因 locale 重定向变成 /cn/coding-plan，用宽松判断。
+    // 支付链接走 location.href（不触发 setWindowOpenHandler），不受影响。
+    const guestUrl =
+      typeof options.guestWebContents.getURL === "function"
+        ? options.guestWebContents.getURL()
+        : "";
+    const shouldRouteCodingPlanPopup =
+      options.isCodingPlanGuest ||
+      isCodingPlanWebviewUrl(guestUrl) ||
+      isCodingPlanPaypalNavigationUrl(guestUrl);
+    if (shouldRouteCodingPlanPopup) {
+      if (isAllowedCodingPlanEmbeddedNavigationUrl(url)) {
+        // PayPal 授权/回调是 Coding Plan 购买流程的一部分，不能走系统浏览器，
+        // 否则授权回跳会脱离当前 webview 并丢失购买上下文。popup 形态改为当前 guest 导航。
+        void options.guestWebContents.loadURL(url).catch((error: unknown) => {
+          options.logger.warn(
+            "[browser-pane] failed to load coding-plan embedded popup in webview",
+            {
+              error: error instanceof Error ? error.message : String(error),
+              url,
+            },
+          );
+        });
+        return { action: "deny" };
+      }
+      void shell.openExternal(url).catch((error: unknown) => {
+        options.logger.warn("[browser-pane] failed to open coding-plan popup externally", {
+          error: error instanceof Error ? error.message : String(error),
+          url,
+        });
+      });
       return { action: "deny" };
     }
 
@@ -302,6 +444,40 @@ function attachEmbeddedBrowserWindowOpenHandler(options: {
         : {}),
     });
     return { action: "deny" };
+  });
+
+  options.guestWebContents.on("will-navigate", (event, url) => {
+    const guestUrl =
+      typeof options.guestWebContents.getURL === "function"
+        ? options.guestWebContents.getURL()
+        : "";
+    const shouldGuardCodingPlanNavigation =
+      options.isCodingPlanGuest ||
+      isCodingPlanWebviewUrl(guestUrl) ||
+      isCodingPlanPaypalNavigationUrl(guestUrl);
+    if (!shouldGuardCodingPlanNavigation || isCodingPlanWebviewUrl(url)) {
+      return;
+    }
+    if (!isAllowedEmbeddedBrowserNewWindowUrl(url)) {
+      options.logger.warn(`[browser-pane] blocked unsupported coding-plan navigation url: ${url}`);
+      event.preventDefault();
+      return;
+    }
+    if (isAllowedCodingPlanEmbeddedNavigationUrl(url)) {
+      // 官网用 location.href 发起 PayPal 授权时会触发主 frame 导航。
+      // PayPal/中转/可信官网回跳需要留在当前 webview，后续 callback 才能继续订阅。
+      return;
+    }
+
+    // Coding Plan 专用 preload 会在后续主 frame 导航中继续存在。
+    // 离开可信购买页时必须阻断 guest 导航并交给系统浏览器，避免第三方页面继承 zcodeBridge。
+    event.preventDefault();
+    void shell.openExternal(url).catch((error: unknown) => {
+      options.logger.warn("[browser-pane] failed to open coding-plan navigation externally", {
+        error: error instanceof Error ? error.message : String(error),
+        url,
+      });
+    });
   });
 }
 
@@ -367,6 +543,8 @@ export function createBrowserWindow(options: {
   title?: string;
   bootstrap?: WindowBootstrapOptions;
   logger: { warn: (...args: unknown[]) => void };
+  /** 桌面端设备标识符（基于 userData 路径的 SHA-256），用于 renderer 同步读取 */
+  deviceMid?: string;
   /** 桌面端持久化页面缩放档位；窗口创建时先应用，避免首屏回到默认大小。 */
   initialDesktopZoomLevel?: number;
   /** 主进程设置服务读取的最近一次普通窗口尺寸与最大化状态。 */
@@ -410,6 +588,8 @@ export function createBrowserWindow(options: {
       // 永久 backgroundThrottling=false 会唤醒整窗 renderer、所有 webview guest
       // 和 GPU。窗口保持默认节流；截图期只临时唤醒 owner renderer 与当前目标 guest。
       zoomFactor: initialDesktopZoomFactor,
+      // 将 deviceMid 透传给 preload，供 renderer 在 React 渲染前同步读取
+      additionalArguments: [`--device-id=${options.deviceMid ?? ""}`],
     },
   });
 
@@ -432,10 +612,7 @@ export function createBrowserWindow(options: {
   win.on("maximize", () => syncDesktopWindowChromeState(win));
   win.on("unmaximize", () => syncDesktopWindowChromeState(win));
   attachWindowsWindowRepaint(win);
-  // will-attach 与 did-attach 按顺序配对；队列元素记录 guest 种类，did-attach 据此分派策略。
-  const pendingWebviewGuestKinds: Array<
-    { kind: "browser" } | { kind: "pluginSandbox"; sandboxId: string }
-  > = [];
+  const pendingWebviewCodingPlanGuestFlags: boolean[] = [];
 
   win.webContents.once("did-finish-load", () => {
     // 生产包使用 loadFile(file://...) 导航时，Chromium 可能在页面加载完成后重放
@@ -464,33 +641,14 @@ export function createBrowserWindow(options: {
     // CDP 在原生 Dialog 已创建后再替换 UI，macOS 仍可能显示已经排队的
     // Chromium NSAlert。固定 preload 在每个 frame 调用原生 API 前拦截，且隔离世界只
     // 暴露 alert/confirm 同步桥；网页主世界仍没有 Node 或任意 IPC 能力。
+    //
+    // Coding Plan 官网页例外：它需要 window.zcodeBridge 回传购买完成信号，
+    // 改用专用 preload（codingPlanWebview.ts），其余 webview 保持原生 Dialog 桥。
     const targetUrl = params.src ?? "about:blank";
-    // 插件 UI 沙箱 guest：独立分支，不走内置浏览器的 preload / allowpopups / 协议白名单。
-    if (isPluginSandboxSrc(targetUrl)) {
-      const host = getPluginSandboxHost();
-      const decision = host?.configureGuest({
-        webPreferences,
-        params,
-        ownerWebContentsId: win.webContents.id,
-      });
-      if (!decision?.ok) {
-        options.logger.warn(
-          `[plugin-sandbox] blocked webview attach: ${decision ? decision.reason : "host-not-installed"}`,
-        );
-        event.preventDefault();
-        return;
-      }
-      pendingWebviewGuestKinds.push({ kind: "pluginSandbox", sandboxId: decision.sandboxId });
-      return;
-    }
-    // Bugfix：引入 UI 插件沙箱的那次上游移植（cherry-pick 662c30bea）夹带了一段
-    // Coding Plan 官网页 guest 分支，但它依赖的 isCodingPlanEmbeddedWebviewSrc、
-    // codingPlanWebviewPreloadPath 与 preload/codingPlanWebview.ts 都没有一起移植，
-    // 为此本 fork 也没有 Coding Plan 购买页。引用未定义标识符会让 did-attach-webview
-    // 在运行时抛 ReferenceError，任何 webview 附加都会触发。这里移除该分支，
-    // 保持移植前的 preload 行为；上游那套管道（attachEmbeddedBrowserWindowOpenHandler
-    // 的 isCodingPlanGuest）同样未随本次移植进入，不保留无效调用。
-    webPreferences.preload = embeddedBrowserJavaScriptDialogPreloadPath;
+    const isCodingPlanWebview = isCodingPlanEmbeddedWebviewSrc(targetUrl);
+    webPreferences.preload = isCodingPlanWebview
+      ? codingPlanWebviewPreloadPath
+      : embeddedBrowserJavaScriptDialogPreloadPath;
     webPreferences.contextIsolation = true;
     webPreferences.nodeIntegration = false;
     webPreferences.nodeIntegrationInSubFrames = true;
@@ -517,25 +675,17 @@ export function createBrowserWindow(options: {
       return;
     }
 
-    pendingWebviewGuestKinds.push({ kind: "browser" });
+    pendingWebviewCodingPlanGuestFlags.push(isCodingPlanWebview);
   });
 
   win.webContents.on("did-attach-webview", (_event, guestWebContents) => {
-    const guestKind = pendingWebviewGuestKinds.shift() ?? {
-      kind: "browser" as const,
-    };
-    if (guestKind.kind === "pluginSandbox") {
-      getPluginSandboxHost()?.attachGuest({
-        guest: guestWebContents,
-        hostWebContents: win.webContents,
-        sandboxId: guestKind.sandboxId,
-      });
-      return;
-    }
     attachEmbeddedBrowserWindowOpenHandler({
       guestWebContents,
       hostWebContents: win.webContents,
       resolveBrowserViewOwner: options.resolveBrowserViewOwner,
+      // PayPal/relay 的 30x 重定向不保证逐跳触发 will-navigate。
+      // Coding Plan guest 身份必须按初始 src 粘住，不能由当前 URL 解防护。
+      isCodingPlanGuest: pendingWebviewCodingPlanGuestFlags.shift() ?? false,
       logger: options.logger,
     });
   });

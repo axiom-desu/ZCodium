@@ -1,19 +1,9 @@
 import { z } from "zod";
-import { PersistedToolSearchContentSchema } from "./tool-search.js";
 import { OFFICIAL_MCP_TOOL_ERROR_CODES } from "@zcode/shared";
-import {
-  MCP_APPS_RESOURCE_URI_MAX_CHARS,
-  MCP_APPS_CONTENT_MAX_BYTES,
-  MCP_APPS_STRUCTURED_CONTENT_MAX_BYTES,
-  MCP_APPS_SURFACE_ID_MAX_CHARS,
-  MCP_APPS_SURFACE_ID_PATTERN,
-  MCP_APPS_WIDGET_META_MAX_BYTES,
-} from "@zcode/shared/mcp-apps";
 
 import {
   CREATE_WORKFLOW_DISPLAY_MAX_DIAGNOSTICS,
   CreateWorkflowCausalityGraphSchema,
-  CreateWorkflowOutputSchema,
   createWorkflowToolResultDisplayDiagnosticSchema,
 } from "./create-workflow.js";
 import {
@@ -193,45 +183,6 @@ export const nodeReplImageToolResultDisplayPayloadSchema = z
   })
   .strict();
 
-/**
- * 插件 UI 元数据。
- * contracts 仍在 zod v3，无法直接复用 `@zcode/shared/mcp-apps` 的 zod v4 schema 对象，这里按同一常量
- * 手写一份；字段集合与 `mcpToolDisplayUiSchema` 必须一致，由 core/tests/mcp-ui-display.test.ts 用同一
- * fixture 双侧 parse 锁住。
- */
-export const mcpToolDisplayUiPayloadSchema = z
-  .object({
-    pluginId: z.string().min(1).max(MCP_TOOL_DISPLAY_MAX_NAME_CHARS),
-    resourceUri: z.string().min(1).max(MCP_APPS_RESOURCE_URI_MAX_CHARS),
-    preferredDisplayMode: z.enum(["inline", "fullscreen", "pip"]).optional(),
-    prefersBorder: z.boolean().optional(),
-    csp: z
-      .object({
-        connectDomains: z.array(z.string().min(1).max(512)).optional(),
-        resourceDomains: z.array(z.string().min(1).max(512)).optional(),
-      })
-      .strict()
-      .optional(),
-    structuredContent: z.string().max(MCP_APPS_STRUCTURED_CONTENT_MAX_BYTES).optional(),
-    widgetMeta: z.string().max(MCP_APPS_WIDGET_META_MAX_BYTES).optional(),
-    // 原始 content 数组 JSON（≤ 32 KiB）与被省略字节数；与 shared mcpToolDisplayUiSchema 同步。
-    content: z.string().max(MCP_APPS_CONTENT_MAX_BYTES).optional(),
-    truncated: z.boolean().optional(),
-    truncatedBytes: z.number().int().nonnegative().optional(),
-    // MCP isError 结果（调用完成但工具报错），与 shared 同步。
-    isError: z.literal(true).optional(),
-    // 工具级强制常驻，与 shared 同步。
-    showInline: z.literal(true).optional(),
-    // 与 shared mcpToolDisplayUiSchema 同步；已删 widgetStateVisibility。
-    surface: z
-      .string()
-      .min(1)
-      .max(MCP_APPS_SURFACE_ID_MAX_CHARS)
-      .regex(MCP_APPS_SURFACE_ID_PATTERN)
-      .optional(),
-  })
-  .strict();
-
 export const mcpToolResultDisplayPayloadSchema = z
   .object({
     kind: z.literal("mcp_tool"),
@@ -247,8 +198,6 @@ export const mcpToolResultDisplayPayloadSchema = z
       .object({ code: z.enum(OFFICIAL_MCP_TOOL_ERROR_CODES) })
       .strict()
       .optional(),
-    // 与 `@zcode/shared` v4 toolDisplay 的 mcp_tool.ui 同步；两侧都是 strict，缺一处会被 zod 静默 strip。
-    ui: mcpToolDisplayUiPayloadSchema.optional(),
   })
   .strict();
 
@@ -268,9 +217,6 @@ export const createWorkflowToolResultDisplayPayloadSchema = z
       .max(CREATE_WORKFLOW_DISPLAY_MAX_DIAGNOSTICS),
     // 工具输出边界已限长（见 create-workflow.ts 的图 schema），display 直接复用同一契约。
     causalityGraph: CreateWorkflowCausalityGraphSchema.optional(),
-    // fill 已在 shared strict display 中声明；producer 遗漏会导致成功/拒绝行整块 metadata 被拒收。
-    // 复用输出的有界 strict 契约，保持 siteId/name/draftPath/line 与 shared 镜像一致。
-    fill: CreateWorkflowOutputSchema.shape.fill,
     truncated: z.boolean().optional(),
   })
   .strict();
@@ -348,8 +294,6 @@ export type ToolResultSerializationMetadata = z.infer<typeof toolResultSerializa
 
 export const completedToolPartMetadataSchema = z
   .object({
-    // 错误结果沿用字符串内容；仅接受数组会使 V4 冷恢复丢弃整份 metadata，包括 display。
-    modelContent: z.union([z.string(), PersistedToolSearchContentSchema]).optional(),
     schemaVersion: z.literal(COMPLETED_TOOL_PART_METADATA_SCHEMA_VERSION),
     display: toolResultDisplayPayloadSchema.optional(),
     serialization: toolResultSerializationMetadataSchema.optional(),
@@ -365,21 +309,8 @@ export function parseCompletedToolPartMetadata(
     isPlainRecord(input) && "display" in input
       ? { ...input, display: scrubPersistedDisplay(input.display) }
       : input;
-  if (!isPlainRecord(scrubbed)) {
-    const result = completedToolPartMetadataSchema.safeParse(scrubbed);
-    return result.success ? result.data : undefined;
-  }
-  // Bug 根因：把 modelContent 与 display 放进同一个 strict object 后，一条损坏的
-  // modelContent 会让整份 metadata（含 display/media 布局）被丢弃。这里只丢弃损坏的
-  // modelContent 字段；其余字段仍按同一 strict 契约校验。
-  const { modelContent, ...rest } = scrubbed;
-  const base = completedToolPartMetadataSchema.safeParse(rest);
-  if (!base.success) return undefined;
-  if (modelContent === undefined) return base.data;
-  const parsedContent = z
-    .union([z.string(), PersistedToolSearchContentSchema])
-    .safeParse(modelContent);
-  return parsedContent.success ? { ...base.data, modelContent: parsedContent.data } : base.data;
+  const result = completedToolPartMetadataSchema.safeParse(scrubbed);
+  return result.success ? result.data : undefined;
 }
 
 export function parseToolResultDisplayPayload(

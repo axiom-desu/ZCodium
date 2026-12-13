@@ -30,7 +30,6 @@ const EMPTY_ARTIFACT_WORKSPACE_RELATIVE_PATHS: ReadonlyMap<string, string> = new
  */
 export const ConversationShareImportNotice = memo(function ConversationShareImportNotice({
   rows,
-  contentBlocks,
   locale,
   theme,
   codePreviewSettings,
@@ -40,12 +39,11 @@ export const ConversationShareImportNotice = memo(function ConversationShareImpo
   workspaceIdentity,
   workspaceRemoteSessionId,
   unsupportedRowCount = 0,
+  onOpenShareUrl,
   onOpenFileLink,
   onOpenCodeViewer,
 }: {
   rows: readonly ConversationRow[];
-  /** 归档 v2 起的公开内容块；旧副本没有，只读块照旧按 rows 渲染。 */
-  contentBlocks?: readonly unknown[];
   locale: Locale;
   theme?: Theme;
   codePreviewSettings?: CodePreviewSettings;
@@ -55,6 +53,7 @@ export const ConversationShareImportNotice = memo(function ConversationShareImpo
   workspaceIdentity?: string;
   workspaceRemoteSessionId?: string;
   unsupportedRowCount?: number;
+  onOpenShareUrl?: () => void;
   onOpenFileLink?: (target: MessageFileLinkTarget) => void;
   onOpenCodeViewer?: (source: CodeViewerSource) => void;
 }) {
@@ -64,7 +63,6 @@ export const ConversationShareImportNotice = memo(function ConversationShareImpo
     <div data-conversation-share-import-notice="true" className="flex w-full flex-col">
       <ConversationShareReadonlyTimeline
         rows={rows}
-        {...(contentBlocks ? { contentBlocks } : {})}
         locale={locale}
         {...(theme ? { theme } : {})}
         {...(codePreviewSettings ? { codePreviewSettings } : {})}
@@ -78,15 +76,31 @@ export const ConversationShareImportNotice = memo(function ConversationShareImpo
         onOpenFileLink={onOpenFileLink}
         onOpenCodeViewer={onOpenCodeViewer}
       />
-      <div
-        data-conversation-share-import-divider="true"
-        className="flex w-full items-center gap-3 px-4 py-2 text-ui-base text-foreground-subtle"
-      >
-        <span aria-hidden="true" className="h-px min-w-8 flex-1 bg-border/50" />
-        <SquareArrowRightEnter aria-hidden="true" className="size-3.5 shrink-0" />
-        <span className="min-w-0 break-words text-center leading-5">{label}</span>
-        <span aria-hidden="true" className="h-px min-w-8 flex-1 bg-border/50" />
-      </div>
+      {onOpenShareUrl ? (
+        <button
+          type="button"
+          data-conversation-share-import-divider="true"
+          className="group/share-import flex w-full items-center gap-3 px-4 py-2 text-ui-base text-foreground-subtle hover:text-foreground"
+          onClick={onOpenShareUrl}
+        >
+          <span aria-hidden="true" className="h-px min-w-8 flex-1 bg-border/50" />
+          <SquareArrowRightEnter aria-hidden="true" className="size-3.5 shrink-0" />
+          <span className="min-w-0 break-words text-center leading-5 underline-offset-4 group-hover/share-import:underline">
+            {label}
+          </span>
+          <span aria-hidden="true" className="h-px min-w-8 flex-1 bg-border/50" />
+        </button>
+      ) : (
+        <div
+          data-conversation-share-import-divider="true"
+          className="flex w-full items-center gap-3 px-4 py-2 text-ui-base text-foreground-subtle"
+        >
+          <span aria-hidden="true" className="h-px min-w-8 flex-1 bg-border/50" />
+          <SquareArrowRightEnter aria-hidden="true" className="size-3.5 shrink-0" />
+          <span className="min-w-0 break-words text-center leading-5">{label}</span>
+          <span aria-hidden="true" className="h-px min-w-8 flex-1 bg-border/50" />
+        </div>
+      )}
     </div>
   );
 });

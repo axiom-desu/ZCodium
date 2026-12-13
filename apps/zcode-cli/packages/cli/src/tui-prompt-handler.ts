@@ -1,11 +1,10 @@
 import { getDefaultConfigPath, updateUiLocaleInFileConfig } from "@zcode/adapters/config";
-import type { SessionEvent, ToolSearchMode } from "@zcode/contracts";
+import type { SessionEvent } from "@zcode/contracts";
 import type { ZCodeAppOptions } from "@zcode/bootstrap";
 import { DEFAULT_LOCALE, type SupportedLocale } from "@zcode/i18n";
 import type { TuiRequestPermission } from "@zcode/tui";
 import type { GlobalOptions } from "@zcode/shared-types";
 import { createCommandCenter, parseSlashCommand } from "./command-center.js";
-import { isRetiredAccountCommand } from "./retired-account-command.js";
 import type { CommandCenterApp } from "./command-center.js";
 import { resolveDisplayLocale } from "./locale.js";
 import { createCliHeadlessBrowserRuntime } from "./headless-browser.js";
@@ -20,6 +19,12 @@ import {
 } from "./tui-prompt-handler-runtime.js";
 import { DEFAULT_CLI_CLEANUP_TIMEOUT_MS, runCliCleanupWithTimeout } from "./shutdown.js";
 import {
+  configureApiKeyForTui,
+  loginBigmodelForTui,
+  loginForTui,
+  logoutForTui,
+} from "./tui-auth.js";
+import {
   listCustomCommandsForTui,
   listSessionsForTui,
   listSkillsForTui,
@@ -31,7 +36,7 @@ import {
   TUI_TITLE_GENERATION_CONFIG,
   type TuiPromptHandler,
 } from "./tui-command-state.js";
-import { createTuiModelAvailabilityChecker } from "./tui-model-availability.js";
+import { createTuiModelAvailabilityChecker } from "./tui-login-state.js";
 import { withTuiMetadata } from "./tui-submit-metadata.js";
 import type {
   CliModeState,
@@ -52,13 +57,12 @@ export function createTuiSubmitPrompt(
   startupLocale: SupportedLocale = DEFAULT_LOCALE,
   toolDisallowlist?: readonly string[],
   forceMcs = false,
-  toolSearchMode: ToolSearchMode = "off",
   browserUse?: GlobalOptions["browserUse"],
   browserExecutable?: GlobalOptions["browserExecutable"],
 ): TuiPromptHandler {
   let app: Awaited<ReturnType<NonNullable<RunDependencies["createZCodeApp"]>>> | undefined;
   let activeUiLocale = uiLocale;
-  // 进程级句柄（Provider Registry / endpoint 路由）跨 App 替换复用，见 runtime 文件。
+  // 进程级句柄（telemetry / Provider Registry / endpoint 路由）跨 App 替换复用，见 runtime 文件。
   const processRuntime = createTuiProcessRuntimeState();
   let closeHandlerPromise: Promise<void> | undefined;
   const closePromises = new WeakMap<object, Promise<void>>();
@@ -141,19 +145,21 @@ export function createTuiSubmitPrompt(
     let createdApp: Awaited<ReturnType<NonNullable<RunDependencies["createZCodeApp"]>>>;
     try {
       createdApp = await createAppFactory({
-        loggerFactory: deps.loggerFactory,
         browserControlPort: browserRuntime?.browserControlPort,
         env: appEnv,
         projectConfigPath: deps.projectConfigPath,
         providerRegistry: providerRegistryRuntime.runtime.registryService,
         configuredDefaultModelSelection,
+        ...(providerRegistryRuntime.providerRuntimeHeadersPort
+          ? {
+              providerRuntimeHeadersPort: providerRegistryRuntime.providerRuntimeHeadersPort,
+            }
+          : {}),
         resume: sessionId !== undefined,
         runtimeConfig: {
           ...(modeState.override ? { mode: modeState.override } : {}),
           ...(toolDisallowlist ? { toolDisallowlist } : {}),
           ...(forceMcs ? { midConversationSystem: { mode: "force" as const } } : {}),
-          // 启动覆盖：TUI 不读取 App Settings，子 Agent 沿同一 runtime 继承。
-          ...(toolSearchMode !== "off" ? { toolSearch: { mode: toolSearchMode } } : {}),
           modelStreaming: "on",
           titleGeneration: TUI_TITLE_GENERATION_CONFIG,
           workingDirectory,
@@ -171,7 +177,7 @@ export function createTuiSubmitPrompt(
       throw error;
     }
     if (browserRuntime) browserRuntimes.set(createdApp as object, browserRuntime);
-    // 初始化期间 TUI 可能已关闭；迟到 App 不能重新成为当前会话。
+    // 初始化在等待旧身份导入时 TUI 可能已关闭；迟到 App 不能重新成为当前会话。
     if (closeHandlerPromise) {
       await closeApp(createdApp);
       throw new Error("TUI prompt handler is closed");
@@ -258,6 +264,9 @@ export function createTuiSubmitPrompt(
     listCustomCommands: () => listCustomCommandsForTui(deps),
     listSessions: () => listSessionsForTui(deps),
     listSkills: () => listSkillsForTui(deps),
+    configureApiKey: (options) => configureApiKeyForTui(deps, options),
+    login: (options) => loginForTui(deps, options),
+    loginBigmodel: (options) => loginBigmodelForTui(deps, options),
     loadCustomCommand: (name) => loadCustomCommandForTui(deps, name),
     newApp,
     recordInputHistory: async (input, kind) => {
@@ -271,6 +280,7 @@ export function createTuiSubmitPrompt(
       }
       await runtime.modelSelectionConfigRepository.saveConfiguredDefault(selection);
     },
+    logout: () => logoutForTui(deps),
     setLocale: async (locale) => {
       if (app?.setLocale) {
         const result = await app.setLocale(locale);
@@ -314,12 +324,7 @@ export function createTuiSubmitPrompt(
     try {
       // Model/effort changes configure subsequent requests, including during an active turn.
       const command = parseSlashCommand(typeof input === "string" ? input : input.text);
-      // busy 输入绕过普通 submit；旧登录参数可能含密钥，必须交回命令入口拒绝，不能进入模型队列。
-      if (
-        command &&
-        (isRetiredAccountCommand(command.rawName) ||
-          (command.type === "known" && (command.name === "model" || command.name === "effort")))
-      ) {
+      if (command?.type === "known" && (command.name === "model" || command.name === "effort")) {
         return {
           kind: "command_result",
           result: await submitPrompt(input, {
@@ -368,6 +373,12 @@ export function createTuiSubmitPrompt(
   submitPrompt.close = async () => {
     closeHandlerPromise ??= (async () => {
       await closeApp();
+      // Bug 根因：TUI 的 Session 切换和进程退出共用了 App close，不能在 /new 等路径
+      // 提前关闭共享 Owner；只有整个 Prompt Handler 终态才做对称 shutdown。
+      await runCliCleanupWithTimeout(
+        async () => processRuntime.shutdownTelemetry?.(),
+        cleanupTimeoutMs,
+      );
       const providerRegistryRuntime = await processRuntime.providerRegistryRuntimePromise;
       providerRegistryRuntime?.dispose();
     })();

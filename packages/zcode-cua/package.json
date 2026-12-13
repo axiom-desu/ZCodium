@@ -2,22 +2,13 @@
   "name": "@zcode/zcode-cua",
   "version": "0.6.3",
   "private": true,
-  "description": "ZCode Computer Use runtime adapter over @trycua/cua-driver. Without an injected driver client the runtime stays fail-closed.",
+  "description": "API-compatible placeholder package for Computer Use. This build ships without Computer Use: every runtime surface reports unavailable and fails closed.",
   "license": "Apache-2.0",
   "type": "module",
-  "scripts": {
-    "test": "node --test test/*.test.mjs",
-    "lint": "oxlint",
-    "install:gnome-extension": "node compatible/helper/install-extension.mjs"
-  },
   "exports": {
     ".": {
       "types": "./index.d.ts",
       "import": "./index.js"
-    },
-    "./platform": {
-      "types": "./platform.d.ts",
-      "import": "./platform.js"
     },
     "./frame-contract": {
       "types": "./frame-contract.d.ts",
@@ -31,24 +22,37 @@
       "types": "./request-access-contract.d.ts",
       "import": "./request-access-contract.js"
     },
-    "./permissions": {
-      "types": "./permissions.d.ts",
-      "import": "./permissions.js"
+    "./pip-session": {
+      "types": "./pip-session.d.ts",
+      "import": "./pip-session.js"
     },
-    "./driver-host": {
-      "types": "./driver-host.d.ts",
-      "import": "./driver-host.js"
+    "./pip-session/node": {
+      "types": "./pip-session-node.d.ts",
+      "import": "./pip-session-node.js"
     },
-    "./macos-permissions": {
-      "types": "./macos-permissions.d.ts",
-      "import": "./macos-permissions.js"
+    "./broker": {
+      "types": "./broker.d.ts",
+      "import": "./broker.js"
     },
-    "./helper-transport": {
-      "types": "./helper-transport.d.ts",
-      "import": "./helper-transport.js"
+    "./broker/server": {
+      "types": "./broker-server.d.ts",
+      "import": "./broker-server.js"
+    },
+    "./broker/ports": {
+      "types": "./broker-ports.d.ts",
+      "import": "./broker-ports.js"
+    },
+    "./broker/socketPath": {
+      "types": "./broker-socket-path.d.ts",
+      "import": "./broker-socket-path.js"
+    },
+    "./broker/helperConstants": {
+      "types": "./broker-helper-constants.d.ts",
+      "import": "./broker-helper-constants.js"
+    },
+    "./broker/helperHealth": {
+      "types": "./broker-helper-health.d.ts",
+      "import": "./broker-helper-health.js"
     }
-  },
-  "dependencies": {
-    "@trycua/cua-driver": "0.28.2"
   }
 }

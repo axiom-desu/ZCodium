@@ -1,6 +1,4 @@
 import React from "react";
-import { useTerminalDimensions } from "@mbears/opentui-react";
-import { logoLinesForWidth } from "./app-logo.js";
 import { palette } from "./app-model.js";
 import { ShimmerText, useShimmerFrame } from "./app-motion.js";
 
@@ -10,31 +8,34 @@ const h = React.createElement as (
   ...children: React.ReactNode[]
 ) => React.ReactElement;
 
+const ZCODE_LOGO_LINES = [
+  "███████╗ ██████╗ ██████╗ ██████╗ ███████╗",
+  "   ███╔╝██╔════╝██╔═══██╗██╔══██╗██╔════╝",
+  "  ███╔╝ ██║     ██║   ██║██║  ██║█████╗  ",
+  " ███╔╝  ██║     ██║   ██║██║  ██║██╔══╝  ",
+  "███████╗╚██████╗╚██████╔╝██████╔╝███████╗",
+  "╚══════╝ ╚═════╝ ╚═════╝ ╚═════╝ ╚══════╝",
+] as const;
+
+const EMPTY_TRANSCRIPT_LOGO_MIN_HEIGHT = ZCODE_LOGO_LINES.length;
+
 export function EmptyTranscriptLogo({
   animated = false,
-  width,
 }: {
   animated?: boolean;
-  width?: number;
 } = {}): React.ReactElement {
-  const terminal = useTerminalDimensions();
-  const lines = logoLinesForWidth(width ?? terminal.width - 2);
   if (animated) {
-    return h(AnimatedEmptyTranscriptLogo, { lines });
+    return h(AnimatedEmptyTranscriptLogo);
   }
-  return renderLogoContent({ animated: false, lines });
+  return renderLogoContent({ animated: false });
 }
 
-function AnimatedEmptyTranscriptLogo({ lines }: { lines: readonly string[] }): React.ReactElement {
+function AnimatedEmptyTranscriptLogo(): React.ReactElement {
   const frameMs = useShimmerFrame(true);
-  return renderLogoContent({ animated: true, frameMs, lines });
+  return renderLogoContent({ animated: true, frameMs });
 }
 
-function renderLogoContent(input: {
-  animated: boolean;
-  frameMs?: number;
-  lines: readonly string[];
-}): React.ReactElement {
+function renderLogoContent(input: { animated: boolean; frameMs?: number }): React.ReactElement {
   return h(
     "box",
     {
@@ -43,16 +44,16 @@ function renderLogoContent(input: {
         flexDirection: "column",
         flexGrow: 1,
         justifyContent: "center",
-        minHeight: input.lines.length,
+        minHeight: EMPTY_TRANSCRIPT_LOGO_MIN_HEIGHT,
         width: "100%",
       },
     },
-    ...input.lines.map((line, index) =>
+    ...ZCODE_LOGO_LINES.map((line, index) =>
       renderLogoText({
         animated: input.animated,
         baseColor: palette.accent,
         frameMs: input.frameMs,
-        key: `zcodium-logo-${index}`,
+        key: `zcode-logo-${index}`,
         text: line,
       }),
     ),

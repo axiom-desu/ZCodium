@@ -14,7 +14,7 @@ type AiSdkUserContentParts = Extract<AiSdkUserContent, unknown[]>;
 
 interface ToolResultMediaProjectionOptions {
   apiFormat?: string;
-  providerKind?: "openai" | "anthropic" | "openai-compatible" | "google" | "gateway" | "custom";
+  providerKind?: "openai" | "anthropic" | "openai-compatible" | "gateway" | "custom";
   stripMedia?: boolean;
   inputFormat?: ModelInputFormat;
   toolName: string;
@@ -192,8 +192,6 @@ function contentBlockToUserMediaParts(
 
     case "text":
     case "reasoning":
-    // 引用块不是媒体：后置媒体 user part 不承载它。
-    case "tool_reference":
     case "resource_link":
       return [];
   }

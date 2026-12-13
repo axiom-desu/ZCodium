@@ -74,12 +74,7 @@ export function resolveV4ModelTriggerLabel({
     return fallbackLabel;
   }
 
-  // 仅当前菜单中存在的连接按 ID 兜底；历史记录的通用格式化保留原有语义。
-  return formatProviderModelLabel(
-    providerId,
-    providerName?.trim() || providerId,
-    selectedItem.name,
-  );
+  return formatProviderModelLabel(providerId, providerName, selectedItem.name);
 }
 
 export function resolveV4ModelTriggerDisplay({
@@ -113,7 +108,7 @@ export function resolveV4ModelTriggerDisplay({
   }
 
   const modelLabel = selectedItem.name;
-  const normalizedProviderName = providerName?.trim() || providerId;
+  const normalizedProviderName = providerName?.trim();
   if (
     !normalizedProviderName ||
     (providerId && resolveModelProviderFamilyIdByProviderId(providerId))

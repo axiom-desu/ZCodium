@@ -1,6 +1,5 @@
 /* eslint-disable max-lines -- ZCode Protocol 的 session/workspace 方法共享同一个 server context 与 snapshot helpers，迁移期先集中维护。 */
 import { observeSessionDebug } from "./session-debug.js";
-import { resolveDynamicWorkflowRuntimeGate } from "./dynamic-workflow-policy.js";
 import {
   TASK_LIST_SESSION_TYPES,
   isTaskListSessionType,
@@ -69,11 +68,7 @@ import {
   zcodeUsageStatsParamsSchema,
   zcodeWorkspaceGenerateTextParamsSchema,
   getConversationMessageProjectionPolicy,
-  isAuxiliarySessionKind,
-  isReadonlyAgentSessionKind,
   parseRemoteWorkspaceIdentity,
-  type AppToolSearchMode,
-  type ZCodeAutomationBotDeliveryTarget,
   type ZCodeSessionCreateParams,
   type ZCodeDeliveryKind,
   type IntegratedTerminalShellSelection,
@@ -86,7 +81,6 @@ import {
   type ZCodeSessionResumeParams,
   type ZCodeSessionPersistence,
   type ZCodeStateUpdatedNotification,
-  type ZCodeWorkspaceRef,
 } from "@zcode/shared";
 import {
   buildSessionSnapshot,
@@ -112,6 +106,7 @@ import { createWorkspaceZCodeApp, ensureSessionModelAvailable } from "./workspac
 import { buildAppUsageSnapshot, resolveTzOffsetMs } from "./usage-stats-builder.js";
 import { createProtocolInteractionBroker } from "./interaction-broker.js";
 import { createProtocolAutomationPort } from "./automation-port.js";
+import { createProtocolOffPeakPort } from "./offpeak-port.js";
 import { createProtocolBrowserControlBroker } from "./browser-control-broker.js";
 import { mapComputerUseOperationEvent } from "./computer-use-operation-event.js";
 import { protocolMcpServersToRuntimeMcpConfig } from "./protocol-mcp-config.js";
@@ -123,7 +118,6 @@ import {
 } from "./subagent-session-query.js";
 import { runSessionModelConfigMutation } from "../zcode-protocol-v4/model-config-mutation.js";
 import { runWithSessionResidencyFinalization } from "./session-residency.js";
-import { abortMcpUiToolCallsForSession, clearMcpUiAppToolsForSession } from "./mcp-ui/index.js";
 
 const PLAN_MODE_GOAL_CONTINUATION_SKIPPED_MESSAGE = "Plan mode 下已记录 goal，但不会自动继续。";
 const SLOW_SNAPSHOT_LOG_THRESHOLD_MS = 1000;
@@ -146,8 +140,6 @@ type ZCodeSessionRecordParams = (
 ) & { taskType?: SessionTaskType };
 
 interface SessionStartupPreferences {
-  additionalDirectories?: readonly string[];
-  toolSearchMode: AppToolSearchMode;
   memoryEnabled: boolean;
   modelContextBudgetStrategy: ZCodeModelContextBudgetStrategy;
   nativeSearchEnhancementsEnabled: boolean;
@@ -1251,33 +1243,16 @@ async function createSessionWithProjection<T>(
   ) => Promise<{ value: T; phaseDurationsMs?: SnapshotPhaseDurationsMs; messageCount?: number }>,
 ): Promise<T> {
   const params = parseParams(zcodeSessionCreateParamsSchema, rawParams);
-  const sessionId = (params.sessionId ?? createSessionId()) as SessionId;
-  const claims = (context.sessionCreationIds ??= new Set<string>());
-  // Host 预留只决定身份与归属，不能覆盖 CLI 已有/软删/正在创建的会话。
-  // 在任何 await 前占用 ID，防止 native 与 V4 并发 materialize 同一 runtime。
-  if (context.sessions.has(sessionId) || claims.has(sessionId))
-    throw new ProtocolRequestError(-32602, "sessionId already exists");
-  claims.add(sessionId);
-  try {
-    if (await context.deps.sessionStore?.getSession(sessionId))
-      throw new ProtocolRequestError(-32602, "sessionId already exists");
-    return await materializeCreatedSession(context, { ...params, sessionId }, trace, project);
-  } finally {
-    claims.delete(sessionId);
-  }
-}
-
-async function materializeCreatedSession<T>(
-  context: ZCodeProtocolAgentServerContext,
-  rawParams: unknown,
-  trace: ZCodeProtocolTrace | undefined,
-  project: (
-    record: ZCodeProtocolSessionRecord,
-  ) => Promise<{ value: T; phaseDurationsMs?: SnapshotPhaseDurationsMs; messageCount?: number }>,
-): Promise<T> {
-  const params = parseParams(zcodeSessionCreateParamsSchema, rawParams);
   const startedAt = Date.now();
-  const sessionId = params.sessionId! as SessionId;
+  if (params.sessionId && !params.importedHistory) {
+    // 普通 session/create 若允许外部指定 id，会覆盖 context.sessions 里的 active record，
+    // 造成运行中会话被接管、runtime 泄漏或后续 setModel/sendPrompt 路由错位。
+    throw new ProtocolRequestError(
+      -32602,
+      "sessionId is only supported for imported history creates",
+    );
+  }
+  const sessionId = (params.sessionId ?? createSessionId()) as SessionId;
   const workspace = params.workspace;
   context.logger?.info("ZCode Protocol session/create started", {
     event: "zcode_protocol.session_create.started",
@@ -1453,8 +1428,7 @@ export async function activateSessionForResume(
     return { record: existing };
   }
   let session = await getPersistedSession(context, params.sessionId);
-  // 软删除是 CLI 持久事实：冷恢复不得把已删除会话重新激活。
-  if (!session || session.time.deleted !== undefined) {
+  if (!session) {
     // 诊断：冷恢复只有在持久化记录也不存在时才会走到这里；单凭错误文本无法和
     // readSession 的“runtime 尚未活跃”区分，因此把两层状态和等待耗时一起落盘。
     context.logger?.warn("ZCode Protocol session resume found no persisted record", {
@@ -1644,67 +1618,30 @@ function resolveLegacyRemoteWorkspace(
   };
 }
 
-/**
- * 一条持久 session 是否属于本次 `session/list` 的作用域。
- * 修复根因：原先只比较 current 行的 `workspaceID?.trim() || path || directory`，于是同路径下
- * 由子 runtime 写入、只带 cwd 的 workflow/nested 子会话永远无法被 Host 索引进侧栏，
- * 而把旧的「多识别几层」硬编码成路径前缀匹配又会跨 identity 拼错项目。
- * 这里只在显式 ID 查询时凭持久 parentID 证明辅助会话归属：每层路径/显式身份严格校验，
- * 已删除、缺父、跨工作区与环一律拒绝；全程只读，不激活 runtime、不回写身份。
- */
-async function storedSessionOwnedBy(
-  context: ZCodeProtocolAgentServerContext,
-  params: { sessionIds?: string[]; workspace?: ZCodeWorkspaceRef },
-  session: SessionInfo | null,
-): Promise<SessionInfo | null> {
-  if (!session) return null;
-  const workspace = params.workspace;
-  if (!workspace) return session.time.deleted === undefined ? session : null;
-  const store = context.deps.sessionStore;
-  const workspacePath = workspace.workspacePath;
-  const expectedKey = workspace.workspaceIdentity?.trim() || workspacePath;
-  const pathOf = (current: SessionInfo) => current.path || current.directory;
-  const visited = new Set<string>();
-  let current: SessionInfo | null = session;
-  while (current && current.time.deleted === undefined && !visited.has(String(current.id))) {
-    visited.add(String(current.id));
-    const path = pathOf(current);
-    const identity = current.workspaceID?.trim() ?? "";
-    const key = identity || path;
-    if (key === expectedKey) return session;
-    // fork / workflow_parent 是独立任务：即使带 parentID 也不能沿父链改写项目归属。
-    if (
-      !params.sessionIds ||
-      !isAuxiliarySessionKind(current.taskType) ||
-      !current.parentID ||
-      path !== workspacePath ||
-      (identity.length > 0 && key !== path)
-    )
-      return null;
-    current = (await store?.getSession(current.parentID)) ?? null;
-    if (current && pathOf(current) !== workspacePath) return null;
-  }
-  return null;
-}
-
 export async function listSessions(context: ZCodeProtocolAgentServerContext, rawParams: unknown) {
   const params = parseParams(zcodeSessionListParamsSchema, rawParams ?? {});
   const store = context.deps.sessionStore;
   // 显式 ID 查询只读持久化身份，供 Host 修复旧索引；不能为了识别 child 激活 runtime。
-  // `includeArchived` 已退役（接收即忽略）：排除条件只看 time_deleted。
-  const candidates = params.sessionIds
-    ? await Promise.all(params.sessionIds.map((id) => store?.getSession(id as SessionId) ?? null))
-    : store
-      ? await store.listSessions({
-          directory: params.workspace?.workspacePath,
-          limit: params.limit ?? 50,
-          taskTypes: [...TASK_LIST_SESSION_TYPES],
-        })
-      : [];
-  const scoped = await Promise.all(
-    candidates.map((session) => storedSessionOwnedBy(context, params, session)),
-  );
-  const stored = scoped.filter((session): session is SessionInfo => session !== null);
+  const stored = (
+    params.sessionIds
+      ? await Promise.all(params.sessionIds.map((id) => store?.getSession(id as SessionId) ?? null))
+      : store
+        ? await store.listSessions({
+            directory: params.workspace?.workspacePath,
+            includeArchived: params.includeArchived,
+            limit: params.limit ?? 50,
+            taskTypes: [...TASK_LIST_SESSION_TYPES],
+          })
+        : []
+  ).filter((session): session is SessionInfo => {
+    if (!session) return false;
+    return (
+      (params.includeArchived || session.time.archived === undefined) &&
+      (!params.workspace ||
+        (session.workspaceID?.trim() || session.path || session.directory) ===
+          (params.workspace.workspaceIdentity?.trim() || params.workspace.workspacePath))
+    );
+  });
   const storedIds = new Set(stored.map((session) => String(session.id)));
   const sessions = stored.map((session) =>
     mapSessionInfo({
@@ -1980,9 +1917,8 @@ export async function subscribeSession(
 export async function sendPrompt(context: ZCodeProtocolAgentServerContext, rawParams: unknown) {
   const params = parseParams(zcodeSessionSendParamsSchema, rawParams);
   const record = requireSession(context, params.sessionId);
-  // legacy 输入入口同样必须保持子 agent/工作流子会话只读，不能绕过 V4 用户输入准入。
-  // selection_side_chat 不在只读集合内：辅助对话仍可继续输入。
-  if (isReadonlyAgentSessionKind(record.taskType)) {
+  // legacy 输入入口同样必须保持子代理只读，不能绕过 V4 用户输入准入。
+  if (record.taskType === "subagent_child") {
     throw new ProtocolRequestError(-32010, "Subagent sessions are read-only", {
       reasonCode: "guard.subagentReadOnly",
     });
@@ -2055,9 +1991,15 @@ export async function sendPrompt(context: ZCodeProtocolAgentServerContext, rawPa
         : undefined,
       queryId: (params.queryId ?? inputId) as QueryId | undefined,
       content: params.content,
-      ...(params.automationId ? { automationId: params.automationId } : {}),
+      ...(params.automationId
+        ? { automationId: params.automationId }
+        : params.offPeakTaskId
+          ? {
+              offPeakTaskId: params.offPeakTaskId,
+              ...(params.offPeakRunType ? { offPeakRunType: params.offPeakRunType } : {}),
+            }
+          : {}),
       toolDenylist: params.toolDenylist,
-      botDeliveryTarget: params.botDeliveryTarget,
     }),
   ).catch(() => {
     // 后台 turn 的错误会通过状态/事件流降级上报；这里兜底防止协议进程出现 unhandled rejection。
@@ -2429,7 +2371,6 @@ async function runPromptTurnInBackground(
     queryId?: QueryId;
     content: string;
     toolDenylist?: readonly string[];
-    botDeliveryTarget?: ZCodeAutomationBotDeliveryTarget;
   } & TurnBackgroundAttribution,
 ): Promise<void> {
   const startedAt = Date.now();
@@ -2442,16 +2383,24 @@ async function runPromptTurnInBackground(
   });
   let mutationReason = "prompt_completed";
   const previousAutomationId = record.activeAutomationId;
-  const previousBotDeliveryTarget = record.activeBotDeliveryTarget;
+  const previousOffPeakTaskId = record.activeOffPeakTaskId;
   const activeAutomationId = resolvePromptTurnAutomationId(params);
-  const turnToolDisallowlist = buildPromptTurnToolDisallowlist(params, activeAutomationId);
+  const activeOffPeakTaskId = resolvePromptTurnOffPeakTaskId(params);
+  const turnToolDisallowlist = buildPromptTurnToolDisallowlist(
+    params,
+    activeAutomationId,
+    activeOffPeakTaskId,
+  );
   if (activeAutomationId) {
     // 附件输入仍走旧 session/send；automation 派发可能漏传 automationId，
     // 但 inputId 会保留 automation-* runId。这里兜底标记，避免 CronCreate 在绑定 active
     // 会话里递归创建定时任务。
     record.activeAutomationId = activeAutomationId;
   }
-  record.activeBotDeliveryTarget = params.botDeliveryTarget;
+  if (activeOffPeakTaskId) {
+    // 闲时派发轮同型兜底标记，供 offpeak-port 拒绝递归 OffPeakCreate。
+    record.activeOffPeakTaskId = activeOffPeakTaskId;
+  }
   try {
     const admission = await record.app.sendInput(
       {
@@ -2465,7 +2414,14 @@ async function runPromptTurnInBackground(
         browserAmbientContext: params.browserAmbientContext,
         inputId: params.inputId,
         queryId: params.queryId,
-        ...(params.automationId ? { automationId: params.automationId } : {}),
+        ...(params.automationId
+          ? { automationId: params.automationId }
+          : params.offPeakTaskId
+            ? {
+                offPeakTaskId: params.offPeakTaskId,
+                ...(params.offPeakRunType ? { offPeakRunType: params.offPeakRunType } : {}),
+              }
+            : {}),
         // legacy session/send 同样可能复用 active runtime；只做 port 拒绝时模型仍看得到
         // CronCreate，并可能在失败后改调 CronDelete。automation turn 与 cron task 会话后续输入
         // 都直接从本轮 provider 工具面移除。
@@ -2508,9 +2464,7 @@ async function runPromptTurnInBackground(
       });
     }
     record.activeAutomationId = previousAutomationId;
-    // Bug 原因：legacy record 会跨 turn 复用；必须恢复 Bot 地址，避免后续普通 UI turn
-    // 创建的定时任务错误继承上一轮 Bot 会话。
-    record.activeBotDeliveryTarget = previousBotDeliveryTarget;
+    record.activeOffPeakTaskId = previousOffPeakTaskId;
   }
   await afterStateMutation(context, record, mutationReason);
 }
@@ -2518,13 +2472,21 @@ async function runPromptTurnInBackground(
 function buildPromptTurnToolDisallowlist(
   params: {
     automationId?: string;
+    offPeakTaskId?: string;
     inputId?: string;
     toolDenylist?: readonly string[];
   },
   activeAutomationId = params.automationId,
+  activeOffPeakTaskId = params.offPeakTaskId,
 ): readonly string[] | undefined {
   const tools = new Set(params.toolDenylist ?? []);
   if (activeAutomationId) tools.add("CronCreate");
+  // 闲时派发轮隐藏 OffPeakCreate（防递归自我派生）；OffPeakList 只读保留。
+  // 注意 automation 轮不加 OffPeakCreate——cron 轮放行（定时派生闲时任务）。
+  // SendMessage / Workflow 同样隐藏，与 V4 prompt-turn 及 core turn-loop-state 同值。
+  if (activeOffPeakTaskId) {
+    for (const toolName of ["OffPeakCreate", "SendMessage", "Workflow"]) tools.add(toolName);
+  }
   return tools.size > 0 ? [...tools] : undefined;
 }
 
@@ -2539,6 +2501,21 @@ function resolvePromptTurnAutomationId(params: {
   const separatorIndex = inputId.indexOf(":");
   const automationId = separatorIndex >= 0 ? inputId.slice(0, separatorIndex) : inputId;
   return automationId.length > "automation-".length ? automationId : undefined;
+}
+
+function resolvePromptTurnOffPeakTaskId(params: {
+  offPeakTaskId?: string;
+  inputId?: string;
+}): string | undefined {
+  const explicit = params.offPeakTaskId?.trim();
+  if (explicit) return explicit;
+  // 兜底：续跑派发的 inputId 形如 `offpeak-<uuid>:resume:<uuid>`（首段 traceId 无固定前缀，
+  // 主信号必须是显式 offPeakTaskId）。
+  const inputId = params.inputId?.trim();
+  if (!inputId?.startsWith("offpeak-")) return undefined;
+  const separatorIndex = inputId.indexOf(":");
+  const offPeakTaskId = separatorIndex >= 0 ? inputId.slice(0, separatorIndex) : inputId;
+  return offPeakTaskId.length > "offpeak-".length ? offPeakTaskId : undefined;
 }
 
 async function continueGoalAfterChange(
@@ -2737,12 +2714,6 @@ export async function closeSession(context: ZCodeProtocolAgentServerContext, raw
     return { closed: false };
   }
   record.unsubscribe?.();
-  // 会话关闭时 abort 仍在进行的插件 UI 工具调用，登记表不留孤儿。
-  abortMcpUiToolCallsForSession(params.sessionId);
-  // App-Provided Tools：结束本会话全部待执行的页面调用并丢弃登记。
-  clearMcpUiAppToolsForSession(context, params.sessionId);
-  // 清掉本会话全部资源订阅（refcount 归零的 uri 才真正向 server 退订）。
-  await record.app.unsubscribeMcpResourcesForUi?.(`${params.sessionId}|`).catch(() => 0);
   await record.app.close?.();
   // v4 通道：会话关闭同时清 publisher / 订阅调度；重开会话走 snapshot 冷启动。
   // dispose 必须先于注册表删除——gateway 靠 getSessionWorkspaceId
@@ -3243,8 +3214,6 @@ async function requestSessionRuntimePreferences(
       // 增强搜索维持原有默认开启，其他协议/传输错误仍阻止 runtime 创建。
       return {
         askUserQuestionAutoResolutionEnabled: true,
-        // 旧 Host 没有工具搜索设置时按 Off，不伪造 auto。
-        toolSearchMode: "off",
         memoryEnabled: false,
         modelContextBudgetStrategy: DEFAULT_ZCODE_MODEL_CONTEXT_BUDGET_STRATEGY,
         nativeSearchEnhancementsEnabled: true,
@@ -3263,8 +3232,6 @@ async function resolveSessionStartupPreferences(
   if (source.kind === "inherit") {
     const inheritedShellSelection = source.parent.app.runtime.getSessionShellSelection();
     return {
-      additionalDirectories: source.parent.additionalDirectories,
-      toolSearchMode: source.parent.toolSearchMode,
       memoryEnabled: source.parent.memoryEnabled,
       modelContextBudgetStrategy: DEFAULT_ZCODE_MODEL_CONTEXT_BUDGET_STRATEGY,
       nativeSearchEnhancementsEnabled: source.parent.nativeSearchEnhancementsEnabled,
@@ -3283,8 +3250,6 @@ async function resolveSessionStartupPreferences(
     runtimePreferences.askUserQuestionAutoResolutionEnabled,
   );
   return {
-    additionalDirectories: runtimePreferences.additionalDirectories,
-    toolSearchMode: runtimePreferences.toolSearchMode,
     memoryEnabled: runtimePreferences.memoryEnabled,
     modelContextBudgetStrategy: DEFAULT_ZCODE_MODEL_CONTEXT_BUDGET_STRATEGY,
     nativeSearchEnhancementsEnabled: runtimePreferences.nativeSearchEnhancementsEnabled,
@@ -3359,40 +3324,29 @@ async function createRecord(
     env: context.deps.env,
     eventStore,
     resume,
-    // 一次冻结：本次运行不因迟到项目修改改 cwd，也不热更新附加目录。
-    additionalDirectories: params.additionalDirectories ?? startupPreferences.additionalDirectories,
     runtimeConfig: {
       mode: "mode" in params ? params.mode : undefined,
       modelSelection: "model" in params ? toRuntimeModelSelection(initialModel) : undefined,
       parentSessionId,
       taskType,
-      // 动态工作流策略：本次 create/resume 参数优先，缺席时读 Host 同步到进程的 workspace 级
-      // 结论；两者都没有就是 false（fail-closed）。两个字段**必须写出显式布尔**，不能省成
+      // 动态工作流灰度门：与 offPeakPort
+      // 同一套读法——本次 create/resume 参数优先，缺席时读 Host 同步到进程的 workspace 级
+      // 结论；两者都没有就是 false（fail-closed）。这里**必须写出显式布尔**，不能省成
       // undefined：core 把「缺席」定义为「不参与灰度、保留全部工具」（TUI / headless /
       // workflow_child 的语义），受信 Host 创建的会话不能落进那条豁免。
-      ...resolveDynamicWorkflowRuntimeGate(
-        "dynamicWorkflowEnabled" in params
-          ? {
-              dynamicWorkflowEnabled: params.dynamicWorkflowEnabled,
-              ...("dynamicWorkflowMode" in params && params.dynamicWorkflowMode
-                ? { dynamicWorkflowMode: params.dynamicWorkflowMode }
-                : {}),
-            }
-          : {},
-        context.appRuntimePreferences,
-      ),
+      dynamicWorkflowEnabled:
+        ("dynamicWorkflowEnabled" in params && params.dynamicWorkflowEnabled === true) ||
+        context.appRuntimePreferences.dynamicWorkflowEnabled === true,
       // 协议侧的工具允许/拒绝列表是 session 级安全边界，必须进入 runtimeConfig，
       // 不能只依赖 prompt 文本约束，否则内置工具和动态 MCP 工具仍可能越过调用面。
       toolAllowlist: "toolAllowlist" in params ? params.toolAllowlist : undefined,
       toolDisallowlist: "toolDenylist" in params ? params.toolDenylist : undefined,
       nativeSearchEnhancementsEnabled: startupPreferences.nativeSearchEnhancementsEnabled,
-      // 设置只写 App 配置；模式在这里一次性固定进 runtimeConfig，运行期不广播变更。
-      toolSearch: { mode: startupPreferences.toolSearchMode },
       modelContextBudgetStrategy: startupPreferences.modelContextBudgetStrategy,
       // Memory Settings 是现有 CLI features.memory/use 之外的总开关。只在关闭时
       // 写入 override，避免开启值反向覆盖用户已有的 CLI 禁用配置。
       ...(startupPreferences.memoryEnabled ? {} : { memory: { enabled: false } }),
-      // desktop-continuous session/create 由 UI 先解析 ~/.zcodium/.agents 的 enabled MCP，
+      // desktop-continuous session/create 由 UI 先解析 ~/.zcode/.agents 的 enabled MCP，
       // 但 protocol app-server 自己不会读取 UI/main 侧的 MCP store；之前 createRecord 没把
       // params.mcpServers 注入 runtimeConfig，导致日志里 runtimeHasMcpConfig=false，工具永远不启动。
       // MCP 是 runtime 启动期配置，因此必须在 session 创建/恢复边界一次性写入 runtimeConfig.mcp。
@@ -3414,6 +3368,12 @@ async function createRecord(
     // 这里把阻塞交互转换成 server-to-client JSON-RPC request，由 app 通过 response 释放 runtime。
     permissionBroker: createProtocolInteractionBroker(context),
     automationPort: createProtocolAutomationPort(context, () => ownSessionRecord),
+    // 只接入 Host 已开放的工具面；缺省不注入。复用现行异步工厂，
+    // 不恢复旧 deferred ModelAdapter/Registry overlay，也不改变 Session Selection。
+    ...(("offPeakToolEnabled" in params && params.offPeakToolEnabled === true) ||
+    context.appRuntimePreferences.offPeakToolEnabled === true
+      ? { offPeakPort: createProtocolOffPeakPort(context, () => ownSessionRecord) }
+      : {}),
     resolveInitialBashShellSelection: startupPreferences.resolveInitialBashShellSelection,
     // browser-use：agent.browsers.* 经此把命令转成 interaction/browserExecute 反向请求。
     browserControlPort: createProtocolBrowserControlBroker(context),
@@ -3434,14 +3394,13 @@ async function createRecord(
     sessionStore: context.deps.sessionStore,
     traceContext,
     version: context.deps.version,
+    modelIoFullRetentionEnabled: context.appRuntimePreferences.modelIoFullRetentionEnabled,
   });
   const now = Date.now();
   const record: ZCodeProtocolSessionRecord = {
     app,
     createdAt: now,
     eventStore,
-    toolSearchMode: startupPreferences.toolSearchMode,
-    additionalDirectories: params.additionalDirectories ?? startupPreferences.additionalDirectories,
     memoryEnabled: startupPreferences.memoryEnabled,
     modelContextBudgetStrategy: startupPreferences.modelContextBudgetStrategy,
     nativeSearchEnhancementsEnabled: startupPreferences.nativeSearchEnhancementsEnabled,

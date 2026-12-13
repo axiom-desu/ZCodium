@@ -1,6 +1,5 @@
 /* oxlint-disable eslint(max-lines) -- input attachment staging and preview artifact discovery share one immutable snapshot boundary. */
 import { createHash } from "node:crypto";
-import { isWorkflowShareFallbackRow } from "#src/conversation-share/conversationShareWorkflowSnapshot.js";
 
 import {
   buildConversationPreviewArtifactCandidates,
@@ -116,20 +115,15 @@ async function materializeRegisteredArtifacts(options: {
   workspacePath: string;
   maxArtifactBytes: number;
   artifacts: ConversationSharePublicArtifact[];
-  /** 已在内存中的公开字节（内嵌图片/工作流产物）：跳过 workspace 文件读取。 */
-  inlineBytesBySourceRef?: ReadonlyMap<string, Uint8Array>;
   artifactSource: ConversationShareArtifactSource;
 }): Promise<MaterializedShareArtifact[]> {
   const materialized: MaterializedShareArtifact[] = [];
   for (const artifact of options.artifacts) {
-    const inlineBytes = options.inlineBytesBySourceRef?.get(artifact.sourceRef);
-    const { bytes, canonicalPath } = inlineBytes
-      ? { bytes: inlineBytes, canonicalPath: artifact.sourceRef }
-      : await options.artifactSource.read({
-          workspacePath: options.workspacePath,
-          ref: artifact.sourceRef,
-          maxBytes: options.maxArtifactBytes,
-        });
+    const { bytes, canonicalPath } = await options.artifactSource.read({
+      workspacePath: options.workspacePath,
+      ref: artifact.sourceRef,
+      maxBytes: options.maxArtifactBytes,
+    });
     const sha256 = createHash("sha256").update(bytes).digest("hex");
     // Row 在工具完成时记录，用户可能在发布前修改同一路径；必须复验当前字节，
     // 否则 projection/manifest 描述的是旧文件而 multipart 上传的是新文件。
@@ -185,8 +179,7 @@ async function discoverPreviewArtifacts(options: {
   }
   const assistantTextByProductTurnId = new Map<string, string[]>();
   for (const row of options.selectedRows) {
-    if (row.kind !== "assistantText" || !row.productTurnId || isWorkflowShareFallbackRow(row))
-      continue;
+    if (row.kind !== "assistantText" || !row.productTurnId) continue;
     const texts = assistantTextByProductTurnId.get(row.productTurnId) ?? [];
     texts.push(row.text);
     assistantTextByProductTurnId.set(row.productTurnId, texts);
@@ -670,7 +663,6 @@ export async function buildConversationShareArtifactSnapshot(options: {
   input: PublishTextConversationInput;
   selectedRows: ConversationRow[];
   registeredArtifacts: ConversationSharePublicArtifact[];
-  inlineBytesBySourceRef?: ReadonlyMap<string, Uint8Array>;
   capabilities: ConversationShareCapabilities;
   revision: number;
   logEpoch: string;
@@ -693,7 +685,6 @@ export async function buildConversationShareArtifactSnapshot(options: {
     workspacePath: options.input.workspacePath,
     maxArtifactBytes: options.capabilities.max_artifact_bytes,
     artifacts: options.registeredArtifacts,
-    inlineBytesBySourceRef: options.inlineBytesBySourceRef,
     artifactSource: options.artifactSource,
   });
   const discovered = await discoverPreviewArtifacts({

@@ -15,8 +15,7 @@
         "@zcode/core#build",
         "@zcode/adapters#build",
         "@zcode/bootstrap#build",
-        "@zcode/i18n#build",
-        "@zcode/tui#build"
+        "@zcode/i18n#build"
       ],
       "inputs": [
         "$TURBO_DEFAULT$",
@@ -78,11 +77,6 @@
       "outputs": ["dist/**"],
       "cache": true,
       "env": ["ZCODE_ENV", "ZCODE_BUILTIN_PROVIDER_CONFIG_FILE", "NODE_ENV"]
-    },
-    "@zcode/node-repl-host#build": {
-      "dependsOn": ["^build"],
-      "outputs": ["dist/**"],
-      "cache": false
     }
   }
 }

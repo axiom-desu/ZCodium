@@ -26,6 +26,7 @@ export * from "./interfaces/dynamic-workflow-run.port.js";
 export * from "./interfaces/dynamic-workflow-snippet.port.js";
 export * from "./interfaces/model-catalog.port.js";
 export * from "./interfaces/automation.port.js";
+export * from "./interfaces/off-peak.port.js";
 export * from "./interfaces/mcp.port.js";
 
 export * from "./interfaces/runtime-input-presentation.js";
@@ -47,6 +48,9 @@ export * from "./rewind/index.js";
 export * from "./model/index.js";
 export * from "./model/image-media.js";
 export * from "./model/media-policy.js";
+
+// Telemetry
+export * from "./telemetry/index.js";
 
 // Errors
 export * from "./errors/index.js";

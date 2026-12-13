@@ -5,8 +5,11 @@ import {
 import {
   ProviderRegistryService,
   ProviderSettingsFacade,
-  EmptyAccountProviderConfigSource,
+  createFailClosedAccountProviderConfigSnapshot,
+  type AccountProviderConfigSnapshot,
+  type ProviderConfigSnapshot,
   type ProviderSettingsMutationTarget,
+  type ProviderSource,
 } from "@zcode/provider";
 import {
   createProviderConfigRuntime,
@@ -21,19 +24,39 @@ import {
   type ModelSelectionConfiguredDefaultSource,
   type ProviderSettingsConnectivityTester,
 } from "./providerFacadeServices.js";
-import type { ProviderModelCatalogLister } from "./providerModelCatalog.js";
 
 export interface ProviderRuntimeOptions extends ProviderConfigRuntimeOptions {
+  readonly accountSource?: RefreshableProviderSource<AccountProviderConfigSnapshot>;
   readonly testConnectivity?: ProviderSettingsConnectivityTester;
-  readonly modelCatalog?: ProviderModelCatalogLister;
 }
 
 export interface ProviderRuntimeDependencies {
   readonly configRuntime: ProviderConfigRuntime;
+  readonly accountSource?: RefreshableProviderSource<AccountProviderConfigSnapshot>;
+  readonly disposeAccountSource?: () => void;
   readonly testConnectivity?: ProviderSettingsConnectivityTester;
-  readonly modelCatalog?: ProviderModelCatalogLister;
   readonly modelSelectionConfiguredDefaultSource?: ModelSelectionConfiguredDefaultSource;
   readonly disposeModelSelectionConfiguredDefaultSource?: () => void;
+}
+
+interface RefreshableProviderSource<TSnapshot> extends ProviderSource<TSnapshot> {
+  refresh?(reason: string): Promise<TSnapshot>;
+}
+
+/**
+ * 普通 API Provider 可以在账号能力尚未装配时独立运行。
+ * Account Provider 由当前 Built-in revision 对齐的 access.entitled=false Overlay 显式 fail-closed。
+ */
+export class EmptyAccountProviderConfigSource implements ProviderSource<AccountProviderConfigSnapshot> {
+  constructor(readonly configSource: ProviderSource<ProviderConfigSnapshot>) {}
+
+  async read(): Promise<AccountProviderConfigSnapshot> {
+    return createFailClosedAccountProviderConfigSnapshot(await this.configSource.read());
+  }
+
+  onDidChange(): () => void {
+    return () => {};
+  }
 }
 
 /** 组装一个进程内共享的 Provider Config、Registry 与 Facade。 */
@@ -43,6 +66,8 @@ export class ProviderRuntime {
   readonly providerSettings: IProviderSettingsService;
   readonly modelSelection: IModelSelectionService;
   readonly #configRuntime: ProviderConfigRuntime;
+  readonly #disposeAccountSource?: () => void;
+  readonly #disposeBuiltinRecovery: () => void;
   readonly #modelSelectionRuntime: IModelSelectionService & { dispose(): void };
   readonly #disposeModelSelectionConfiguredDefaultSource?: () => void;
   #startPromise: ReturnType<ProviderRegistryService["start"]> | null = null;
@@ -50,22 +75,36 @@ export class ProviderRuntime {
 
   constructor(dependencies: ProviderRuntimeDependencies) {
     this.#configRuntime = dependencies.configRuntime;
+    this.#disposeAccountSource = dependencies.disposeAccountSource;
     this.#disposeModelSelectionConfiguredDefaultSource =
       dependencies.disposeModelSelectionConfiguredDefaultSource;
     this.configService = this.#configRuntime.configService;
-    const accountSource = new EmptyAccountProviderConfigSource(this.configService);
+    const accountSource: RefreshableProviderSource<AccountProviderConfigSnapshot> =
+      dependencies.accountSource ?? new EmptyAccountProviderConfigSource(this.configService);
+    this.#disposeBuiltinRecovery = this.#configRuntime.onDidCheckZCodeBuiltin(async () => {
+      const [config, account] = await Promise.all([
+        this.configService.read(),
+        accountSource.read(),
+      ]);
+      if (!this.#disposed && config.zcodeBuiltinRevision !== account.basedOnZCodeBuiltinRevision) {
+        await accountSource.refresh?.("builtin-account-recovery");
+      }
+    });
     this.registryService = new ProviderRegistryService({
       configSource: this.configService,
       accountSource,
     });
-    const mutations = createSettingsMutationTarget(this.#configRuntime, this.registryService);
+    const mutations = createSettingsMutationTarget(
+      this.#configRuntime,
+      this.registryService,
+      accountSource,
+    );
     const ensureReady = () => this.start();
     const settingsFacade = new ProviderSettingsFacade(this.registryService, mutations);
     this.providerSettings = createProviderSettingsService(
       settingsFacade,
       ensureReady,
       dependencies.testConnectivity,
-      dependencies.modelCatalog,
     );
     this.#modelSelectionRuntime = createModelSelectionService(
       createNodeModelSelectionFacade(this.registryService),
@@ -89,8 +128,10 @@ export class ProviderRuntime {
   dispose(): void {
     if (this.#disposed) return;
     this.#disposed = true;
+    this.#disposeBuiltinRecovery();
     this.#modelSelectionRuntime.dispose();
     this.registryService.dispose();
+    this.#disposeAccountSource?.();
     this.#disposeModelSelectionConfiguredDefaultSource?.();
     this.#configRuntime.dispose();
   }
@@ -99,6 +140,7 @@ export class ProviderRuntime {
 function createSettingsMutationTarget(
   configRuntime: ProviderConfigRuntime,
   registryService: ProviderRegistryService,
+  accountSource: RefreshableProviderSource<AccountProviderConfigSnapshot>,
 ): ProviderSettingsMutationTarget {
   const configService = configRuntime.configService;
   return {
@@ -136,20 +178,31 @@ function createSettingsMutationTarget(
         membership,
       ),
     refresh: (reason) => registryService.refresh(reason),
-    refreshSources: (reason) => registryService.refresh(reason),
+    refreshSources: async (reason) => {
+      const sourceResults = await Promise.allSettled([
+        configRuntime.refreshZCodeBuiltin({ force: true }),
+        accountSource.refresh?.(reason) ?? Promise.resolve(),
+      ]);
+      const snapshot = await registryService.refresh(reason);
+      const failed = sourceResults.find(
+        (result): result is PromiseRejectedResult => result.status === "rejected",
+      );
+      if (failed) throw failed.reason;
+      return snapshot;
+    },
   };
 }
 
 export function createProviderRuntime(options: ProviderRuntimeOptions): ProviderRuntime {
-  const { testConnectivity, modelCatalog, ...configRuntimeOptions } = options;
+  const { accountSource, testConnectivity, ...configRuntimeOptions } = options;
   const configRuntime = createProviderConfigRuntime(configRuntimeOptions);
   const modelSelectionConfiguredDefaultSource = new NodeModelSelectionConfigRepository({
     personalRepository: configRuntime.personalRepository,
   });
   return createProviderRuntimeFromConfigRuntime({
     configRuntime,
+    accountSource,
     testConnectivity,
-    modelCatalog,
     modelSelectionConfiguredDefaultSource,
     disposeModelSelectionConfiguredDefaultSource: () =>
       modelSelectionConfiguredDefaultSource.dispose(),

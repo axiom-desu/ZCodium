@@ -1,31 +1,45 @@
-import { TurnMachineImpl } from "../deps.js";
+import { createPartId, traceContextToLogContext, TurnMachineImpl } from "../deps.js";
 import type {
   MessageId,
+  ModelToolCall,
   ToolCallId,
   TraceContext,
   ToolCall,
   ToolExecutionResult,
-  ToolSearchExecutionContext,
 } from "../deps.js";
 import {
+  createStreamRecoveryAnchorId,
+  emitStreamRecoveryAnchor,
   emitStreamingToolLedgerUpdate,
+  isErrorForToolResult,
+  isTurnCancellationError,
   modelContentForToolResult,
   stringifyToolResultOutput,
+  toRecordInput,
 } from "../helpers/index.js";
+import { persistToolResultMediaAttachments } from "../helpers/tool-result-media-persistence.js";
 import type { RuntimeModelTextResult, StreamedToolExecutionResult } from "../types.js";
 import type { AgentRuntimeInternal } from "../internal.js";
-import { projectToolNameForNonEmptyBoundary } from "./tool-part-persistence.js";
+import { emitSyntheticStreamedToolError } from "./streaming-tool-synthetic-result.js";
+import {
+  persistPendingToolPart,
+  projectToolNameForNonEmptyBoundary,
+} from "./tool-part-persistence.js";
 import { persistToolModelStepFinish } from "./turn-step-finish.js";
-import { mcpToolPartMetadata } from "./tool-part-metadata.js";
+import { completedToolPartMetadata, mcpToolPartMetadata } from "./tool-part-metadata.js";
 import { drainInlineGuideForNextRequest } from "./turn-guide-drain.js";
 import { handleToolCallAnomalyWarnings } from "./turn-tool-warnings.js";
 import { emitNestedModelUsageEvents } from "./turn-nested-model-usage.js";
 import type { RegularTurnLoopState } from "./turn-loop-state.js";
-import { isAutomationMutationRestrictedTurn, recordCompletedToolBatch } from "./turn-loop-state.js";
+import {
+  isAutomationMutationRestrictedTurn,
+  isOffPeakCreateRestrictedTurn,
+  recordCompletedToolBatch,
+} from "./turn-loop-state.js";
+import { recordToolUsageFromResult } from "./turn-tool-usage.js";
 import { recordBrowserTurnToolResult } from "../../repl/browser-turn-state.js";
-import type { ToolCallInput } from "../../agent/message-history.js";
-import { persistDeclaredToolParts, type ToolPartHandle } from "./turn-tools-declaration.js";
-import { settleToolResults } from "./turn-tools-settlement.js";
+import { createRuntimeToolResultEntry } from "../../agent/message-history.js";
+import { commitTurnRequestEntries } from "./turn-output-token-continuation.js";
 export async function executeToolCallsForModelStep(
   this: AgentRuntimeInternal,
   state: RegularTurnLoopState,
@@ -35,33 +49,95 @@ export async function executeToolCallsForModelStep(
     modelTraceContext: TraceContext;
     result: RuntimeModelTextResult;
     streamedToolResults?: StreamedToolExecutionResult[];
-    toolCalls: ToolCallInput[];
-    toolSearch?: ToolSearchExecutionContext;
+    toolCalls: ModelToolCall[];
   },
 ): Promise<"continue" | "break"> {
   const model = state.model;
   if (!model) {
     throw new Error("Model-backed tool execution requires the loop Model");
   }
+  const modelSelection = { providerId: model.providerId, modelId: model.modelId };
   const coreToolCalls: ToolCall[] = options.toolCalls.map((tc) => ({
     id: tc.id as ToolCallId,
     // Model step admission 已完成类型/ID 校验；这里保留可恢复的原始空白名称，
     // 让 executor 强制走 registry miss，而不是把 storage 占位值当成真实工具。
     name: tc.name,
     input: tc.input,
-    ...(tc.modelCallWrapper ? { modelCallWrapper: tc.modelCallWrapper } : {}),
   }));
   const streamedResultsById = new Map(
     (options.streamedToolResults ?? []).map((entry) => [entry.toolCallId, entry]),
   );
   const toolCallById = new Map(coreToolCalls.map((toolCall) => [toolCall.id, toolCall]));
-  const toolParts = new Map<string, ToolPartHandle>();
-  await persistDeclaredToolParts.call(this, state, options, {
-    coreToolCalls,
-    model,
-    streamedResultsById,
-    toolParts,
-  });
+  const toolParts = new Map<
+    string,
+    {
+      partID: ReturnType<typeof createPartId>;
+      declarationIndex: number;
+      input: Record<string, unknown>;
+      startedAt: number;
+    }
+  >();
+  for (const [declarationIndex, toolCall] of coreToolCalls.entries()) {
+    const streamed = streamedResultsById.get(toolCall.id as ToolCallId);
+    if (streamed) {
+      toolParts.set(toolCall.id, {
+        declarationIndex,
+        partID: streamed.partID,
+        input: streamed.input,
+        startedAt: streamed.result.startedAt.getTime(),
+      });
+      if (streamed.ledgerRecorded === false) {
+        await persistPendingToolPart(this, {
+          assistantMessageId: options.assistantMessageId,
+          declarationIndex,
+          input: streamed.input,
+          partID: streamed.partID,
+          toolCall,
+          traceContext: options.modelTraceContext,
+          model,
+          metadata: mcpToolPartMetadata(this.registry.getMetadata(toolCall.name)?.mcpPresentation),
+        });
+        await emitStreamingToolLedgerUpdate(this, state.events, options.modelTraceContext, {
+          assistantMessageId: options.assistantMessageId,
+          toolCall,
+          status: "tool_call_closed",
+          executionTiming: "during_stream",
+          input: streamed.input,
+        });
+        await emitSyntheticStreamedToolError(
+          this,
+          state.events,
+          options.modelTraceContext,
+          streamed.result,
+        );
+      }
+      continue;
+    }
+    const partID = createPartId();
+    const normalizedInput = toRecordInput(toolCall.input);
+    toolParts.set(toolCall.id, {
+      declarationIndex,
+      partID,
+      input: normalizedInput,
+      startedAt: Date.now(),
+    });
+    await persistPendingToolPart(this, {
+      assistantMessageId: options.assistantMessageId,
+      declarationIndex,
+      input: normalizedInput,
+      partID,
+      toolCall,
+      traceContext: options.modelTraceContext,
+      model,
+      metadata: mcpToolPartMetadata(this.registry.getMetadata(toolCall.name)?.mcpPresentation),
+    });
+    await emitStreamingToolLedgerUpdate(this, state.events, options.modelTraceContext, {
+      assistantMessageId: options.assistantMessageId,
+      toolCall,
+      status: "tool_call_closed",
+      input: normalizedInput,
+    });
+  }
 
   // assistant tool_use 已经进入 history 后，Stop 不能在 tool result
   // 创建前直接抛出。继续把 aborted signal 交给 executor，由现有取消路径为
@@ -103,11 +179,11 @@ export async function executeToolCallsForModelStep(
     });
     const execution = await this.executeTools(pendingToolCalls, pendingSchedule, {
       automationTurn: isAutomationMutationRestrictedTurn(state),
+      offPeakTurn: isOffPeakCreateRestrictedTurn(state),
       signal: state.turnAbortSignal,
       traceContext: options.modelTraceContext,
       subagentModelOverride: state.subagentModelOverride,
       model: state.model,
-      toolSearch: options.toolSearch,
       onBatchStart: async (toolCallIds) => {
         // 已取消的 batch 仍由 executor 返回 cancelled results，但不能把从未进入
         // handler 的 tool parts 误标记为 running。
@@ -128,12 +204,7 @@ export async function executeToolCallsForModelStep(
               callID: toolCall.id,
               declarationIndex: persisted.declarationIndex,
               tool: projectedToolName.toolName,
-              metadata: {
-                ...projectedToolName.metadata,
-                ...(toolCall.modelCallWrapper
-                  ? { modelCallWrapper: toolCall.modelCallWrapper }
-                  : {}),
-              },
+              metadata: projectedToolName.metadata,
               state: {
                 status: "running",
                 input: persisted.input,
@@ -206,14 +277,145 @@ export async function executeToolCallsForModelStep(
   });
 
   this.logger?.debug("Injecting tool results", { resultCount: results.length });
-  const deferredCheckpointCancellation = await settleToolResults.call(this, state, {
-    assistantMessageId: options.assistantMessageId,
-    modelTraceContext: options.modelTraceContext,
-    results,
-    streamedResultsById,
-    toolCallById,
-    toolParts,
-  });
+  let deferredCheckpointCancellation: unknown;
+  for (const result of results) {
+    await recordToolUsageFromResult(this, result, options.modelTraceContext);
+    const content = stringifyToolResultOutput(result);
+    const isError = isErrorForToolResult(result);
+    const projectedResultToolName = projectToolNameForNonEmptyBoundary(result.toolName);
+    const persisted = toolParts.get(result.toolCallId);
+    if (persisted) {
+      const mediaPersistence = result.success
+        ? await persistToolResultMediaAttachments({
+            artifactStore: this.artifactStore,
+            assistantMessageId: options.assistantMessageId,
+            content: modelContentForToolResult(result),
+            sessionId: this.sessionId,
+            sessionStore: this.sessionStore,
+            signal: state.turnAbortSignal,
+            toolCallId: result.toolCallId,
+            toolName: result.toolName,
+            traceContext: options.modelTraceContext,
+            turnId: state.turnId,
+          })
+        : undefined;
+      await this.persistPart(
+        {
+          id: persisted.partID,
+          sessionID: this.sessionId,
+          messageID: options.assistantMessageId,
+          type: "tool",
+          callID: result.toolCallId,
+          declarationIndex: persisted.declarationIndex,
+          tool: projectedResultToolName.toolName,
+          metadata: projectedResultToolName.metadata,
+          state: result.success
+            ? {
+                status: "completed",
+                input: persisted.input,
+                output: content,
+                title: projectedResultToolName.toolName,
+                metadata: {
+                  ...completedToolPartMetadata(result),
+                  ...(mediaPersistence
+                    ? { modelContentLayout: mediaPersistence.modelContentLayout }
+                    : {}),
+                },
+                time: {
+                  start: result.startedAt.getTime(),
+                  end: result.completedAt.getTime(),
+                },
+                ...(mediaPersistence ? { attachments: mediaPersistence.attachments } : {}),
+              }
+            : {
+                status: "error",
+                input: persisted.input,
+                error: result.error?.message ?? content,
+                // state.error 面向 UI / 日志，可能比模型实际收到的
+                // modelContent 更笼统；仅附加保存 string 内容供冷恢复精确重放。
+                metadata: {
+                  ...mcpToolPartMetadata(
+                    this.registry.getMetadata(result.toolName)?.mcpPresentation,
+                  ),
+                  ...(typeof result.modelContent === "string"
+                    ? { modelContent: result.modelContent }
+                    : {}),
+                },
+                time: {
+                  start: result.startedAt.getTime(),
+                  end: result.completedAt.getTime(),
+                },
+              },
+        },
+        options.modelTraceContext,
+      );
+    }
+    this.logger?.debug("addToolResult", {
+      toolCallId: result.toolCallId,
+      toolName: result.toolName,
+      success: result.success,
+      contentLength: content.length,
+    });
+    commitTurnRequestEntries(this, state.turnRequestState, [
+      createRuntimeToolResultEntry(
+        result.toolCallId,
+        result.toolName,
+        modelContentForToolResult(result),
+        isError,
+      ),
+    ]);
+    try {
+      // checkpoint 是 tool result 闭合后的附加操作。Stop 若在这里
+      // 触发，必须先继续提交所有 sibling tool results，不能提前进入 reminder flush。
+      await this.emitFileMutationCheckpoint({
+        abortSignal: state.turnAbortSignal,
+        events: state.events,
+        messageId: state.userMessageId,
+        result,
+        toolMessageId: options.assistantMessageId,
+        traceContext: options.modelTraceContext,
+      });
+    } catch (error) {
+      if (!isTurnCancellationError(error, state.turnAbortSignal)) throw error;
+      deferredCheckpointCancellation ??= error;
+      continue;
+    }
+    const toolCall = toolCallById.get(result.toolCallId as ToolCallId);
+    if (toolCall) {
+      const resultPartId = persisted?.partID;
+      const recoveryAnchorId = createStreamRecoveryAnchorId(
+        options.assistantMessageId,
+        result.toolCallId as ToolCallId,
+      );
+      await emitStreamRecoveryAnchor(this, state.events, options.modelTraceContext, {
+        assistantMessageId: options.assistantMessageId,
+        toolCallId: result.toolCallId as ToolCallId,
+        toolName: projectedResultToolName.toolName,
+        success: result.success,
+        resultPartId,
+        committedAt: result.completedAt,
+      });
+      await emitStreamingToolLedgerUpdate(this, state.events, options.modelTraceContext, {
+        assistantMessageId: options.assistantMessageId,
+        toolCall,
+        status: "tool_result_committed",
+        executionTiming: streamedResultsById.has(result.toolCallId as ToolCallId)
+          ? "during_stream"
+          : "end_of_stream",
+        input: persisted?.input,
+        startedAt: result.startedAt,
+        committedAt: result.completedAt,
+        resultPartId,
+        recoveryAnchorId,
+      });
+    }
+    await enqueueFollowUpUserInputFromToolResult.call(
+      this,
+      state,
+      result,
+      options.modelTraceContext,
+    );
+  }
 
   if (deferredCheckpointCancellation) {
     throw deferredCheckpointCancellation;
@@ -273,4 +475,53 @@ export async function executeToolCallsForModelStep(
     reactiveCompactAttemptedInCurrentModelStep: state.reactiveCompactAttemptedInCurrentModelStep,
   });
   return "continue";
+}
+
+async function enqueueFollowUpUserInputFromToolResult(
+  this: AgentRuntimeInternal,
+  state: RegularTurnLoopState,
+  result: ToolExecutionResult,
+  traceContext: TraceContext,
+): Promise<void> {
+  const followUp = result.followUpUserInput;
+  if (!followUp) return;
+
+  const input = followUp.input.trim();
+  if (!input) return;
+
+  const steerResult = await this.steerTurn({
+    delivery: "guide",
+    expectedTurnId: state.activeTurn?.turnId,
+    input,
+    source: followUp.reasonSource,
+    traceContext,
+  });
+
+  if (steerResult.kind === "queued") {
+    this.logger?.debug("Queued follow-up user input from tool result", {
+      ...traceContextToLogContext(traceContext),
+      event: "tool.follow_up_user_input.queued",
+      module: "core.runtime",
+      pendingInputId: steerResult.pendingInputId,
+      reasonSource: followUp.reasonSource,
+      status: "waiting",
+      toolCallId: result.toolCallId,
+      toolName: result.toolName,
+    });
+    return;
+  }
+
+  // ExitPlanMode 审批反馈必须升级成真实 user message；
+  // 如果这里被拒绝，说明 active turn 状态异常或输入超过 steer 限制，不能静默吞掉。
+  this.logger?.warn("Failed to queue follow-up user input from tool result", {
+    ...traceContextToLogContext(traceContext),
+    activeTurnId: steerResult.activeTurnId,
+    event: "tool.follow_up_user_input.rejected",
+    module: "core.runtime",
+    reason: steerResult.reason,
+    reasonSource: followUp.reasonSource,
+    status: "failed",
+    toolCallId: result.toolCallId,
+    toolName: result.toolName,
+  });
 }

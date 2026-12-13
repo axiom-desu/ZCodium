@@ -5,7 +5,7 @@ export type ZCodeAgentPresentationSurface = "desktop";
 interface ZCodeAgentPresentationHostFacts {
   runtimeSurface?: "desktop_local_host" | "remote_workspace_host";
   serviceAuthorityMode?: ServiceAuthorityMode;
-  /** 本地呈现规则开关；未提供时根据可信 Host 装配事实决定。 */
+  /** Main 已完成服务端单功能灰度裁决；未提供时保持历史 Host 装配语义。 */
   desktopContextPromptEnabled?: boolean;
 }
 

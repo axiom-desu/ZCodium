@@ -1,5 +1,3 @@
-import { safeLogArgs } from "@zcode/shared";
-import { createRemoteDiagnosticConsumer } from "./diagnosticStream.js";
 import { SocketProtocol, ChannelClient } from "@zcode/rpc";
 import type { IServiceAccessor } from "@zcode/services";
 import { RemoteServiceAccess } from "@zcode/client";
@@ -167,7 +165,7 @@ async function connectRemoteUnchecked(
   const clientId = options?.clientId ?? `desktop-${Date.now()}`;
 
   const log = (...args: unknown[]) =>
-    console.log(...safeLogArgs([formatLogPrefix("connectRemote", process.pid), ...args]));
+    console.log(formatLogPrefix("connectRemote", process.pid), ...args);
 
   // 1. Detect remote environment
   log("detecting remote env...");
@@ -197,12 +195,11 @@ async function connectRemoteUnchecked(
   log("remote server exec started");
 
   // Forward stderr for debugging
-  stream.stderr.on(
-    "data",
-    createRemoteDiagnosticConsumer((args) => {
-      console.log("[remote diagnostic]", ...args);
-    }),
-  );
+  stream.stderr.on("data", (chunk: Buffer) => {
+    // 远端 zcode-server 的服务日志走 stderr，直接写 host stderr 时可能被结构化日志中继吞掉。
+    // 这里转成 host 的 console 日志，让 remote sqlite 初始化/锁冲突日志能稳定出现在连接日志面板和启动终端。
+    console.log(`[remote] ${chunk.toString().trimEnd()}`);
+  });
 
   // 4. Handshake
   log("performing handshake...");
@@ -220,10 +217,7 @@ async function connectRemoteUnchecked(
   const socket = wrapStdioStream(stream);
   const protocol = new SocketProtocol(socket);
   const client = new ChannelClient(protocol);
-  const services = new RemoteServiceAccess(client, {
-    // 旧 server 不声明 virtualProjects：不创建代理，调用方走显式 legacy 单 root 只读适配。
-    virtualProjects: hello.capabilities?.virtualProjects === true,
-  });
+  const services = new RemoteServiceAccess(client);
   let hasReportedRemoteClose = false;
   let hasStreamClosed = false;
   let resolveStreamClosed!: () => void;
@@ -368,7 +362,7 @@ function buildRemoteServerCommand(
 ): string {
   const envParts = [
     `${SERVICE_AUTHORITY_MODE_ENV}="desktop-attached-remote"`,
-    'ZCODE_SERVER_RUNTIME_ROOT="$HOME/.zcodium/server"',
+    'ZCODE_SERVER_RUNTIME_ROOT="$HOME/.zcode/server"',
   ];
   for (const [key, value] of Object.entries(
     pickRemoteRuntimeEnv(options?.remoteRuntimeEnv ?? {}),
@@ -394,5 +388,5 @@ function buildRemoteServerCommand(
       );
     }
   }
-  return `${envParts.join(" ")} ~/.zcodium/server/node ~/.zcodium/server/zcode-server.cjs`;
+  return `${envParts.join(" ")} ~/.zcode/server/node ~/.zcode/server/zcode-server.cjs`;
 }

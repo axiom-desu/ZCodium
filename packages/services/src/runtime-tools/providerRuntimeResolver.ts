@@ -1,8 +1,7 @@
 import { existsSync } from "node:fs";
 import { homedir } from "node:os";
 import { resolve as resolvePath } from "node:path";
-import { ZCODE_AGENT_RUNTIME, ZCODE_USER_DATA_DIR_NAME } from "@zcode/shared";
-import { isEffectiveDevelopmentNodeEnv } from "./nodeEnv.js";
+import { ZCODE_AGENT_RUNTIME } from "@zcode/shared";
 
 const packagedResourcesPath =
   typeof (process as NodeJS.Process & { resourcesPath?: string }).resourcesPath === "string"
@@ -60,7 +59,7 @@ export function findZCodeAgentRuntimeBinary(): string | null {
 
   const candidates = [
     packagedResourcesPath ? resolvePath(packagedResourcesPath, ...resourceSegments) : null,
-    resolvePath(homedir(), ZCODE_USER_DATA_DIR_NAME, "server", "agents", ...resourceSegments),
+    resolvePath(homedir(), ".zcode", "server", "agents", ...resourceSegments),
     ...platformScopedRoots.map((root) =>
       root ? resolvePath(root, runtime.bundledResourceDir, ...entrySegments) : null,
     ),
@@ -88,74 +87,11 @@ export function findZCodeAgentRuntimeNodeBundle(): string | null {
 
   const candidates = [
     packagedResourcesPath ? resolvePath(packagedResourcesPath, ...resourceSegments) : null,
-    resolvePath(homedir(), ZCODE_USER_DATA_DIR_NAME, "server", "agents", ...resourceSegments),
+    resolvePath(homedir(), ".zcode", "server", "agents", ...resourceSegments),
     ...platformScopedRoots.map((root) =>
       root ? resolvePath(root, runtime.bundledResourceDir, ...entrySegments) : null,
     ),
     ...legacyRoots.map((root) => (root ? resolvePath(root, ...resourceSegments) : null)),
   ];
   return resolveExistingPath(candidates);
-}
-
-/** Rust CLI runtime 的随包目录名（resources/rust，由 prepare:cli-rust 生成）。 */
-const CLI_RUST_RESOURCE_DIR = "rust";
-const CLI_RUST_BINARY_BASE = "zcode-cli-rust";
-
-/**
- * 查找随包分发的 Rust CLI runtime 可执行文件（resources/rust/zcode-cli-rust）。
- *
- * 候选目录与 findZCodeAgentRuntimeNodeBundle 平行，便于 dev 与打包态共用一套解析，
- * 打包态优先 `process.resourcesPath/rust`。这里只负责「随包/stage 资源」，开发态从
- * Cargo `target` 发现走 findDevZCodeCliRustBinary，且仅由显式 runtime selector 调用。
- * 不设 env 覆盖：显式覆盖走 ZCODE_AGENT_SERVER_COMMAND，那条路在解析链更前面。
- */
-export function findZCodeCliRustBinary(): string | null {
-  const binaryName =
-    process.platform === "win32" ? `${CLI_RUST_BINARY_BASE}.exe` : CLI_RUST_BINARY_BASE;
-  const resourceSegments = [CLI_RUST_RESOURCE_DIR, binaryName];
-  const moduleDir: string | undefined = import.meta.dirname;
-  const platformScopedRoots = resolvePlatformScopedBundledAgentRoots(moduleDir);
-  const legacyRoots = resolveLegacyBundledResourceRoots(moduleDir);
-
-  const candidates = [
-    packagedResourcesPath ? resolvePath(packagedResourcesPath, ...resourceSegments) : null,
-    ...platformScopedRoots.map((root) => (root ? resolvePath(root, ...resourceSegments) : null)),
-    ...legacyRoots.map((root) => (root ? resolvePath(root, ...resourceSegments) : null)),
-  ];
-  return resolveExistingPath(candidates);
-}
-
-/** 从本文件位置（src/runtime-tools 或 dist/runtime-tools）上溯到仓库根。 */
-function resolveRepoRootFromModuleDir(): string | null {
-  const moduleDir: string | undefined = import.meta.dirname;
-  if (!moduleDir) {
-    return null;
-  }
-  return resolvePath(moduleDir, "..", "..", "..", "..");
-}
-
-/**
- * 开发态从仓库锚点发现 Cargo 构建产物：target/debug 优先，缺失时后备 target/release。
- *
- * Bug 背景：旧解析链只看 `process.cwd()`，既找不到本仓未 stage 的 Cargo 产物，
- * 又可能把任意 cwd 下的同名程序当成 runtime。这里固定从仓库锚点（import.meta.dirname
- * 上溯）定位 `apps/zcode-cli-rust/target`，不按 cwd 匹配。
- *
- * 该入口只在显式 `ZCODE_AGENT_SERVER_RUNTIME=zcode-cli-rust` 分支被调用，
- * 且 production/测试默认关闭，避免把 checkout 的调试产物带进打包结果。
- */
-export function findDevZCodeCliRustBinary(repoRoot?: string): string | null {
-  if (!isEffectiveDevelopmentNodeEnv()) {
-    return null;
-  }
-  const root = repoRoot ?? resolveRepoRootFromModuleDir();
-  if (!root) {
-    return null;
-  }
-  const binaryName =
-    process.platform === "win32" ? `${CLI_RUST_BINARY_BASE}.exe` : CLI_RUST_BINARY_BASE;
-  return resolveExistingPath([
-    resolvePath(root, "apps", "zcode-cli-rust", "target", "debug", binaryName),
-    resolvePath(root, "apps", "zcode-cli-rust", "target", "release", binaryName),
-  ]);
 }

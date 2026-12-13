@@ -1,4 +1,3 @@
-import { PluginUiWorkspaceProvider } from "@/plugin-ui/index.js";
 /* eslint-disable max-lines -- App 当前集中编排 workspace 级状态、导航、Git 派生数据和 shell wiring；已将新增 side pane memory 桥接抽出，剩余拆分需要按 shell 边界单独重构。 */
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useShallow } from "zustand/react/shallow";
@@ -27,8 +26,6 @@ import { resolveWorkspaceSwitchDraftProvider } from "@/lib/workspaceDraftProvide
 import { useTestActions } from "@/test-actions.js";
 import type { TestActions } from "@/test-actions.js";
 import { useShortcutCommandLabel } from "@/shortcuts/useShortcutBindings.js";
-import { useSidePaneFullView } from "@/side-pane-full-view/index.js";
-import { useWorkbenchPaneCount } from "@/app-shell/useWorkbenchPaneCount.js";
 import type { TaskFindDialogProps } from "@/quickpick/TaskFindDialog.js";
 import {
   changeTaskFindSelection,
@@ -37,6 +34,8 @@ import {
 } from "@/quickpick/taskFindNavigationState.js";
 import { createQuickPickCommands } from "@/quickpick/quickPickCommands.js";
 import { CommandCenterDialog } from "@/command-center/CommandCenterDialog.js";
+import { FeedbackHost } from "@/feedback/FeedbackHost.js";
+import { useFeedbackStore } from "@/feedback/feedbackStore.js";
 import {
   resolveQuickPickConversationNavigation,
   selectQuickPickConversationTaskIds,
@@ -48,7 +47,7 @@ import {
 } from "@/lib/settingsNavigation.js";
 import { runWorkspaceVisibleCommand } from "@/lib/workspaceVisibleCommand.js";
 import { ZCODE_PRODUCT_DOCS_URL } from "@/lib/productDocs.js";
-const appLogoUrl = new URL("../../../public/logo/icons/512x512.png", import.meta.url).href;
+import appLogoUrl from "@/assets/provider-icons/logo-zai.svg";
 import { resolveTheme } from "@/useTheme.js";
 import { WorkspaceShellLayout } from "@/app-shell/WorkspaceShellLayout.js";
 import { useAppChromeState } from "@/app-shell/useAppChromeState.js";
@@ -64,6 +63,7 @@ import { useTaskSidePaneMemoryBridge } from "@/app-shell/useTaskSidePaneMemoryBr
 import { resolveAppWorkspaceRpcTarget } from "@/app-shell/workspaceRpcTarget.js";
 import { useWorkspaceServicesResolution } from "@/hooks/useWorkspaceServices.js";
 import { useWorkspaceTerminalTaskNotifications } from "@/hooks/useTaskNotifications.js";
+import { useOffPeakTaskNotifications } from "@/hooks/useOffPeakTaskNotifications.js";
 import type { AppProps, WorkspaceMainView } from "@/app-shell/types.js";
 import type {
   ChatSearchResultHighlightRequest,
@@ -90,10 +90,14 @@ const EMPTY_REMOTE_WORKSPACE_SESSIONS: NonNullable<AppProps["remoteWorkspaceSess
 
 export function App({
   services,
+  baseFeedbackService,
   onConnectRemote,
   onSelectRemoteProject,
   onCancelRemoteProject,
   onReconnectRemoteWorkspace,
+  onLogout,
+  onLogin,
+  user,
   reconnectingRemoteWorkspaceKeys,
   remoteWorkspaceErrorByWorkspaceKey,
   reconnectingRemoteWorkspaceLogsByWorkspaceKey = EMPTY_RECONNECTING_REMOTE_WORKSPACE_LOGS_BY_WORKSPACE_KEY,
@@ -126,18 +130,22 @@ export function App({
   const goForwardShortcutLabel = useShortcutCommandLabel("navigateForward");
   const toggleTerminalShortcutLabel = useShortcutCommandLabel("toggleTerminal");
   const toggleSidePaneShortcutLabel = useShortcutCommandLabel("toggleSidePane");
-  const toggleSidePaneFullViewShortcutLabel = useShortcutCommandLabel("toggleSidePaneFullView");
   const openWorkspaceShortcutLabel = useShortcutCommandLabel("openWorkspace");
   const isLinuxDesktop = Boolean(isDesktop && !isMacDesktop && !isWindowsDesktop);
   const supportsEmbeddedBrowser = explicitSupportsEmbeddedBrowser ?? Boolean(isDesktop);
   const { intl, locale, setLocale } = useZCodeIntl();
   const isOfficeMode = useIsOfficeMode();
   const platform = usePlatform();
-  // 每窗口一个内存采样器，经门控后仅写本地诊断日志。
+  // 进程内存本地诊断日志：每窗口一个 60s 采样器，
+  // 经门控后写桌面主日志；Web 端无日志桥时为 no-op。同一次读数还经 preload 桥把 heap 送 main 的
+  // renderer_main 资源事件，无桥时同样 no-op。
+  const reportRendererHeapSample = platform.reportRendererHeapSample;
   useEffect(() => {
-    const memoryDiagnosticsLogger = startMemoryDiagnosticsLogger();
+    const memoryDiagnosticsLogger = startMemoryDiagnosticsLogger({
+      reportHeapSample: reportRendererHeapSample,
+    });
     return () => memoryDiagnosticsLogger.stop();
-  }, []);
+  }, [reportRendererHeapSample]);
   const activeWorkspaceRpcTarget = useTabStore(
     useShallow((state) => {
       if (!state.activeTabId) {
@@ -230,7 +238,6 @@ export function App({
     handleSyncSubagentSessionTabs,
     handleOpenSelectionSideChat,
     handleOpenPlanDetail,
-    handleOpenPluginUi,
     handleOpenWorkflowRun,
     handleOpenWorkflowRunDirectory,
     handleOpenWorkflowActorSession,
@@ -240,7 +247,6 @@ export function App({
     handleToggleSidebar,
     handleToggleSidePaneCollapse,
     handleCloseCodeViewer,
-    handleNavigateCodeViewer,
     handleCloseGit,
     handleActivateSidePaneTab,
     handleReorderSidePaneTab,
@@ -273,6 +279,13 @@ export function App({
     enabled: notificationEnabled,
     rpcReady: workspaceRpcReady,
     platform,
+    formatMessage: intl.formatMessage,
+  });
+  // 闲时任务终态/等确认通知：仅桌面本地链路，main 进程按 status:taskId 去重多窗口重复。
+  useOffPeakTaskNotifications({
+    offPeakTaskService: services.offPeakTaskService,
+    platform,
+    enabled: Boolean(notificationEnabled && isDesktop),
     formatMessage: intl.formatMessage,
   });
   const lastHandledDraftSidePaneCloseRef = useRef({
@@ -521,26 +534,6 @@ export function App({
     // 却得到一个新 Browser 或 Review。现在空内容统一交给 Open tab 空态承接。
     handleToggleSidePaneCollapse();
   }, [handleToggleSidePaneCollapse]);
-  // Side Pane 完整视图只在桌面端单 pane 提供（spec：docs/specs/side-pane-full-view.md）；
-  // Web / 手机远控既不渲染入口，也不注册快捷键处理器；多 pane 分屏时显式禁用入口。
-  const workbenchPaneCount = useWorkbenchPaneCount();
-  const supportsSidePaneFullView = Boolean(isDesktop) && workbenchPaneCount <= 1;
-  const sidePaneFullView = useSidePaneFullView({
-    workspacePath: workspaceAbsPath,
-    workspaceIdentity,
-    ownerId: sidePaneOwnerId,
-    isSidePaneOpen,
-    enabled: supportsSidePaneFullView,
-  });
-  const handleToggleSidePaneFullView = useCallback(() => {
-    // 面板关闭时快捷键先落记录再打开面板；面板展开后记录即生效。
-    if (!sidePaneFullView.fullView && !isSidePaneOpen) {
-      sidePaneFullView.enter();
-      handleToggleSidePaneCollapse();
-      return;
-    }
-    sidePaneFullView.toggle();
-  }, [handleToggleSidePaneCollapse, isSidePaneOpen, sidePaneFullView]);
   const runVisibleWorkspaceCommand = useCallback(
     (run: () => void) => {
       runWorkspaceVisibleCommand({
@@ -665,10 +658,27 @@ export function App({
   const handleOpenQuickPick = useCallback(() => {
     setIsQuickPickOpen((open) => !open);
   }, []);
+  const openFeedbackSubmit = useFeedbackStore((state) => state.openSubmit);
+  const openFeedbackTickets = useFeedbackStore((state) => state.openTickets);
+  const isLoggedIn = Boolean(user);
   const handleOpenFeedback = useCallback(() => {
     void platform.openFeedback();
   }, [platform]);
 
+  useEffect(() => {
+    // 内置反馈中心合并了"提交反馈 / 我的反馈"两个 Tab，
+    // 老的 OpenTicketsPanel IPC 仍然兼容（直接打开列表），未来如果还需要单独入口可以复用。
+    const disposeFeedbackDialog = platform.onOpenFeedbackDialog?.(() => {
+      openFeedbackSubmit();
+    });
+    const disposeTicketsPanel = platform.onOpenTicketsPanel?.(() => {
+      openFeedbackTickets();
+    });
+    return () => {
+      disposeFeedbackDialog?.();
+      disposeTicketsPanel?.();
+    };
+  }, [openFeedbackSubmit, openFeedbackTickets, platform]);
   const handleOpenCommunity = useCallback(() => platform.openCommunity(), [platform]);
   const handleOpenProductDocs = useCallback(() => {
     platform.openExternal(ZCODE_PRODUCT_DOCS_URL);
@@ -950,9 +960,6 @@ export function App({
     // ⌥⌘B 与 header 最右侧按钮共用同一条 toggle 入口，
     // 避免快捷键和按钮行为漂移；空面板的展示统一由 Open tab 空态承接。
     toggleSidePane: () => runVisibleWorkspaceCommand(handleToggleSidePane),
-    toggleSidePaneFullView: supportsSidePaneFullView
-      ? () => runVisibleWorkspaceCommand(handleToggleSidePaneFullView)
-      : null,
     previousConversation: handleSelectPreviousConversation,
     nextConversation: handleSelectNextConversation,
     navigateBack: canPrimaryNavigationBack
@@ -993,6 +1000,9 @@ export function App({
         canOpenCommunity: canOpenCommunityFromQuickPick,
         isSidebarVisible,
         supportsEmbeddedBrowser,
+        // quick pick 命令只关心登录态布尔值。
+        // 如果依赖完整 user 对象，auth store 返回等价新引用时会重建整组 command/run 闭包。
+        isLoggedIn,
         themeTarget,
         shortcuts: {
           newTask: newTaskShortcutLabel,
@@ -1016,6 +1026,8 @@ export function App({
           openFeedback: handleOpenFeedback,
           openCommunity: handleOpenCommunity,
           openProductDocs: handleOpenProductDocs,
+          login: onLogin,
+          logout: onLogout,
           toggleSidebar: () => runVisibleWorkspaceCommand(handleToggleSidebar),
           toggleTerminal: () => runVisibleWorkspaceCommand(handleToggleTerminalIfWritable),
           togglePreview: () => runVisibleWorkspaceCommand(handleToggleBrowser),
@@ -1039,9 +1051,12 @@ export function App({
       handleToggleBrowser,
       handleToggleSidebar,
       handleToggleTerminalIfWritable,
+      isLoggedIn,
       isSidebarVisible,
       newTaskShortcutLabel,
       handleCreateTaskIfWritable,
+      onLogin,
+      onLogout,
       onOpenWorkspace,
       runVisibleWorkspaceCommand,
       openSettingsTab,
@@ -1106,165 +1121,160 @@ export function App({
       />
       {/* 反馈是应用级能力，必须固定走本机 base host；SSH session 连接中或断开时，
           workspace-scoped services 会切成断连代理，不能让反馈提交跟随远程 session 失效。 */}
-      <PluginUiWorkspaceProvider onOpenSidePane={handleOpenPluginUi}>
-        <WorkspaceShellLayout
-          services={services}
-          workspaceReadOnlyReason={workspaceReadOnlyReason}
-          workspaceMainView={workspaceMainView}
-          pluginStoreOpenVersion={pluginStoreOpenVersion}
-          openAutomationId={openAutomationId}
-          openAutomationTab={openAutomationTab}
-          onWorkspaceMainViewChange={setWorkspaceMainView}
-          onOpenAutomationConsumed={handleOpenAutomationConsumed}
-          handleOpenAutomations={handleOpenAutomations}
-          handleOpenPluginStore={handleOpenPluginStoreForScope}
-          handleManageInstalledPlugins={handleManageInstalledPlugins}
-          onConnectRemote={onConnectRemote}
-          onSelectRemoteProject={onSelectRemoteProject}
-          onCancelRemoteProject={onCancelRemoteProject}
-          onReconnectRemoteWorkspace={onReconnectRemoteWorkspace}
-          reconnectingRemoteWorkspaceKeys={reconnectingRemoteWorkspaceKeys}
-          remoteWorkspaceErrorByWorkspaceKey={remoteWorkspaceErrorByWorkspaceKey}
-          reconnectingRemoteWorkspaceLogsByWorkspaceKey={
-            reconnectingRemoteWorkspaceLogsByWorkspaceKey
-          }
-          remoteConnectionLogs={remoteConnectionLogs}
-          onCreateTask={handleCreateTaskIfWritable}
-          onCreateConversationTask={onCreateConversationTask}
-          onResolveConversationWorkspace={onResolveConversationWorkspace}
-          onOpenWorkspace={onOpenWorkspace}
-          onOpenFolderFromWorkspaceMenu={onOpenFolderFromWorkspaceMenu}
-          onOpenRemoteWorkspace={onOpenRemoteWorkspace}
-          onCreateScratchWorkspace={onCreateScratchWorkspace}
-          remoteConnectionInProgress={remoteConnectionInProgress}
-          allowOpenWorkspace={allowOpenWorkspace}
-          allowRemoteWorkspace={allowRemoteWorkspace}
-          remoteWorkspaceSessions={remoteWorkspaceSessions}
-          workspaceAbsPath={workspaceAbsPath}
-          workspaceRemoteSessionId={workspaceRemoteSessionId}
-          workspaceIdentity={workspaceIdentity}
-          isWorkspaceVisible={isWorkspaceVisible}
-          isDesktop={isDesktop}
-          isMacDesktop={isMacDesktop}
-          isWindowsDesktop={isWindowsDesktop}
-          workspaceShellZCodeState={workspaceShellZCodeState}
-          theme={theme}
-          isMacFullscreen={isMacFullscreen}
-          desktopWindowChromeState={desktopWindowChromeState}
-          macWindowControlsLeftPaddingPx={macWindowControlsLeftPaddingPx}
-          windowsWindowControlsRightPaddingPx={windowsWindowControlsRightPaddingPx}
-          updateReadyVersion={updateReadyVersion}
-          updateState={updateState}
-          sidebarContainerRef={sidebarContainerRef}
-          toggleSidebarShortcutLabel={toggleSidebarShortcutLabel}
-          newTaskShortcutLabel={newTaskShortcutLabel}
-          goBackShortcutLabel={goBackShortcutLabel}
-          goForwardShortcutLabel={goForwardShortcutLabel}
-          toggleSidePaneShortcutLabel={toggleSidePaneShortcutLabel}
-          toggleSidePaneFullViewShortcutLabel={
-            isDesktop ? toggleSidePaneFullViewShortcutLabel : undefined
-          }
-          // 多 pane 时仍下发 controller，只让 WorkspaceShellLayout 显式禁用入口；
-          // 入口直接消失会让用户看不到「分屏下不可用」的原因。
-          sidePaneFullView={isDesktop ? sidePaneFullView : undefined}
-          canGoBack={canGoBack}
-          canGoForward={canGoForward}
-          canTaskNavBack={canTaskNavBack}
-          canTaskNavForward={canTaskNavForward}
-          isTerminalOpen={isTerminalOpen}
-          isSidebarVisible={isSidebarVisible}
-          isBrowserOpen={isBrowserOpen}
-          supportsEmbeddedBrowser={supportsEmbeddedBrowser}
-          isGitOpen={isGitOpen}
-          isSidePaneOpen={isSidePaneOpen}
-          summaryPanelVariantOverride={summaryPanelVariantOverride}
-          onSummaryPanelVariantOverrideChange={setSummaryPanelVariantOverride}
-          sidePaneState={sidePaneState}
-          recentClosedSidePaneTabs={recentClosedSidePaneTabs}
-          shellPanelIds={shellPanelIds}
-          projectName={projectName}
-          workspaceTabs={workspaceTabs}
-          activeTaskId={activeTaskId}
-          sidePaneOwnerId={sidePaneOwnerId}
-          activeTraceId={activeTraceId}
-          activeSessionId={activeSessionId}
-          activeTaskProvider={activeTaskProvider}
-          resolvedActiveTaskMeta={resolvedActiveTaskMeta}
-          activeTaskTitle={activeTaskTitle}
-          activeTaskChangeSummary={activeTaskChangeSummary}
-          gitWorktreeReviewSourceId={gitWorktreeReviewSourceId}
-          gitWorktreeChangeSummary={gitWorktreeChangeSummary}
-          activeGitSourceId={activeGitSourceId}
-          gitState={gitState}
-          browserNavigationRequest={browserNavigationRequest}
-          browserRestoreUrls={browserRestoreUrls}
-          taskNativeSessionLogFile={taskNativeSessionLogFile}
-          taskSessionFile={taskSessionFile}
-          testMessages={testMessages}
-          conversationFindActiveIndex={conversationFindState.activeIndex}
-          conversationFindNavigationRequestId={conversationFindState.navigationRequestId}
-          conversationFindQuery={conversationFindState.query}
-          onConversationFindMatchStateChange={handleConversationFindMatchStateChange}
-          searchResultHighlightRequest={searchResultHighlightRequest}
-          onSearchResultHighlightDone={handleSearchResultHighlightDone}
-          fileChangeFindActiveIndex={fileChangeFindState.activeIndex}
-          fileChangeFindNavigationRequestId={fileChangeFindState.navigationRequestId}
-          fileChangeFindQuery={fileChangeFindState.query}
-          onFileChangeFindMatchCountChange={setFileChangeFindMatchCount}
-          appLogoUrl={appLogoUrl}
-          platform={platform}
-          reloadSessionDisabled={reloadSessionDisabled}
-          reloadSessionPending={reloadSessionPending}
-          handleReloadSession={handleReloadSession}
-          handleSelectTask={handleSelectTask}
-          handleTaskNavBack={handleTaskNavBack}
-          handleTaskNavForward={handleTaskNavForward}
-          handleStartDraftInWorkspace={handleStartDraftInWorkspace}
-          handleOpenCommandCenter={handleOpenQuickPick}
-          handleRefreshGit={handleRefreshGit}
-          handleOpenGitReview={handleOpenGitReview}
-          handleBrowserUrlChange={handleBrowserUrlChange}
-          handleBrowserPageMetadataChange={handleBrowserPageMetadataChange}
-          handleToggleSidebar={handleToggleSidebar}
-          handleToggleTerminal={handleToggleTerminalIfWritable}
-          handleToggleBrowser={handleToggleBrowser}
-          handleOpenBrowserTab={handleOpenBrowserTab}
-          handleOpenTreemapping={handleOpenTreemappingIfWritable}
-          handleOpenWhiteboard={handleOpenWhiteboard}
-          handleOpenDeveloperTools={handleOpenDeveloperTools}
-          handleOpenTerminalTab={handleOpenTerminalTabIfWritable}
-          handleToggleGit={handleToggleGitIfWritable}
-          handleToggleSidePane={handleToggleSidePane}
-          handleOpenBrowserUrl={handleOpenBrowserUrl}
-          handleOpenCodeViewer={handleOpenCodeViewerIfWritable}
-          handleAutoOpenAssistantPptx={handleAutoOpenAssistantPptx}
-          handleOpenSubagentSession={handleOpenSubagentSession}
-          handleOpenBackgroundBash={handleOpenBackgroundBash}
-          handleOpenSubagentDirectory={handleOpenSubagentDirectory}
-          handleSyncSubagentSessionTabs={handleSyncSubagentSessionTabs}
-          handleOpenSelectionSideChat={handleOpenSelectionSideChat}
-          handleOpenPlanDetail={handleOpenPlanDetail}
-          handleOpenWorkflowRun={handleOpenWorkflowRun}
-          handleOpenWorkflowRunDirectory={handleOpenWorkflowRunDirectory}
-          handleOpenWorkflowActorSession={handleOpenWorkflowActorSession}
-          handleOpenWorkflowWorkspace={handleOpenWorkflowWorkspace}
-          handleOpenWorkflowArtifact={handleOpenWorkflowArtifact}
-          handleCloseCodeViewer={handleCloseCodeViewer}
-          handleNavigateCodeViewer={handleNavigateCodeViewer}
-          handleCloseGit={handleCloseGit}
-          handleActivateSidePaneTab={handleActivateSidePaneTab}
-          handleReorderSidePaneTab={handleReorderSidePaneTab}
-          handleCloseSidePaneTab={handleCloseSidePaneTab}
-          handleCloseOtherSidePaneTabs={handleCloseOtherSidePaneTabs}
-          handleCloseAllSidePaneTabs={handleCloseAllSidePaneTabs}
-          handleReopenClosedSidePaneTab={handleReopenClosedSidePaneTab}
-          handleBrowserNavigationRequestHandled={handleBrowserNavigationRequestHandled}
-          setIsTerminalOpen={setIsTerminalOpen}
-          setGitSelectedSourceId={setGitSelectedSourceId}
-          // taskFindDialogProps 是对象 prop，内联创建会让 shell 在流式刷新中每轮都看到新引用。
-          taskFindDialogProps={taskFindDialogProps}
-        />
-      </PluginUiWorkspaceProvider>
+      <FeedbackHost feedbackService={baseFeedbackService} platform={platform} />
+      <WorkspaceShellLayout
+        services={services}
+        workspaceReadOnlyReason={workspaceReadOnlyReason}
+        workspaceMainView={workspaceMainView}
+        pluginStoreOpenVersion={pluginStoreOpenVersion}
+        openAutomationId={openAutomationId}
+        openAutomationTab={openAutomationTab}
+        onWorkspaceMainViewChange={setWorkspaceMainView}
+        onOpenAutomationConsumed={handleOpenAutomationConsumed}
+        handleOpenAutomations={handleOpenAutomations}
+        handleOpenPluginStore={handleOpenPluginStoreForScope}
+        handleManageInstalledPlugins={handleManageInstalledPlugins}
+        onConnectRemote={onConnectRemote}
+        onSelectRemoteProject={onSelectRemoteProject}
+        onCancelRemoteProject={onCancelRemoteProject}
+        onReconnectRemoteWorkspace={onReconnectRemoteWorkspace}
+        onLogout={onLogout}
+        onLogin={onLogin}
+        user={user}
+        reconnectingRemoteWorkspaceKeys={reconnectingRemoteWorkspaceKeys}
+        remoteWorkspaceErrorByWorkspaceKey={remoteWorkspaceErrorByWorkspaceKey}
+        reconnectingRemoteWorkspaceLogsByWorkspaceKey={
+          reconnectingRemoteWorkspaceLogsByWorkspaceKey
+        }
+        remoteConnectionLogs={remoteConnectionLogs}
+        onCreateTask={handleCreateTaskIfWritable}
+        onCreateConversationTask={onCreateConversationTask}
+        onResolveConversationWorkspace={onResolveConversationWorkspace}
+        onOpenWorkspace={onOpenWorkspace}
+        onOpenFolderFromWorkspaceMenu={onOpenFolderFromWorkspaceMenu}
+        onOpenRemoteWorkspace={onOpenRemoteWorkspace}
+        onCreateScratchWorkspace={onCreateScratchWorkspace}
+        remoteConnectionInProgress={remoteConnectionInProgress}
+        allowOpenWorkspace={allowOpenWorkspace}
+        allowRemoteWorkspace={allowRemoteWorkspace}
+        remoteWorkspaceSessions={remoteWorkspaceSessions}
+        workspaceAbsPath={workspaceAbsPath}
+        workspaceRemoteSessionId={workspaceRemoteSessionId}
+        workspaceIdentity={workspaceIdentity}
+        isWorkspaceVisible={isWorkspaceVisible}
+        isDesktop={isDesktop}
+        isMacDesktop={isMacDesktop}
+        isWindowsDesktop={isWindowsDesktop}
+        workspaceShellZCodeState={workspaceShellZCodeState}
+        theme={theme}
+        isMacFullscreen={isMacFullscreen}
+        desktopWindowChromeState={desktopWindowChromeState}
+        macWindowControlsLeftPaddingPx={macWindowControlsLeftPaddingPx}
+        windowsWindowControlsRightPaddingPx={windowsWindowControlsRightPaddingPx}
+        updateReadyVersion={updateReadyVersion}
+        updateState={updateState}
+        sidebarContainerRef={sidebarContainerRef}
+        toggleSidebarShortcutLabel={toggleSidebarShortcutLabel}
+        newTaskShortcutLabel={newTaskShortcutLabel}
+        goBackShortcutLabel={goBackShortcutLabel}
+        goForwardShortcutLabel={goForwardShortcutLabel}
+        toggleSidePaneShortcutLabel={toggleSidePaneShortcutLabel}
+        canGoBack={canGoBack}
+        canGoForward={canGoForward}
+        canTaskNavBack={canTaskNavBack}
+        canTaskNavForward={canTaskNavForward}
+        isTerminalOpen={isTerminalOpen}
+        isSidebarVisible={isSidebarVisible}
+        isBrowserOpen={isBrowserOpen}
+        supportsEmbeddedBrowser={supportsEmbeddedBrowser}
+        isGitOpen={isGitOpen}
+        isSidePaneOpen={isSidePaneOpen}
+        summaryPanelVariantOverride={summaryPanelVariantOverride}
+        onSummaryPanelVariantOverrideChange={setSummaryPanelVariantOverride}
+        sidePaneState={sidePaneState}
+        recentClosedSidePaneTabs={recentClosedSidePaneTabs}
+        shellPanelIds={shellPanelIds}
+        projectName={projectName}
+        workspaceTabs={workspaceTabs}
+        activeTaskId={activeTaskId}
+        sidePaneOwnerId={sidePaneOwnerId}
+        activeTraceId={activeTraceId}
+        activeSessionId={activeSessionId}
+        activeTaskProvider={activeTaskProvider}
+        resolvedActiveTaskMeta={resolvedActiveTaskMeta}
+        activeTaskTitle={activeTaskTitle}
+        activeTaskChangeSummary={activeTaskChangeSummary}
+        gitWorktreeReviewSourceId={gitWorktreeReviewSourceId}
+        gitWorktreeChangeSummary={gitWorktreeChangeSummary}
+        activeGitSourceId={activeGitSourceId}
+        gitState={gitState}
+        browserNavigationRequest={browserNavigationRequest}
+        browserRestoreUrls={browserRestoreUrls}
+        taskNativeSessionLogFile={taskNativeSessionLogFile}
+        taskSessionFile={taskSessionFile}
+        testMessages={testMessages}
+        conversationFindActiveIndex={conversationFindState.activeIndex}
+        conversationFindNavigationRequestId={conversationFindState.navigationRequestId}
+        conversationFindQuery={conversationFindState.query}
+        onConversationFindMatchStateChange={handleConversationFindMatchStateChange}
+        searchResultHighlightRequest={searchResultHighlightRequest}
+        onSearchResultHighlightDone={handleSearchResultHighlightDone}
+        fileChangeFindActiveIndex={fileChangeFindState.activeIndex}
+        fileChangeFindNavigationRequestId={fileChangeFindState.navigationRequestId}
+        fileChangeFindQuery={fileChangeFindState.query}
+        onFileChangeFindMatchCountChange={setFileChangeFindMatchCount}
+        appLogoUrl={appLogoUrl}
+        platform={platform}
+        reloadSessionDisabled={reloadSessionDisabled}
+        reloadSessionPending={reloadSessionPending}
+        handleReloadSession={handleReloadSession}
+        handleSelectTask={handleSelectTask}
+        handleTaskNavBack={handleTaskNavBack}
+        handleTaskNavForward={handleTaskNavForward}
+        handleStartDraftInWorkspace={handleStartDraftInWorkspace}
+        handleOpenCommandCenter={handleOpenQuickPick}
+        handleRefreshGit={handleRefreshGit}
+        handleOpenGitReview={handleOpenGitReview}
+        handleBrowserUrlChange={handleBrowserUrlChange}
+        handleBrowserPageMetadataChange={handleBrowserPageMetadataChange}
+        handleToggleSidebar={handleToggleSidebar}
+        handleToggleTerminal={handleToggleTerminalIfWritable}
+        handleToggleBrowser={handleToggleBrowser}
+        handleOpenBrowserTab={handleOpenBrowserTab}
+        handleOpenTreemapping={handleOpenTreemappingIfWritable}
+        handleOpenWhiteboard={handleOpenWhiteboard}
+        handleOpenDeveloperTools={handleOpenDeveloperTools}
+        handleOpenTerminalTab={handleOpenTerminalTabIfWritable}
+        handleToggleGit={handleToggleGitIfWritable}
+        handleToggleSidePane={handleToggleSidePane}
+        handleOpenBrowserUrl={handleOpenBrowserUrl}
+        handleOpenCodeViewer={handleOpenCodeViewerIfWritable}
+        handleAutoOpenAssistantPptx={handleAutoOpenAssistantPptx}
+        handleOpenSubagentSession={handleOpenSubagentSession}
+        handleOpenBackgroundBash={handleOpenBackgroundBash}
+        handleOpenSubagentDirectory={handleOpenSubagentDirectory}
+        handleSyncSubagentSessionTabs={handleSyncSubagentSessionTabs}
+        handleOpenSelectionSideChat={handleOpenSelectionSideChat}
+        handleOpenPlanDetail={handleOpenPlanDetail}
+        handleOpenWorkflowRun={handleOpenWorkflowRun}
+        handleOpenWorkflowRunDirectory={handleOpenWorkflowRunDirectory}
+        handleOpenWorkflowActorSession={handleOpenWorkflowActorSession}
+        handleOpenWorkflowWorkspace={handleOpenWorkflowWorkspace}
+        handleOpenWorkflowArtifact={handleOpenWorkflowArtifact}
+        handleCloseCodeViewer={handleCloseCodeViewer}
+        handleCloseGit={handleCloseGit}
+        handleActivateSidePaneTab={handleActivateSidePaneTab}
+        handleReorderSidePaneTab={handleReorderSidePaneTab}
+        handleCloseSidePaneTab={handleCloseSidePaneTab}
+        handleCloseOtherSidePaneTabs={handleCloseOtherSidePaneTabs}
+        handleCloseAllSidePaneTabs={handleCloseAllSidePaneTabs}
+        handleReopenClosedSidePaneTab={handleReopenClosedSidePaneTab}
+        handleBrowserNavigationRequestHandled={handleBrowserNavigationRequestHandled}
+        setIsTerminalOpen={setIsTerminalOpen}
+        setGitSelectedSourceId={setGitSelectedSourceId}
+        // taskFindDialogProps 是对象 prop，内联创建会让 shell 在流式刷新中每轮都看到新引用。
+        taskFindDialogProps={taskFindDialogProps}
+      />
     </>
   );
 }

@@ -11,7 +11,6 @@ import { resolveZCodePlugins } from "./plugins.js";
 import { collectDisabledPaths } from "./skill-command-overrides.js";
 
 export interface ListZCodeCustomCommandsOptions {
-  additionalDirectories?: readonly string[];
   env?: NodeJS.ProcessEnv;
   homeDirectory?: string;
   logger?: Logger;
@@ -33,7 +32,7 @@ export interface ZCodeCustomCommandInspection {
 export async function listZCodeCustomCommands(
   options: ListZCodeCustomCommandsOptions = {},
 ): Promise<CustomCommandLoadOutcome> {
-  const discovery = await createCustomCommandDiscovery(options);
+  const discovery = createCustomCommandDiscovery(options);
   return await discovery.adapter.discoverCommands({
     workingDirectory: discovery.workingDirectory,
   });
@@ -42,7 +41,7 @@ export async function listZCodeCustomCommands(
 export async function inspectZCodeCustomCommand(
   options: InspectZCodeCustomCommandOptions,
 ): Promise<ZCodeCustomCommandInspection> {
-  const discovery = await createCustomCommandDiscovery(options);
+  const discovery = createCustomCommandDiscovery(options);
   const workingDirectory = discovery.workingDirectory;
   const adapter = discovery.adapter;
   const outcome = await adapter.discoverCommands({ workingDirectory });
@@ -63,14 +62,14 @@ export async function inspectZCodeCustomCommand(
 export async function loadZCodeCustomCommand(
   options: InspectZCodeCustomCommandOptions,
 ): Promise<CustomCommandContent> {
-  const discovery = await createCustomCommandDiscovery(options);
+  const discovery = createCustomCommandDiscovery(options);
   return await discovery.adapter.loadCommand({
     name: normalizeCommandName(options.name),
     workingDirectory: discovery.workingDirectory,
   });
 }
 
-async function createCustomCommandDiscovery(options: ListZCodeCustomCommandsOptions) {
+function createCustomCommandDiscovery(options: ListZCodeCustomCommandsOptions) {
   const workingDirectory = resolve(options.workingDirectory ?? process.cwd());
   const configResult = createConfig({
     env: options.env,
@@ -79,7 +78,7 @@ async function createCustomCommandDiscovery(options: ListZCodeCustomCommandsOpti
     skipUserConfig: options.skipUserConfig,
     userConfigPath: options.userConfigPath,
   });
-  const pluginOutcome = await resolveZCodePlugins({
+  const pluginOutcome = resolveZCodePlugins({
     configResult,
     env: options.env,
     logger: options.logger,
@@ -90,7 +89,6 @@ async function createCustomCommandDiscovery(options: ListZCodeCustomCommandsOpti
   });
   return {
     adapter: createNodeCustomCommandAdapter({
-      additionalDirectories: options.additionalDirectories,
       extraResolvedRoots: pluginOutcome.commandRoots,
       disabledPaths: collectDisabledPaths(configResult.config.commandOverrides),
       homeDirectory: options.homeDirectory,

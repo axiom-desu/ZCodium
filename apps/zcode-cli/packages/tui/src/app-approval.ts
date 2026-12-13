@@ -116,7 +116,7 @@ function resolveApproval(
 ): void {
   approval.cleanup();
   approval.resolve(createApprovalResult(approval.request, decision));
-  setApprovalQueue((current) => current.filter((item) => item.resolve !== approval.resolve));
+  setApprovalQueue((current) => current.filter((item) => item !== approval));
   setStatus(`Permission ${approvalStatusLabel(decision)} for ${approval.request.toolName}.`);
 }
 

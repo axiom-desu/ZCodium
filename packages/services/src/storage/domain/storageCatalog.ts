@@ -1,5 +1,5 @@
 /**
- * 存储分类目录：把 .zcodium 根下的相对路径映射到类别、聚合 key 与可清理性。
+ * 存储分类目录：把 .zcode 根下的相对路径映射到类别、聚合 key 与可清理性。
  * 纯函数、单一事实源。
  * 匹配顺序：根级特例 → 文件规则（精确）→ 前缀规则（最长前缀优先）→ 其他。
  */
@@ -117,6 +117,7 @@ const PREFIX_RULES: Record<Exclude<StorageCategoryId, "other">, string[]> = {
     "controller",
     "launcher",
     "dev-signing",
+    "cua-helper-dev-identity",
     "perf-task-manifests",
     "plugin-workspace",
     "projects",

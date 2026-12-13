@@ -22,7 +22,6 @@ interface ColdSessionResumeHost {
     sessionId: string,
     resumeThoughtLevel?: string,
     workspace?: ZCodeWorkspaceRef,
-    additionalDirectories?: string[],
   ): Promise<ColdSessionResumeOutcome>;
   onDebug?(message: string): void;
   onError?(scope: string, error: unknown, context?: Record<string, unknown>): void;
@@ -51,7 +50,6 @@ export class ColdSessionResumeCoordinator {
     sessionId: string,
     resumeThoughtLevel?: string,
     workspace?: ZCodeWorkspaceRef,
-    additionalDirectories?: string[],
   ): Promise<MessageWithParts[] | undefined> {
     const inFlight = this.flights.get(sessionId);
     if (inFlight) {
@@ -59,12 +57,7 @@ export class ColdSessionResumeCoordinator {
       return inFlight;
     }
     this.host.onDebug?.(`cold resume flight created session=${sessionId}`);
-    const flight = this.resume(
-      sessionId,
-      resumeThoughtLevel,
-      workspace,
-      additionalDirectories,
-    ).finally(() => {
+    const flight = this.resume(sessionId, resumeThoughtLevel, workspace).finally(() => {
       this.flights.delete(sessionId);
       this.host.onDebug?.(`cold resume flight cleared session=${sessionId}`);
     });
@@ -80,7 +73,6 @@ export class ColdSessionResumeCoordinator {
     sessionId: string,
     resumeThoughtLevel?: string,
     workspace?: ZCodeWorkspaceRef,
-    additionalDirectories?: string[],
   ): Promise<MessageWithParts[] | undefined> {
     const resume = this.host.resumePersistedSession;
     if (!resume) {
@@ -92,13 +84,9 @@ export class ColdSessionResumeCoordinator {
     }
     let outcome: ColdSessionResumeOutcome;
     try {
-      outcome = await resume.call(
-        this.host,
-        sessionId,
-        resumeThoughtLevel,
-        workspace,
-        additionalDirectories,
-      );
+      outcome = workspace
+        ? await resume.call(this.host, sessionId, resumeThoughtLevel, workspace)
+        : await resume.call(this.host, sessionId, resumeThoughtLevel);
     } catch (error) {
       this.host.onError?.("v4.subscribe.resume", error, {
         phase: "resumePersistedSession",

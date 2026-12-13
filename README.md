@@ -1,122 +1,23 @@
-# ZCodium Exp.
+# ZCode
 
 <div align="center">
-  <img src="public/logo/icons/1024x1024.png" alt="ZCodium Exp." width="128" height="128" />
+  <img src="public/logo/icons/1024x1024.png" alt="ZCode" width="128" height="128" />
 </div>
+<p align="center">
+  <a href="https://applink.feishu.cn/client/chat/chatter/add_by_link?link_token=47ag983c-8fcb-4d6d-814b-5395193a712c&amp;qr_code=true">飞书社群</a> ·
+  <a href="https://discord.gg/z9aBcQXZQ3">Discord</a>
+</p>
 <p align="center">
   简体中文 | <a href="README.en.md">English</a>
 </p>
 
-<p align="center">
-  <em>"为什么我们这么坚持开源？因为这个愿景本身就要求开源。你没有这个愿景，你没法把人组织起来。比如说，智谱也开源，但是智谱的开源跟我们的开源不一样。智谱的开源有一种被迫的感觉，他们觉得这不是本意，但是对我们来讲，这就是我们的本意。"</em><br />
-  <em>—— 梁文锋，深度求索 CEO</em>
-</p>
-
-ZCodium Exp. 是 ZCode 的社区衍生仓库。上游 ZCode 是 AI 编程工作台，提供桌面应用、浏览器界面和终端 Agent；本仓库包含客户端、后端服务、共享 UI，以及 Agent CLI 与运行时源码。
-
-## 这个仓库是什么
-
-上游在 2026-09 被迫将 ZCode 客户端开源，但开源出来的源码与他们实际发布的安装包并不等价：发布包里带有一批开源代码中没有的功能。ZCodium Exp. 的做法是**跟进上游官方仓库，同时把这些"只在发布包里存在"的功能以各种方式补全**，让自建的源码能够构建出与官方包能力对等的产物。
-
-补全手段包括：补齐缺失的内置插件与技能、比对 i18n 键定位功能缺口、按协议与设置 schema 对齐交互链路。所有补全都记录在 [.agents/specs/](.agents/specs/) 下的 spec 中，包含范围、状态所有者、接口契约与验收场景。
-
-[ZCodium-project/ZCodium](https://github.com/ZCodium-project/ZCodium) —— 另一个独立的 ZCodium 分支
-
-[嘘... 别让用户发现我们在干什么](apps/zcode-cli/tools/repo-snapshot-parody/README.md)
-
-### 与官方包的能力差异
-
-以下按**官方 3.14.3 安装包**核对（`ZCode-3.14.3-win-x64.exe`，`appVersion: 3.14.3`，构建于 2026-09-22）。核对方法：从安装包取出 `resources/app.asar` 内 `out/renderer/assets/IntlProvider-*.js` 的语言表，与 [packages/ui/src/i18n/locales/](packages/ui/src/i18n/locales/) 做键差集——**必须同语言对比**（bundle 内同时含 zh-CN 与 en-US 两张表，取并集会虚报缺口）。完整步骤、两个易错点与全部键明细见 [.agents/specs/upstream-i18n-parity.md](.agents/specs/upstream-i18n-parity.md)。上游随 3.14.3 新开源的内容已计入下表，不再是“待核对”状态。
-
-**已补全**：
-
-- 内置插件与技能：documents、pdf、presentations、spreadsheets、skill-creator、plugin-creator、image-search、restore-legacy-sessions、zcode-guide、zcode-cua。安装包只分发源码资源完整且明确注册的插件；范围见 [.agents/specs/builtin-plugin-parity.md](.agents/specs/builtin-plugin-parity.md)、[.agents/specs/pdf-plugin-backfill.md](.agents/specs/pdf-plugin-backfill.md) 与 [.agents/specs/spreadsheets-plugin-backfill.md](.agents/specs/spreadsheets-plugin-backfill.md)。
-- Computer Use 的模型可见面：`apps/zcode-cli/packages/zcode-cua-plugin/scripts/computer-use-client.mjs`、技能与文档。原生 runtime（koffi/sharp，约 20 MiB）未随包发布，与上游 `runtimeTopLevelPaths: []` 的声明一致。
-
-**尚未补全**（键级明细与每条判定依据见 [.agents/specs/upstream-i18n-parity.md](.agents/specs/upstream-i18n-parity.md)；跨维度对账见 [.agents/specs/upstream-parity-audit.md](.agents/specs/upstream-parity-audit.md)）：
-
-| 分类           | 键数 | 说明                                                                         |
-| -------------- | ---- | ---------------------------------------------------------------------------- |
-| **有意不补全** | 678  | 依赖官方账号/服务端，或上游产品策略差异；实现前提在本 fork 不存在            |
-| **需功能开发** | 54   | 键与功能对应，按 10 项拆解；其中端点 9 键与业务错误码 11 键判定不做，见 spec |
-| **上游未接线** | 7    | 官方语言表有定义但无任何调用点，属上游死键；经安装包全量解包核对确认         |
-| 已删功能的遗留 | 2    | 上游删除远端 CDN 拉取后语言表残留，无需处理                                  |
-
-后三类**不是文案补丁**：逐键核对后发现几乎每一条背后都是一个待开发功能，或一个需要推翻的现有结构。例如上游的「Anthropic/OpenAI/Gemini 三个端点」在本仓库对应的是**已废弃**的三端点模型（`ModelProviderEndpoints` 三个字段均标 `@deprecated`，现行为单一 `baseURL` + `paths`），补键等于回退；agent 切换、新建任务选 agent、Codex 探测均受 `ZCODE_PROVIDERS = ["glm"]` 制约——当前只有一个 agent，无对象可切。而「上游未接线」那 7 个键，官方自己也没接。而「上游未接线」那 7 个键连官方都没接。
-
-可执行项中键与功能匹配、且无产品决策依赖的只有一项：任务菜单「前往配置」（1 键，已写 spec [provider-config-menu-entry.md](.agents/specs/provider-config-menu-entry.md)）。其余或需 spec（模型槽位映射、模型 I/O 保留、子代理权限模式扩展），或判定不做。
-
-**有意不补全**（678 键）。这些不是"落后"，而是实现前提在本 fork 不存在：
-
-- 官方工单系统 `feedback`（288 键）：`submit`/`timeline`/`tickets`/`supplement`，含「已交由研发跟进」「添加附件」。仓库内 UI 与服务层引用均为 0；工单需要人工处理端与服务端存储。
-- 闲时任务 `offPeak`（84 键）：`create.codingPlanOnly`「仅限 coding plan 用户使用」，需订阅账号加服务端算力调度。
-- 权益领取 `manualClaimPlan`（50 键）、权益触达 `marketingTouch`（7 键）、邀请返利 `rewards`（5 键）、体验套餐推荐 `startPlan`（7 键）、额度重置 `codingPlan`（30 键）：均属官方账号与计费体系。
-- 分享功能登录态部分 `conversationShare`（47 键）：本仓库已实现本地打包版分享（`ConversationShareMenu.tsx`，140+ 键，无登录门槛）；缺的是上游后加的敏感信息自查确认、`authenticationRequired`/`loginRequired` 登录态门槛、链接协作者、产物上传回执，要求账号与远端发布。
-- 会话权限模式 `mode`（38 键）：上游是 per-agent × mode 笛卡积（claude/codex/gemini/glm/opencode 各一套）。本仓库规范模式集合见 `packages/services/src/session/sessionModeOptions.ts` 的 `CANONICAL_SESSION_MODES`（`yolo/plan/edit/auto/autoEdit/build`，与 provider 无关），现有 i18n 以 `mode.label.glm.*` 覆盖。补全需推翻该设计或新增永远选不中的死键。
-- 连接已运行 server `server`（14 键，含 `remote.kind.server`）：`remoteTarget.ts` 的远端目标类型仅 `ssh | wsl | docker`，无 `server`。属新增远端通路而非补全，本仓库已有三条远端通路。
-- 模型服务商业务错误码 `providerBusiness.*`（11 键）、登录态/验证码相关 `chat.*`、登录/断开口令 `quickPick`：错误码到文案的映射，接入的 provider 是否会产生这些码不确定；其中「请升级账户」指向本仓库不存在的账户体系。
-
-`bots` 的 259 个键已由上游 3.14.3 全部开源并随合并进入本仓库，缺口为 0。`webRemoteControl` 的 89 键已由本仓库补齐（2026-09-29，spec 见 `.agents/specs/web-remote-control.md`）：默认同网扫码直连，桥接桌面已有 Host；用户自托管 relay（跨网）为可选后续。反向多出的 110 键主要来自 AstrBot 桥接、UI 插件 / Gen UI 移植与 `.zcodium-exp` 命名空间，属预期差异。
-
-**有意不补全**：
-
-- 仓库快照上传。官方 3.14.0 之前的版本会在每次提问前打包整个 workspace（含 `.git`）并加密上传至对象存储，服务端持有私钥。该行为已从上游移除，本仓库同样不实现，仅在 [apps/zcode-cli/tools/repo-snapshot-parody/](apps/zcode-cli/tools/repo-snapshot-parody/) 保留一份 localhost 本地复现用于审计对照——密钥本地生成、默认拒绝非回环目标。
-- 官方遥测采集与上报。ZCodium Exp. 保留安全的本地诊断，默认无上报；用户可显式配置自己的 OTLP 接收端。详见[诊断说明](DIAGNOSTICS.md)。
-
-### 补全路线
-
-**已落地**：
-
-- **`bots`：官方实现 + AstrBot 桥接并存。** 上游 3.14.3 已开源官方 `bots`
-  （四套平台 adapter 与“接哪个平台”的设置 GUI），本仓库已并入。自研的
-  [AstrBot](https://github.com/AstrBotDevs/AstrBot) 桥接不再是与官方 `BotsService`
-  并行的独立服务，而是收敛为官方 `BotsService` 的一个传输 provider
-  （`BotProviderAdapter`，channel 固定为 `astrbot`），已在官方 Bots GUI 与手机远控入口接入；
-  平台适配由 AstrBot 承担，本仓库只维护桥接契约（wire 协议 v2）。
-  [astrbot-zcodium-plugin](https://github.com/axiom-desu/astrbot-zcodium-plugin)，
-  见 [.agents/specs/bots-astrbot-bridge.md](.agents/specs/bots-astrbot-bridge.md)。
-- **Computer Use 运行时**：原生执行层不自研，复用开源项目
-  [`trycua/cua`](https://github.com/trycua/cua) 的 `@trycua/cua-driver`
-  （MIT，Rust，macOS / Windows / Linux），适配器见 [packages/zcode-cua/](packages/zcode-cua/)；
-  client 由上层注入，没有 client 时保持 fail-closed。老 GNOME / Wayland 另有一层
-  物理输入兼容层。能力对接与缺口、适配器契约与各平台机制分别见
-  [.agents/specs/computer-use-capabilities.md](.agents/specs/computer-use-capabilities.md)、
-  [.agents/specs/computer-use-runtime.md](.agents/specs/computer-use-runtime.md) 与
-  [.agents/specs/computer-use-platform-architecture.md](.agents/specs/computer-use-platform-architecture.md)。
-
-**已确定，尚未动工**：
-
-- **image-search 默认指向本地**：已改为 `http://127.0.0.1:8787`，见
-  [.agents/specs/image-search-local-backend.md](.agents/specs/image-search-local-backend.md)；
-  仓库内暂无本地搜图后端，需要自行部署。
-
-### 与上游的关系
-
-本仓库跟踪上游 [zai-org/ZCode](https://github.com/zai-org/ZCode)。上游更新时先合并，再重新核对能力差异；补全内容按功能拆成独立提交，方便逐项审查与取舍。许可证与第三方版权归属见 [LICENSE](LICENSE)、[NOTICE.md](NOTICE.md)。
-
-**既定规则**：上游发布新功能但不随开源仓库放出对应源码时，本仓库自行补齐等价实现并开源，不等待、不申请、不保留。判断依据是「安装包里有没有」，不是「上游说了什么」。补全内容按功能单独提交，并在 [.agents/specs/](.agents/specs/) 下记录实现范围、决策依据与未验证部分。
+ZCode 是 AI 编程工作台，提供桌面应用、浏览器界面和终端 Agent。本仓库包含客户端、后端服务、共享 UI，以及 Agent CLI 与运行时源码。
 
 | 入口                 | 用途                                                           | 开发命令                       |
 | -------------------- | -------------------------------------------------------------- | ------------------------------ |
 | Desktop              | Electron 桌面应用                                              | `pnpm dev:desktop`             |
 | Web / ZCode 命令行版 | 终端与浏览器工作台；将 TUI、Web、后端和 Agent 组装为独立运行包 | `pnpm dev:web`                 |
 | Agent CLI            | 在终端中使用 `zcode`，也为 Desktop 和 Web 提供 Agent 运行时    | `pnpm --filter @zcode/cli dev` |
-
-## 更新
-
-- 2026-09-29：补齐手机远控（`webRemoteControl`）本体：桌面 LAN 直连配对/QR + 桥接已有 Host + `packages/web` mobile entry，89 键全量落地；跨网提供用户自托管 relay 包（`packages/relay`，Docker 一键），本项目不运营任何中转（[spec](.agents/specs/web-remote-control.md)）。
-- 2026-09-24：AstrBot 桥接整合为官方 `BotsService` 的传输 provider，并在官方 Bots GUI 与手机远控入口接入（#11–#14）。
-- 2026-09-24：按官方 3.14.3 安装包重新核对 i18n 键缺口，`bots` 259 键已归零，剩余 258 键；核对方法记入「与官方包的能力差异」。
-- 2026-10-03：重新核对 i18n 缺口，修正为 741 键；补齐全仓唯一单语键 `settings.memory.viewer.disabled` 的中文，两张语言表自此齐平（各 5475 键），并拆出「有意不补全 678 / 需功能开发 54 / 上游未接线 7 / 已删功能遗留 2」四类；逐键判定了功能存在性后追加 10 项功能工作清单，见 [spec](.agents/specs/upstream-i18n-parity.md)。原「258 键」为表格行未随 `webRemoteControl` 补齐同步更新所致，且漏列了 `feedback`/`offPeak`/`conversationShare` 等域。
-- 2026-09-24：Computer Use 运行时改为复用 `@trycua/cua-driver` 作为唯一原生引擎，移除自研 desk-pilot；client 由上层注入，缺失时保持 fail-closed，老 GNOME / Wayland 另走物理输入兼容层。
-- 2026-09-24：合并上游 3.14.3（`328c1a0`），纳入官方 bots 与手机远控等新开源内容；继续保留 `.zcodium` 数据命名空间。
-- 2026-09-24：根目录 `package.json` 版本改为 `3.14.3-modified`，用于标识本仓库产物，详见下方「版本标识」。
-
-## 版本标识
-
-版本号直接跟随上游（当前 `3.14.3`，见根目录 `package.json`），不带额外后缀；`node scripts/ci/desktop-release.mjs check-version` 会校验它。
-
-发布标签必须与版本严格一致，即 `v3.14.3`。CI 产物名由构建期产品身份派生，模板为 `<productName>-<version>-<platform>-<arch><suffix>.<ext>`——当前 `productName` 是 `ZCodium Exp`，所以正式包形如 `ZCodium Exp-3.14.3-linux-x64.AppImage`，测试后端再带 `_TEST` 后缀。命令行发行包默认版本取同一值，因此 `dist/zcode/releases/3.14.3/` 是默认输出目录。
 
 ## 初始化
 
@@ -158,18 +59,12 @@ pnpm dev:desktop:test
 需要独立开发数据目录时，可设置 `ZCODE_DATA_BASE_DIR`。例如在 macOS / Linux 中：
 
 ```bash
-ZCODE_DATA_BASE_DIR="$HOME/.zcodium-dev-home" pnpm dev:desktop:test
+ZCODE_DATA_BASE_DIR="$HOME/.zcode-dev-home" pnpm dev:desktop:test
 ```
-
-内置模型与供应商目录随应用和 CLI 发布，运行时不会从官方服务下载更新，也不会使用历史下载缓存。个人模型、API 密钥与自定义端点仍通过现有设置管理。
 
 ### 远程功能（SSH/WSL）
 
-Linux x64 与 Windows x64 桌面安装包内置 Linux x64 远端运行资源。连接 SSH、WSL 或 Linux 容器时，应用校验随包组件并上传安装；远端无需访问组件 CDN。已有匹配组件会复用，缺少必需文件时自动修复。目前远端目标仅支持 Linux x64。
-
-开发时先执行 `pnpm bootstrap:with-remote`，再 `pnpm dev:desktop`。修改 Server、Agent 或内置插件后，运行 `pnpm prepare:remote-assets` 重建 `packages/desktop/bundled-remote-assets`。构建阶段需要获取固定依赖；运行时缺少或损坏的资源会明确报错，不联网补下载。
-
-Web 开发使用同一份本地资源。独立部署 HTTP 服务时，通过 `ZCODE_BUNDLED_REMOTE_ASSETS_DIR` 指定该服务所在机器上的资源目录；它必须与服务版本匹配，浏览器不能覆盖这个路径。
+先执行 `pnpm bootstrap:with-remote` 准备远程资源（mock-cdn），再 `pnpm dev:desktop`；连接远程项目时资源选择「本地下载后上传」。开发态资源取自本地 `packages/desktop/mock-cdn` 和本地构建产物，经 SFTP 上传到远程，不访问 CDN。
 
 ### Web 开发
 
@@ -226,19 +121,13 @@ node apps/zcode-cli/packages/cli/dist/zcode.cjs --help
 
 这个入口直接运行 Agent CLI，不经过发行包的 `--web` 分流。开发 Web 用 `pnpm dev:web`；验证统一的 `zcode` 命令，用下方解压后的 `bin/zcode.mjs`。
 
-### UI Plugin 开发
-
-参见 [UI Plugin：能力、API 与调试](UI_PLUGIN.md)，从 Excalidraw 的画布协作示例开始，了解插件安装更新、页面 API 和宿主联调入口。
-
-**向 `zcode-plugins` 提交插件 PR 时，必须在 PR 模板中声明是否为 UI Plugin，并填写插件名称。** 判断标准见[提交 PR 时声明插件类型](UI_PLUGIN.md#提交-pr-时声明插件类型)。
-
 ## 配置
 
 根目录 [.env.example](.env.example) 提供服务地址与构建配置示例，可按需复制到 `.env`，本地覆盖放入 `.env.local`。Desktop 的开发环境通过 `dev:desktop:test` / `dev:desktop:prod` 选择。
 
 | 配置                                 | 用途                                             |
 | ------------------------------------ | ------------------------------------------------ |
-| `ZCODE_DATA_BASE_DIR`                | 应用数据基目录，数据写入其下的 `.zcodium/`       |
+| `ZCODE_DATA_BASE_DIR`                | 应用数据基目录，数据写入其下的 `.zcode/`         |
 | `ZCODE_SERVER_WORKSPACE`             | Web 后端的工作区路径                             |
 | `ZCODE_BUILTIN_PROVIDER_CONFIG_FILE` | 本地 Provider 配置文件路径；未设置时使用内置配置 |
 | `ZCODE_DIST_BASE_URL`                | 命令行安装脚本使用的下载根地址                   |
@@ -247,15 +136,7 @@ node apps/zcode-cli/packages/cli/dist/zcode.cjs --help
 
 ## 打包
 
-### 自动构建与发布
-
-[Desktop CI](.github/workflows/desktop.yml) 在 PR、main 推送和手动运行时检查代码，并用原生 runner 构建 Linux x64/arm64、Windows x64/arm64 与 macOS arm64/x64。Linux 产物为 AppImage、deb、rpm、pkg.tar.zst，Windows 为 exe，macOS 为 dmg/zip；可从 Actions 页面下载，保留 14 天。
-
-推送 `v<package.json.version>` 标签会在全部检查和全平台构建成功后创建**草稿 Release**，附安装包和 `SHA256SUMS`。版本允许预发布标识（如 `-rc.1`），不接受 build metadata。维护者测试后手动公开发布；重新运行可补传草稿资产，不会覆盖已公开版本。手动运行工作流只生成构建产物。
-
-流程使用仓库自带的 `GITHUB_TOKEN`，无需额外服务凭据或签名证书。安装包未签名；应用内更新和独立远程运行资源不由此流程发布。规则见 [CI/CD spec](.agents/specs/desktop-ci-release.md)。
-
-第三方声明由 [scripts/generate-third-party-notices.mjs](scripts/generate-third-party-notices.mjs) 依据 [third-party/](third-party/) 下的清单、源码副本与许可证文本生成，产物为随发行物分发的 [THIRD-PARTY-NOTICES.md](THIRD-PARTY-NOTICES.md)；命令行发行包的组装与校验见 [scripts/zcode-distribution/](scripts/zcode-distribution/)。
+第三方声明生成、发行校验流程及声明在发行物中的位置见 [third-party/README.md](third-party/README.md)。
 
 ### 桌面版
 
@@ -301,7 +182,7 @@ pnpm build:zcode --help
 - `releases/<version>/sha256.txt`：校验摘要。
 - `latest.json`、`install.sh`：版本索引和安装脚本。
 
-完整目录可上传到配置的下载根地址。安装脚本从该地址下载运行包，默认安装到 `~/.zcodium/runtime`，并在 `~/.local/bin` 创建 `zcode` 命令。安装目录可通过 `ZCODE_DIST_HOME` 修改，命令目录可通过 `ZCODE_DIST_BIN_DIR` 修改。
+完整目录可上传到配置的下载根地址。安装脚本从该地址下载运行包，默认安装到 `~/.zcode/runtime`，并在 `~/.local/bin` 创建 `zcode` 命令。安装目录可通过 `ZCODE_DIST_HOME` 修改，命令目录可通过 `ZCODE_DIST_BIN_DIR` 修改。
 
 旧 Lite 用户需要改用上述构建命令、环境变量和新的安装脚本。新安装不会删除旧 Lite 目录，也不会迁移或删除已有会话数据。
 
@@ -334,30 +215,8 @@ node dist/zcode/debug/zcode/bin/zcode.mjs --web \
 | `packages/services`                                  | 业务服务与持久化                           |
 | `packages/shared`、`packages/rpc`、`packages/client` | 共享协议和类型、RPC 框架、Agent 客户端 SDK |
 | `packages/provider`、`packages/provider-node`        | Provider 公共能力与 Node 实现              |
-| `packages/model-option-map`                          | 模型选项映射编译                           |
-| `packages/formal-proof`                              | 产品行为状态空间枚举器                     |
-| `packages/zcode-cua`                                 | Computer Use 运行时适配器                  |
 | `apps/zcode-cli`                                     | Agent CLI、TUI、运行时与工具               |
 | `scripts`、`config`、`third-party`                   | 构建维护脚本、内置配置与第三方声明材料     |
-| `harness/remote`                                     | 远程工作区联调用的 SSH Docker 镜像         |
-
-ZCodium Exp. 新增的内容：
-
-| 路径                                         | 职责                                                  |
-| -------------------------------------------- | ----------------------------------------------------- |
-| `.agents/specs/`                             | 能力补全的 spec：范围、状态所有者、接口契约与验收场景 |
-| `.agents/skills/`                            | 编码代理技能：架构治理、Electron、React 等            |
-| `apps/zcode-cli/packages/*-plugin`           | 内置插件与技能源码                                    |
-| `apps/zcode-cli/tools/repo-snapshot-parody/` | 仓库快照上传的 localhost 复现，仅用于审计对照         |
-| `docs/`                                      | GitHub Pages 落地页                                   |
-
-用户级数据根从 `~/.zcodium` 到 `~/.zcodium-exp` 的一次性迁移设计、时序约束与实测结论见 [.agents/specs/user-data-root-migration.md](.agents/specs/user-data-root-migration.md)。
-
-远端连接另有两项已核实但未实现的缺陷，见 [.agents/specs/ssh-remote-hardening.md](.agents/specs/ssh-remote-hardening.md)：SSH 不校验主机密钥（`buildSSHConnectConfig` 未设 `hostVerifier`，可被中间人冒充），以及桌面 SSH 的 `caller-serialized` 部署锁只在单窗口内单飞、跨窗口可并发上传同一 install-root。
-
-编码约定、开工前基线检查与各领域规范见 [AGENTS.md](AGENTS.md)；插件商店领域词汇见 [CONTEXT.md](CONTEXT.md)，UI 设计规范见 [DESIGN.md](DESIGN.md)。
-
-磁盘上的 `astrbot-zcodium-plugin/` 是配套 AstrBot 插件的独立仓库工作副本，不在本仓库版本控制内，克隆本仓库不会得到它。
 
 ## 项目声明
 

@@ -6,13 +6,11 @@
     ".": "./src/index.ts",
     "./stdio": "./src/stdio.ts",
     "./remote": "./src/remote/index.ts",
-    "./remote/*.js": "./src/remote/*.ts",
-    "./source-server": "./src/source-server/index.ts",
-    "./source-server/*.js": "./src/source-server/*.ts"
+    "./remote/*.js": "./src/remote/*.ts"
   },
   "scripts": {
     "dev": "tsup --watch --onSuccess 'node dist/entry-http.js'",
-    "build": "node build.mjs",
+    "build": "tsup && pnpm run build:remote",
     "build:remote": "tsx build-remote.ts",
     "lint": "oxlint",
     "lint:fix": "oxlint --fix"

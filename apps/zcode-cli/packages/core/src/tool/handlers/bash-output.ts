@@ -3,7 +3,7 @@ import {
   type BashOutput,
   type ToolCommandStatus,
   type ExecutionResult,
-  type ToolExecutionPerformance,
+  type ToolExecutionTelemetry,
 } from "@zcode/contracts";
 import type { ToolExecutionContext } from "../types.js";
 import { appendBashCwdStderrSuffix } from "./bash-cwd-policy.js";
@@ -15,10 +15,11 @@ import {
   isSilentBashCommand,
 } from "./bash-semantics.js";
 import {
-  attachToolExecutionPerformance,
+  attachToolExecutionTelemetry,
   classifyCommand,
   classifySafeCommandIdentity,
-  compactToolExecutionPerformance,
+  commandHash,
+  compactToolExecutionTelemetry,
   roundNonNegativeMs,
 } from "./tool-perf.js";
 
@@ -69,7 +70,7 @@ export async function toBashOutput(
   const ghRateLimitHint = providerError
     ? undefined
     : getGhRateLimitHint(input.command, result.stdout.text);
-  return attachToolExecutionPerformance(
+  return attachToolExecutionTelemetry(
     {
       stdout,
       stderr,
@@ -96,18 +97,18 @@ export async function toBashOutput(
       stderrPersistedOutputSize,
       ...(ghRateLimitHint ? { ghRateLimitHint } : {}),
     },
-    createBashPerformance(input, result, options.progressTiming),
+    createBashPerformanceTelemetry(input, result, options.progressTiming),
   );
 }
 
-function createBashPerformance(
+function createBashPerformanceTelemetry(
   input: BashInput,
   result: ExecutionResult,
   progressTiming: BashProgressTiming | undefined,
-): ToolExecutionPerformance | undefined {
+): ToolExecutionTelemetry | undefined {
   const outputBytes = result.stdout.bytes + result.stderr.bytes;
   const firstOutputMs = progressTiming?.firstOutputMs;
-  return compactToolExecutionPerformance({
+  return compactToolExecutionTelemetry({
     detail: {
       kind: "command",
       command: {
@@ -120,28 +121,32 @@ function createBashPerformance(
         category: classifyCommand(input.command),
         ...classifySafeCommandIdentity(input.command),
         status: resolveBashCommandStatus(result),
+        hash: commandHash(input.command),
       },
     },
   });
 }
 
-export function createBashBackgroundPerformance(
+export function createBashBackgroundPerformanceTelemetry(
   input: BashInput,
-): ToolExecutionPerformance | undefined {
-  return compactToolExecutionPerformance({
+): ToolExecutionTelemetry | undefined {
+  return compactToolExecutionTelemetry({
     detail: {
       kind: "command",
       command: {
         category: classifyCommand(input.command),
         ...classifySafeCommandIdentity(input.command),
         status: "backgrounded",
+        hash: commandHash(input.command),
       },
     },
   });
 }
 
-export function createEmptyBashPerformance(): ToolExecutionPerformance | undefined {
-  return compactToolExecutionPerformance({
+export function createEmptyBashPerformanceTelemetry(
+  input: BashInput,
+): ToolExecutionTelemetry | undefined {
+  return compactToolExecutionTelemetry({
     detail: {
       kind: "command",
       command: {
@@ -149,12 +154,15 @@ export function createEmptyBashPerformance(): ToolExecutionPerformance | undefin
         count: 0,
         name: "empty",
         status: "completed",
+        hash: commandHash(input.command),
       },
     },
   });
 }
 
-function resolveBashCommandStatus(result: ExecutionResult): ToolCommandStatus {
+function resolveBashCommandStatus(
+  result: ExecutionResult,
+): ToolCommandStatus {
   if (result.timedOut) return "timed_out";
   if (result.cancelled) return "cancelled";
   if (result.status === "completed" && result.exitCode !== undefined && result.exitCode !== 0) {
